@@ -12,7 +12,9 @@ from kanonrag.core.codecs.ids import make_entity_id
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import (
     CdcEventType,
+    ChunkType,
     EntityStatus,
+    EntityType,
     IngestStatus,
     ProvenanceType,
     VisibilityTier,
@@ -118,6 +120,7 @@ class Mod1ATransactionService:
                         invalidated_at=tx_now,
                     )
                     await tx.upsert_document(blocked_doc)
+                    await tx.lock_entities_ascending([])
                     _, _, _, commit_lsn = tx.allocate_lsn(1)
                     resp = {
                         "trace_id": ctx.trace_id,
@@ -150,13 +153,24 @@ class Mod1ATransactionService:
                     chunks = await tx.list_chunks_by_doc(doc_id, active_only=False)
                     active_cids = [chk.chunk_id for chk in chunks if chk.is_active]
                     rel_facts = await tx.list_active_facts_referencing_chunks(active_cids)
-                    locked: dict[str, EntityRecord] = {}
-                    if rel_facts:
-                        eids = sorted(
-                            {f.subj_entity_id for f in rel_facts}
-                            | {f.obj_entity_id for f in rel_facts}
-                        )
-                        locked = await tx.lock_entities_ascending(eids)
+                    doc_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=doc_id)
+                    clause_spath_by_eid: dict[str, str] = {}
+                    for chk in chunks:
+                        if chk.is_active and chk.chunk_type == ChunkType.CLAUSE_BODY.value:
+                            cls_eid = make_entity_id(
+                                EntityType.CLAUSE.value,
+                                doc_id=doc_id,
+                                section_path=chk.section_path,
+                            )
+                            clause_spath_by_eid.setdefault(cls_eid, chk.section_path)
+
+                    eids = sorted(
+                        {f.subj_entity_id for f in rel_facts}
+                        | {f.obj_entity_id for f in rel_facts}
+                        | {doc_ent_id}
+                        | set(clause_spath_by_eid.keys())
+                    )
+                    locked = await tx.lock_entities_ascending(eids)
 
                     for chk in chunks:
                         chk.doc_category = existing.doc_category
@@ -198,24 +212,52 @@ class Mod1ATransactionService:
                             await tx.upsert_fact(f)
                             await tx.emit_cdc_event(env_f)
 
-                        doc_vis_upd = (
-                            existing.visibility_tier,
-                            [existing.org_code],
-                            list(existing.acl_roles),
-                        )
-                        for eid, ent_locked in sorted(locked.items()):
-                            if ent_locked.entity_status == EntityStatus.PROVISIONAL.value:
-                                efacts = await tx.list_facts_for_entity(eid)
-                                env_e = build_entity_cdc_envelope(
-                                    tx,
-                                    op_counter,
-                                    ent_locked,
-                                    derive_entity_visibility(
-                                        ent_locked, efacts, doc_visibility=doc_vis_upd
-                                    ),
-                                )
-                                await tx.upsert_entity(ent_locked)
-                                await tx.emit_cdc_event(env_e)
+                    doc_vis_upd = (
+                        existing.visibility_tier,
+                        [existing.org_code],
+                        list(existing.acl_roles),
+                    )
+                    for eid, ent_locked in sorted(locked.items()):
+                        if eid == doc_ent_id:
+                            ent_locked.canonical_name = existing.doc_title
+                            aliases = [
+                                a
+                                for a in ent_locked.normalized_aliases
+                                if a.startswith("DOC_ID:")
+                            ]
+                            if f"DOC_ID:{doc_id}" not in aliases:
+                                aliases.insert(0, f"DOC_ID:{doc_id}")
+                            if existing.doc_no and existing.doc_no not in aliases:
+                                aliases.append(existing.doc_no)
+                            ent_locked.normalized_aliases = aliases
+                            ent_locked.updated_at = tx_now
+                            env_e = build_entity_cdc_envelope(
+                                tx, op_counter, ent_locked, doc_vis_upd
+                            )
+                            await tx.upsert_entity(ent_locked)
+                            await tx.emit_cdc_event(env_e)
+                        elif eid in clause_spath_by_eid:
+                            ent_locked.canonical_name = (
+                                f"{existing.doc_title} {clause_spath_by_eid[eid]}"
+                            )
+                            ent_locked.updated_at = tx_now
+                            env_e = build_entity_cdc_envelope(
+                                tx, op_counter, ent_locked, doc_vis_upd
+                            )
+                            await tx.upsert_entity(ent_locked)
+                            await tx.emit_cdc_event(env_e)
+                        elif ent_locked.entity_status == EntityStatus.PROVISIONAL.value:
+                            efacts = await tx.list_facts_for_entity(eid)
+                            env_e = build_entity_cdc_envelope(
+                                tx,
+                                op_counter,
+                                ent_locked,
+                                derive_entity_visibility(
+                                    ent_locked, efacts, doc_visibility=doc_vis_upd
+                                ),
+                            )
+                            await tx.upsert_entity(ent_locked)
+                            await tx.emit_cdc_event(env_e)
 
                     _, _, _, commit_lsn = tx.allocate_lsn(max(1, op_counter.seq))
                     resp = {
@@ -249,6 +291,7 @@ class Mod1ATransactionService:
                     invalidated_at=None,
                 )
                 await tx.upsert_document(new_doc)
+                await tx.lock_entities_ascending([])
                 seq = op_counter.next_seq()
                 tli, lsn_str, _, commit_lsn = tx.allocate_lsn(seq)
                 await tx.emit_cdc_event(
@@ -749,10 +792,20 @@ class Mod1ATransactionService:
                     tx, op_counter, batch.facts, locked_ents, ontology_rules, tx_now
                 )
 
-            for ent in batch.entities:
-                le = locked_ents[ent.entity_id]
+            batch_ent_ids = {ent.entity_id for ent in batch.entities}
+            emit_eids = [ent.entity_id for ent in batch.entities] + sorted(
+                eid
+                for eid, le in locked_ents.items()
+                if eid not in batch_ent_ids and le.entity_status == EntityStatus.PROVISIONAL.value
+            )
+            for eid in emit_eids:
+                le = locked_ents[eid]
                 efacts = await tx.list_facts_for_entity(le.entity_id)
-                vis = derive_entity_visibility(le, efacts, doc_visibility=doc_vis)
+                vis = derive_entity_visibility(
+                    le,
+                    efacts,
+                    doc_visibility=doc_vis if eid in batch_ent_ids else None,
+                )
                 env_e = build_entity_cdc_envelope(tx, op_counter, le, vis)
                 await tx.upsert_entity(le)
                 await tx.emit_cdc_event(env_e)

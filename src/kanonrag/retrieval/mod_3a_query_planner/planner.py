@@ -339,11 +339,31 @@ class Mod3AQueryPlanner:
                         resolved_ent = lex_hits[0][0]
                         match_type = "ALIAS_MATCH"
 
-            # SPEC-008 §5.2.2: PROVISIONAL strict-isolation visibility guard
-            if resolved_ent is not None and resolved_ent.entity_status == EntityStatus.PROVISIONAL.value:
-                visible = await self._relational.has_visible_fact_for_entity(
-                    resolved_ent.entity_id, predicate
-                )
+            # SPEC-008 §5.2.2: PROVISIONAL & PolicyDoc/Clause strict-isolation visibility guard
+            if resolved_ent is not None:
+                visible = True
+                if resolved_ent.entity_type in (
+                    EntityType.POLICY_DOC.value,
+                    EntityType.CLAUSE.value,
+                ):
+                    doc_ids = [
+                        al.split(":", 1)[1]
+                        for al in resolved_ent.normalized_aliases
+                        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+                    ]
+                    if doc_ids:
+                        dmap = await self._relational.get_documents_map(doc_ids)
+                        if dmap:
+                            visible = any(
+                                predicate.allow_graph_or_fact(
+                                    d.visibility_tier, [d.org_code], d.acl_roles
+                                )
+                                for d in dmap.values()
+                            )
+                if visible and resolved_ent.entity_status == EntityStatus.PROVISIONAL.value:
+                    visible = await self._relational.has_visible_fact_for_entity(
+                        resolved_ent.entity_id, predicate
+                    )
                 if not visible:
                     resolved_ent = None
                     redirected_from = None

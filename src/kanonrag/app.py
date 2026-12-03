@@ -225,15 +225,26 @@ class KanonRuntime:
         if run_leiden:
             for cat in ("POLICY", "REPORT", "AUDIT", "EXTERNAL"):
                 await self.community_builder.recompute_leiden_for_category(cat)
-        elif self.settings.runtime_mode == "standalone" and len(parsed_docs) > 0:
-            doc_map = await self.storage.relational.get_documents_map(
-                [doc_id for doc_id, _ in parsed_docs]
+        elif self.settings.runtime_mode == "standalone" and (
+            len(parsed_docs) > 0 or bool(self.community_builder.dirty_categories)
+        ):
+            doc_map = (
+                await self.storage.relational.get_documents_map(
+                    [doc_id for doc_id, _ in parsed_docs]
+                )
+                if parsed_docs
+                else {}
             )
             categories = list(
                 dict.fromkeys(
-                    doc_map[doc_id].doc_category
-                    for doc_id, _ in parsed_docs
-                    if doc_id in doc_map
+                    [
+                        *(
+                            doc_map[doc_id].doc_category
+                            for doc_id, _ in parsed_docs
+                            if doc_id in doc_map
+                        ),
+                        *sorted(self.community_builder.dirty_categories),
+                    ]
                 )
             )
             for cat in categories:

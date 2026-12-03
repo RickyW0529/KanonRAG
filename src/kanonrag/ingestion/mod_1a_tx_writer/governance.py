@@ -279,6 +279,24 @@ async def execute_supersede_in_tx(
                 await tx.emit_cdc_event(env_f)
                 recomputed_vis_cnt += 1
 
+        impacted_prov_eids = sorted(
+            {
+                eid
+                for f in affected_facts
+                for eid in (f.subj_entity_id, f.obj_entity_id)
+                if eid in locked_ents
+                and locked_ents[eid].entity_status == EntityStatus.PROVISIONAL.value
+            }
+        )
+        for eid in impacted_prov_eids:
+            ent_locked = locked_ents[eid]
+            efacts = await tx.list_facts_for_entity(eid)
+            env_e = build_entity_cdc_envelope(
+                tx, op_counter, ent_locked, derive_entity_visibility(ent_locked, efacts)
+            )
+            await tx.upsert_entity(ent_locked)
+            await tx.emit_cdc_event(env_e)
+
     return {
         "deactivated_chunk_count": len(dead_chunk_ids),
         "closed_orphan_fact_count": closed_orphan_cnt,

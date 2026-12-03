@@ -32,9 +32,24 @@ class ChannelAGraphRecall:
     async def is_entity_visible(
         self, ent: EntityRecord, predicate: SecurityFilterPredicate
     ) -> bool:
-        """Enforce PROVISIONAL strict-isolation visibility guard across all read entrypoints."""
+        """Enforce PROVISIONAL & PolicyDoc/Clause strict-isolation visibility guard across all read entrypoints."""
         if ent.entity_status == EntityStatus.MERGED.value:
             return False
+        if ent.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+            doc_ids = [
+                al.split(":", 1)[1]
+                for al in ent.normalized_aliases
+                if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+            ]
+            if doc_ids:
+                dmap = await self._relational.get_documents_map(doc_ids)
+                if dmap:
+                    return any(
+                        predicate.allow_graph_or_fact(
+                            d.visibility_tier, [d.org_code], d.acl_roles
+                        )
+                        for d in dmap.values()
+                    )
         if ent.entity_status == EntityStatus.PROVISIONAL.value:
             return await self._relational.has_visible_fact_for_entity(ent.entity_id, predicate)
         return True

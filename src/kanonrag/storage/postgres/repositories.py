@@ -175,6 +175,8 @@ class PostgresTxSession:
         self._cached_tli: int = 1
         self._cached_lsn: str = "0/1"
         self._cached_scn: int | None = None
+        self._lsn_anchored: bool = False
+        self._lsn_allocated: bool = False
 
     async def prepare_lsn_anchor(self) -> None:
         if self._cdc_mode == "outbox":
@@ -189,24 +191,26 @@ class PostgresTxSession:
             )
             self._cached_tli = int(row["timeline_id"])
             self._cached_lsn = str(row["lsn"])
+        self._lsn_anchored = True
 
     def allocate_lsn(self, tx_op_seq: int) -> tuple[int, str, int, str]:
+        self._lsn_allocated = True
         lsn_hex = encode_lsn_hex(self._cached_tli, self._cached_lsn, tx_op_seq)
         return self._cached_tli, self._cached_lsn, tx_op_seq, lsn_hex
 
     async def lock_entities_ascending(self, entity_ids: list[str]) -> dict[str, EntityRecord]:
         sorted_ids = sorted(set(entity_ids))
-        if not sorted_ids:
-            return {}
-        rows = await self._conn.fetch(
-            """
-            SELECT * FROM kb_entities
-            WHERE entity_id = ANY($1::varchar[])
-            ORDER BY entity_id ASC
-            FOR UPDATE
-            """,
-            sorted_ids,
-        )
+        rows = []
+        if sorted_ids:
+            rows = await self._conn.fetch(
+                """
+                SELECT * FROM kb_entities
+                WHERE entity_id = ANY($1::varchar[])
+                ORDER BY entity_id ASC
+                FOR UPDATE
+                """,
+                sorted_ids,
+            )
         await self.prepare_lsn_anchor()
         return {r["entity_id"]: _row_to_entity(r) for r in rows}
 
@@ -244,7 +248,7 @@ class PostgresTxSession:
 
     async def find_downstream_merged_entities(self, target_entity_id: str) -> list[EntityRecord]:
         rows = await self._conn.fetch(
-            "SELECT * FROM kb_entities WHERE merged_into_id = $1 FOR UPDATE",
+            "SELECT * FROM kb_entities WHERE merged_into_id = $1 ORDER BY entity_id ASC",
             target_entity_id,
         )
         return [_row_to_entity(r) for r in rows]
@@ -771,6 +775,8 @@ class PostgresTxSession:
     async def emit_cdc_event(self, envelope: CdcEventEnvelope) -> None:
         text = json.dumps(envelope.to_dict(), ensure_ascii=False)
         if self._cdc_mode == "outbox":
+            if not self._lsn_anchored:
+                await self.prepare_lsn_anchor()
             scn = self._cached_scn or decode_lsn_hex(envelope.lsn_hex).ver_lsn_int
             await self._conn.execute(
                 """
@@ -882,9 +888,11 @@ class PostgresRelationalStore:
         async with self._primary.acquire() as conn:
             async with conn.transaction(isolation="read_committed"):
                 session = PostgresTxSession(conn, cdc_mode=self._cdc_mode)
-                await session.prepare_lsn_anchor()
+                if self._cdc_mode != "outbox":
+                    await session.prepare_lsn_anchor()
                 yield session
-                self._last_flush_lsn_hex = session.allocate_lsn(0xFFFFF)[3]
+                if session._lsn_allocated:
+                    self._last_flush_lsn_hex = session.allocate_lsn(0xFFFFF)[3]
 
     async def acquire_idempotency_lease(
         self,

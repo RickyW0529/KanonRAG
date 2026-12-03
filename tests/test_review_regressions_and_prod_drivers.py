@@ -1537,12 +1537,15 @@ async def test_submit_document_metadata_update_and_supersede_single_post_lock_sc
     assert code == 200
     assert resp["ingest_status"] == "INDEXED"
 
-    # LOCK_ENTITIES + post-lock NEXTVAL_SCN must precede every OUTBOX_EMIT, and all events share ONE commit_scn!
+    # LOCK_ENTITIES + post-lock NEXTVAL_SCN must precede every OUTBOX_EMIT, and all events share ONE commit_scn
+    # with ZERO wasted sequence allocations!
     lock_idx = next(i for i, op in enumerate(conn.ops_log) if op.startswith("LOCK_ENTITIES:"))
     first_emit_idx = next(i for i, op in enumerate(conn.ops_log) if op.startswith("OUTBOX_EMIT:"))
     assert lock_idx < first_emit_idx
+    assert [op for op in conn.ops_log if op.startswith("NEXTVAL_SCN:")] == ["NEXTVAL_SCN:101"]
     assert len({scn for scn, _, _, _ in conn.outbox_rows}) == 1
     post_lock_scn = conn.outbox_rows[0][0]
+    assert post_lock_scn == 101
     assert [seq for _, seq, _, _ in conn.outbox_rows] == [1, 2, 3]
     assert [etype for _, _, _, etype in conn.outbox_rows] == [
         "CHUNK_UPSERT",
@@ -1553,7 +1556,16 @@ async def test_submit_document_metadata_update_and_supersede_single_post_lock_sc
     assert comp_commit.ver_lsn_int == post_lock_scn and comp_commit.ver_seq == 3
     assert conn.chunks["chk_meta_inactive"]["visibility_tier"] == "STRICT_ISOLATED"
 
-    # 2. Governance supersede in outbox mode: single ascending lock pass + single commit_scn across all CDC events
+    # Read-only transactions must consume ZERO SCNs and must not clobber current_flush_lsn_hex
+    flush_before_ro = pg_store.current_flush_lsn_hex()
+    conn.ops_log.clear()
+    async with pg_store.transaction() as ro_tx:
+        _ = await ro_tx.get_document("doc_meta_1")
+        _ = await ro_tx.find_downstream_merged_entities("ent_meta_subj")
+    assert [op for op in conn.ops_log if op.startswith("NEXTVAL_SCN:")] == []
+    assert pg_store.current_flush_lsn_hex() == flush_before_ro
+
+    # 2. Governance supersede in outbox mode: single ascending lock pass + single commit_scn (102, contiguous!)
     conn.ops_log.clear()
     conn.outbox_rows.clear()
     sup_payload = {
@@ -1578,13 +1590,16 @@ async def test_submit_document_metadata_update_and_supersede_single_post_lock_sc
     assert s_code == 200
     lock_ops = [op for op in conn.ops_log if op.startswith("LOCK_ENTITIES:")]
     assert len(lock_ops) == 1
+    assert [op for op in conn.ops_log if op.startswith("NEXTVAL_SCN:")] == ["NEXTVAL_SCN:102"]
     assert conn.ops_log.index(lock_ops[0]) < next(
         i for i, op in enumerate(conn.ops_log) if op.startswith("OUTBOX_EMIT:")
     )
     assert len({scn for scn, _, _, _ in conn.outbox_rows}) == 1
-    assert decode_lsn_hex(s_resp["commit_lsn"]).ver_lsn_int == conn.outbox_rows[0][0]
+    assert conn.outbox_rows[0][0] == 102
+    assert any(etype == "ENTITY_UPSERT" for _, _, _, etype in conn.outbox_rows)
+    assert decode_lsn_hex(s_resp["commit_lsn"]).ver_lsn_int == 102
 
-    # 3. Re-upload chunk replacement in commit_internal_ingestion_batch: single post-lock commit_scn
+    # 3. Re-upload chunk replacement in commit_internal_ingestion_batch: single post-lock commit_scn (103, contiguous!)
     conn.docs["doc_meta_2"]["valid_to"] = None
     conn.chunks["chk_rep_old"] = {
         **conn.chunks["chk_meta_active"],
@@ -1627,8 +1642,9 @@ async def test_submit_document_metadata_update_and_supersede_single_post_lock_sc
     c_lsn = await mod_1a.commit_internal_ingestion_batch(
         InternalIngestionCommitBatch(doc_id="doc_meta_2", chunks=[new_chunk])
     )
+    assert [op for op in conn.ops_log if op.startswith("NEXTVAL_SCN:")] == ["NEXTVAL_SCN:103"]
     assert len({scn for scn, _, _, _ in conn.outbox_rows}) == 1
-    assert decode_lsn_hex(c_lsn).ver_lsn_int == conn.outbox_rows[0][0]
+    assert decode_lsn_hex(c_lsn).ver_lsn_int == 103
 
 
 @pytest.mark.asyncio
@@ -1838,23 +1854,342 @@ async def test_standalone_http_submit_document_auto_builds_leiden_communities_an
         assert r_hyb_after_lockdown.json()["matched_communities"] == []
         assert r_hyb_after_lockdown.json()["chunks"] == []
 
+        # PolicyDoc & Clause entities of locked-down doc_pol_auto_01 must ALSO be STRICT_ISOLATED across all read endpoints & vector views!
+        model_id = rt.settings.active_embedding_model_id
+        locked_doc_ents = [
+            e
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+            if any(a == "DOC_ID:doc_pol_auto_01" for a in e.normalized_aliases)
+        ]
+        assert len(locked_doc_ents) >= 3  # 1 PolicyDoc + 2 Clause entities
+        for de in locked_doc_ents:
+            ge = rt.storage.relational.graph_embeddings[model_id][("ENTITY", de.entity_id)]  # type: ignore[attr-defined]
+            assert ge.visibility_tier == "STRICT_ISOLATED"
+            assert ge.owner_org_codes == ["ORG_A"]
+            assert "供应链保理授信审查管理办法（内控绝密版）" in de.canonical_name
+
+        locked_eids = {de.entity_id for de in locked_doc_ents}
+        r_ev_after_lockdown = await client.post(
+            "/v1/query/evidence:retrieve",
+            headers=org_b_headers,
+            json={
+                "query": "供应链保理授信审查管理办法应收账款池融资",
+                "seed_entity_ids": list(locked_eids),
+            },
+        )
+        assert r_ev_after_lockdown.status_code == 200
+        assert locked_eids.isdisjoint(
+            {e["entity_id"] for e in r_ev_after_lockdown.json()["entities"]}
+        )
+
+        r_trav_after_lockdown = await client.post(
+            "/v1/query/subgraph:traverse",
+            headers=org_b_headers,
+            json={"start_entity_ids": [locked_doc_ents[0].entity_id], "max_hops": 1},
+        )
+        assert r_trav_after_lockdown.status_code == 200
+        assert r_trav_after_lockdown.json()["nodes"] == []
+
+        r_hist_after_lockdown = await client.post(
+            "/v1/query/snapshot:history",
+            headers=org_b_headers,
+            json={
+                "entity_ids": [locked_doc_ents[0].entity_id],
+                "as_of_valid_date": "2026-04-01",
+            },
+        )
+        assert r_hist_after_lockdown.status_code == 200
+        assert r_hist_after_lockdown.json()["entities"] == []
+
+
+@pytest.mark.asyncio
+async def test_mixed_visibility_leiden_sanitization_category_migration_and_starvation_guard() -> None:
+    """Attack mixed-visibility same-category Leiden clusters, 5+ isolated community starvation, and metadata category migration."""
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    app = create_app(runtime=rt)
+
+    sec_headers = {
+        "X-Caller-Id": "sec-ingestor",
+        "X-Org-Code": "ORG_SEC",
+        "X-Access-Roles": "ROLE_SEC,ROLE_ANALYST",
+    }
+    pub_headers = {
+        "X-Caller-Id": "pub-caller",
+        "X-Org-Code": "ORG_PUB",
+        "X-Access-Roles": "ROLE_ANALYST",
+    }
+
+    rep_pub_bytes = (
+        "# 华东装备制造集团有限公司公开授信综述\n\n"
+        "## 一、公开主营业务与产能概况\n\n"
+        "华东装备制造集团有限公司与园区绿能配套有限公司联合推进智能数控机床研发与园区绿色制造项目。\n"
+    ).encode()
+    rep_pub_sha = hashlib.sha256(rep_pub_bytes).hexdigest()
+    rep_pub_uri = await rt.storage.objects.put_object(
+        "kb-raw-docs", "raw/rep_mix_pub.md", rep_pub_bytes
+    )
+
+    rep_sec_bytes = (
+        "# 华东装备关联反洗钱专案底稿\n\n"
+        "## 绝密反洗钱移送结论\n\n"
+        "截至2026年9月，暗影离岸空壳有限公司为华东装备制造集团有限公司提供连带责任保证担保6800万元，2026年4月1日生效，并涉及园区绿能配套有限公司反洗钱移送专案线索。\n"
+    ).encode()
+    rep_sec_sha = hashlib.sha256(rep_sec_bytes).hexdigest()
+    rep_sec_uri = await rt.storage.objects.put_object(
+        "kb-raw-docs", "raw/rep_mix_sec.md", rep_sec_bytes
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://mix"
+    ) as client:
+        # Register shared verified entity so both REPORT docs bridge into a single Leiden cluster
+        await client.post(
+            "/v1/ingestion/facts:batch",
+            headers={**sec_headers, "Idempotency-Key": "idem-mix-ent-1"},
+            json={
+                "batch_source": "MIX_SYNC",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [
+                    {
+                        "entity_id": "ent_mix_huadong",
+                        "entity_type": "Company",
+                        "canonical_name": "华东装备制造集团有限公司",
+                        "cert_no": "913100007777888899",
+                        "entity_status": "VERIFIED",
+                    },
+                    {
+                        "entity_id": "ent_mix_partner",
+                        "entity_type": "Company",
+                        "canonical_name": "园区绿能配套有限公司",
+                        "cert_no": "913100007777888800",
+                        "entity_status": "VERIFIED",
+                    },
+                ],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_mix_huadong",
+                        "obj_entity_id": "ent_mix_partner",
+                        "rel_type": "GUARANTEES",
+                        "valid_from": "2025-01-01",
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                    }
+                ],
+            },
+        )
+
+        r1 = await client.post(
+            "/v1/ingestion/documents",
+            headers={**pub_headers, "Idempotency-Key": "idem-mix-doc-pub"},
+            json={
+                "doc_id": "doc_rep_mix_pub",
+                "doc_title": "华东装备制造集团有限公司公开授信综述",
+                "masked_doc_title": "公开综述",
+                "doc_no": None,
+                "doc_category": "REPORT",
+                "provenance_type": "REPORT_ORIGINAL",
+                "visibility_tier": "PUBLIC_FULL",
+                "org_code": "ORG_PUB",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-09-01",
+                "valid_from": "2026-09-01",
+                "content_uri": rep_pub_uri,
+                "content_sha256": rep_pub_sha,
+            },
+        )
+        assert r1.status_code == 202
+
+        r2 = await client.post(
+            "/v1/ingestion/documents",
+            headers={**sec_headers, "Idempotency-Key": "idem-mix-doc-sec"},
+            json={
+                "doc_id": "doc_rep_mix_sec",
+                "doc_title": "华东装备关联反洗钱专案底稿",
+                "masked_doc_title": "专案底稿",
+                "doc_no": None,
+                "doc_category": "REPORT",
+                "provenance_type": "REPORT_ORIGINAL",
+                "visibility_tier": "STRICT_ISOLATED",
+                "org_code": "ORG_SEC",
+                "acl_roles": ["ROLE_SEC"],
+                "publish_date": "2026-09-15",
+                "valid_from": "2026-09-15",
+                "content_uri": rep_sec_uri,
+                "content_sha256": rep_sec_sha,
+            },
+        )
+        assert r2.status_code == 202
+
+        # Confirm raw Leiden community bridged both chunks and contains the secret PROVISIONAL entity
+        rep_comms = await rt.storage.relational.list_active_communities(doc_category="REPORT")
+        assert any(len(c.member_chunk_ids) == 2 for c in rep_comms)
+        secret_prov_eid = next(
+            e.entity_id
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+            if "暗影离岸空壳" in e.canonical_name
+        )
+
+        # Also add 6 pure STRICT_ISOLATED communities in REPORT with high keyword overlap to test anti-starvation
+        sec_only_cid = next(
+            c.chunk_id
+            for c in rt.storage.relational.chunks.values()  # type: ignore[attr-defined]
+            if c.doc_id == "doc_rep_mix_sec" and c.chunk_type == "CLAUSE_BODY"
+        )
+        now = datetime.now(UTC)
+        for idx in range(6):
+            await rt.storage.relational.upsert_community(
+                CommunityRecord(
+                    community_id=f"comm_sec_starve_{idx}",
+                    parent_community_id=None,
+                    community_level=2,
+                    doc_category="REPORT",
+                    community_label=f"REPORT | 华东装备制造集团有限公司 | 绝密专案子簇{idx}",
+                    keyword_tags=["华东装备制造集团有限公司", "数控机床", "园区绿色制造"],
+                    core_entity_ids=["ent_mix_huadong", secret_prov_eid],
+                    relation_stats={"GUARANTEES": 1},
+                    member_chunk_ids=[sec_only_cid],
+                    rep_chunk_ids=[sec_only_cid],
+                    member_count=1,
+                    is_active=True,
+                    ver_tli=1,
+                    ver_lsn="0/999",
+                    ver_seq=idx + 1,
+                    updated_at=now,
+                )
+            )
+
+        # 1. Probing secret-only keyword as unauthorized ORG_PUB must NOT match mixed community!
+        r_probe = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=pub_headers,
+            json={
+                "query": "暗影离岸反洗钱移送专案线索",
+                "doc_categories": ["REPORT"],
+                "include_topic_communities": True,
+            },
+        )
+        assert r_probe.status_code == 200
+        assert r_probe.json()["matched_communities"] == []
+        assert all(c["doc_id"] != "doc_rep_mix_sec" for c in r_probe.json()["chunks"])
+
+        # 2. Querying public shared entity as ORG_PUB succeeds (not starved by 6 secret communities!)
+        #    AND returned community metadata is strictly sanitized (zero secret labels/tags/entity IDs)!
+        r_pub_q = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=pub_headers,
+            json={
+                "query": "华东装备制造集团有限公司数控机床园区绿色制造",
+                "doc_categories": ["REPORT"],
+                "include_topic_communities": True,
+            },
+        )
+        assert r_pub_q.status_code == 200
+        pub_comms_out = r_pub_q.json()["matched_communities"]
+        assert len(pub_comms_out) >= 1
+        for mc in pub_comms_out:
+            assert "暗影离岸空壳" not in mc["community_label"]
+            assert "绝密反洗钱" not in mc["community_label"]
+            assert secret_prov_eid not in mc["core_entity_ids"]
+            assert all("反洗钱" not in tag and "暗影" not in tag for tag in mc["keyword_tags"])
+
+        # 3. Authorized ORG_SEC sees full unsanitized community
+        r_sec_q = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=sec_headers,
+            json={
+                "query": "暗影离岸空壳有限公司反洗钱移送专案线索",
+                "doc_categories": ["REPORT"],
+                "include_topic_communities": True,
+            },
+        )
+        assert r_sec_q.status_code == 200
+        assert len(r_sec_q.json()["matched_communities"]) >= 1
+
+        # 4. Metadata-only doc_category migration (REPORT -> EXTERNAL) cleans old category & auto-builds new category!
+        r_cat_mig = await client.post(
+            "/v1/ingestion/documents",
+            headers={**pub_headers, "Idempotency-Key": "idem-mix-doc-pub-catmig"},
+            json={
+                "doc_id": "doc_rep_mix_pub",
+                "doc_title": "华东装备制造集团有限公司外部公开披露",
+                "masked_doc_title": "外部披露",
+                "doc_no": None,
+                "doc_category": "EXTERNAL",
+                "provenance_type": "REPORT_ORIGINAL",
+                "visibility_tier": "PUBLIC_FULL",
+                "org_code": "ORG_PUB",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-09-01",
+                "valid_from": "2026-09-01",
+                "content_uri": rep_pub_uri,
+                "content_sha256": rep_pub_sha,
+            },
+        )
+        assert r_cat_mig.status_code == 200
+        assert r_cat_mig.json()["ingest_status"] == "INDEXED"
+
+        # Old REPORT category now has ONLY STRICT_ISOLATED chunks -> ORG_PUB sees 0 REPORT communities & 0 chunks
+        r_old_cat = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=pub_headers,
+            json={
+                "query": "华东装备制造集团有限公司数控机床园区绿色制造",
+                "doc_categories": ["REPORT"],
+                "include_topic_communities": True,
+            },
+        )
+        assert r_old_cat.status_code == 200
+        assert r_old_cat.json()["matched_communities"] == []
+        assert r_old_cat.json()["chunks"] == []
+
+        # New EXTERNAL category was automatically clustered in standalone mode -> ORG_PUB sees EXTERNAL community!
+        r_new_cat = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=pub_headers,
+            json={
+                "query": "华东装备制造集团有限公司数控机床园区绿色制造",
+                "doc_categories": ["EXTERNAL"],
+                "include_topic_communities": True,
+            },
+        )
+        assert r_new_cat.status_code == 200
+        assert len(r_new_cat.json()["matched_communities"]) >= 1
+        assert len(r_new_cat.json()["chunks"]) >= 1
+
 
 def test_repository_hygiene_apache2_license_and_dockerfile_packaging() -> None:
+    import re
+    import tomllib
+
     repo_root = Path(__file__).resolve().parents[1]
 
-    license_text = (repo_root / "LICENSE").read_text(encoding="utf-8")
+    license_bytes = (repo_root / "LICENSE").read_bytes()
+    license_text = license_bytes.decode("utf-8")
     assert "Apache License" in license_text
     assert "Version 2.0, January 2004" in license_text
     assert "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" in license_text
     assert "END OF TERMS AND CONDITIONS" in license_text
     assert len(license_text.splitlines()) >= 200
+    assert (
+        hashlib.sha256(license_bytes).hexdigest()
+        == "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    )
 
+    uv_lock = tomllib.loads((repo_root / "uv.lock").read_text(encoding="utf-8"))
     dockerfile_text = (repo_root / "Dockerfile").read_text(encoding="utf-8")
     assert "FROM python:3.11-slim-bookworm AS builder" in dockerfile_text
     assert "FROM python:3.11-slim-bookworm AS runtime" in dockerfile_text
     assert "uv sync --frozen" in dockerfile_text
+    assert "libstdc++6" in dockerfile_text
+    assert "ca-certificates" in dockerfile_text
     assert "USER kanon" in dockerfile_text
     assert "EXPOSE 8000" in dockerfile_text
+
+    m = re.search(r"FROM\s+ghcr\.io/astral-sh/uv:(\d+)\.(\d+)\.(\d+)", dockerfile_text)
+    assert m is not None
+    uv_ver = tuple(int(x) for x in m.groups())
+    if int(uv_lock.get("revision", 1)) >= 5:
+        assert uv_ver >= (0, 13, 0), f"Dockerfile uv {uv_ver} too old for uv.lock revision {uv_lock.get('revision')}"
 
     gitignore_text = (repo_root / ".gitignore").read_text(encoding="utf-8")
     assert ".Codex-goal" not in gitignore_text

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM ghcr.io/astral-sh/uv:0.6.3 AS uv_bin
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv_bin
 
 FROM python:3.11-slim-bookworm AS builder
 
@@ -19,7 +19,10 @@ RUN uv sync --frozen --no-editable --no-dev
 
 FROM python:3.11-slim-bookworm AS runtime
 
-RUN groupadd --system --gid 10001 kanon \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libstdc++6 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 kanon \
     && useradd --system --uid 10001 --gid kanon --create-home --home-dir /home/kanon kanon
 
 WORKDIR /app

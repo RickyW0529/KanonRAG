@@ -24,12 +24,42 @@ class TopicCommunityBuilder:
         self._relational = relational
         # Unclustered staging bucket: (doc_category, top_section_title) -> set[chunk_id]
         self.staging_buckets: dict[tuple[str, str], set[str]] = {}
+        self.dirty_categories: set[str] = set()
 
     def is_chunk_covered(self, chunk_id: str, communities: list[CommunityRecord]) -> bool:
         for c in communities:
             if c.is_active and chunk_id in c.member_chunk_ids:
                 return True
         return any(chunk_id in bucket for bucket in self.staging_buckets.values())
+
+    async def _evict_from_other_categories(self, chunk_id: str, new_category: str) -> bool:
+        migrated = False
+        for (cat, _), bucket in self.staging_buckets.items():
+            if cat != new_category and chunk_id in bucket:
+                bucket.discard(chunk_id)
+                self.dirty_categories.update((cat, new_category))
+                migrated = True
+        all_comms = await self._relational.list_active_communities()
+        stale_cats = {
+            c.doc_category
+            for c in all_comms
+            if c.doc_category != new_category and chunk_id in c.member_chunk_ids
+        }
+        if stale_cats:
+            await self._relational.remove_chunk_from_communities(chunk_id)
+            self.dirty_categories.update(stale_cats)
+            self.dirty_categories.add(new_category)
+            migrated = True
+        return migrated
+
+    async def handle_chunk_scalar_update(self, payload: dict[str, Any], lsn_hex: str) -> None:
+        ctype = payload.get("chunk_type")
+        if ctype not in (ChunkType.CLAUSE_BODY.value, ChunkType.TABLE_BLOCK.value):
+            return
+        chunk_id: str = payload["chunk_id"]
+        doc_cat: str = payload["doc_category"]
+        if await self._evict_from_other_categories(chunk_id, doc_cat):
+            await self.mount_chunk_incremental(payload, lsn_hex)
 
     async def mount_chunk_incremental(
         self, payload: dict[str, Any], lsn_hex: str
@@ -41,6 +71,7 @@ class TopicCommunityBuilder:
 
         chunk_id: str = payload["chunk_id"]
         doc_cat: str = payload["doc_category"]
+        await self._evict_from_other_categories(chunk_id, doc_cat)
         top_tokens = list(payload.get("tsv_tokens") or [])[:10]
         k_chk = set(top_tokens)
 
@@ -169,6 +200,9 @@ class TopicCommunityBuilder:
         ]
         if not biz_chunks:
             await self._relational.replace_communities_for_category(doc_category, [])
+            for key in [k for k in self.staging_buckets if k[0] == doc_category]:
+                self.staging_buckets.pop(key, None)
+            self.dirty_categories.discard(doc_category)
             return []
 
         snap_lsn = lsn_hex or self._relational.current_flush_lsn_hex()
@@ -379,4 +413,5 @@ class TopicCommunityBuilder:
         # Clear staging buckets for this category now that full clustering completed
         for key in [k for k in self.staging_buckets if k[0] == doc_category]:
             self.staging_buckets.pop(key, None)
+        self.dirty_categories.discard(doc_category)
         return built_communities

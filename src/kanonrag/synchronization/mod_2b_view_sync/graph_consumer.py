@@ -70,7 +70,9 @@ class GraphAndCommunityConsumer:
         elif ev_type == CdcEventType.FACT_ARCHIVE.value:
             await self._graph.apply_fact_archive(payload, envelope.lsn_hex, force_overwrite=force)
         elif ev_type == CdcEventType.CHUNK_UPSERT.value:
-            if not payload.get("scalar_only_change", False):
+            if payload.get("scalar_only_change", False):
+                await self._comm.handle_chunk_scalar_update(payload, envelope.lsn_hex)
+            else:
                 await self._comm.mount_chunk_incremental(payload, envelope.lsn_hex)
         elif ev_type == CdcEventType.CHUNK_DEACTIVATE.value:
             await self._comm.deactivate_chunk(payload["chunk_id"])
