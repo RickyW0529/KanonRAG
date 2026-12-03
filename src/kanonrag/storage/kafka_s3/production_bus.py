@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 import httpx
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
@@ -125,23 +129,82 @@ class KafkaEventBus:
         return out
 
 
-class MinioHttpObjectStore:
-    """S3 / MinIO HTTP object store client supporting `s3://bucket/key` and local paths."""
+def _hmac_sha256(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
 
-    def __init__(self, endpoint_url: str) -> None:
+
+class MinioHttpObjectStore:
+    """S3 / MinIO HTTP object store client with AWS SigV4 signing and local path support."""
+
+    def __init__(
+        self,
+        endpoint_url: str,
+        *,
+        access_key: str | None = None,
+        secret_key: str | None = None,
+        region: str = "us-east-1",
+    ) -> None:
         self._endpoint = endpoint_url.rstrip("/")
+        self._access_key = access_key
+        self._secret_key = secret_key
+        self._region = region
         self._client = httpx.AsyncClient(timeout=30.0)
 
+    def _build_s3_headers(
+        self, method: str, url: str, payload_bytes: bytes, extra_headers: dict[str, str] | None = None
+    ) -> dict[str, str]:
+        payload_hash = hashlib.sha256(payload_bytes).hexdigest()
+        headers: dict[str, str] = {"x-amz-content-sha256": payload_hash}
+        if extra_headers:
+            headers.update(extra_headers)
+        if not self._access_key or not self._secret_key:
+            return headers
+
+        parsed = urlsplit(url)
+        now = datetime.now(UTC)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now.strftime("%Y%m%d")
+        headers["host"] = parsed.netloc
+        headers["x-amz-date"] = amz_date
+
+        canon_uri = quote(parsed.path or "/", safe="/-_.~")
+        canon_headers_items = sorted((k.lower(), v.strip()) for k, v in headers.items())
+        canon_headers = "".join(f"{k}:{v}\n" for k, v in canon_headers_items)
+        signed_headers = ";".join(k for k, _ in canon_headers_items)
+        canon_req = (
+            f"{method.upper()}\n{canon_uri}\n{parsed.query}\n"
+            f"{canon_headers}\n{signed_headers}\n{payload_hash}"
+        )
+
+        cred_scope = f"{date_stamp}/{self._region}/s3/aws4_request"
+        req_digest = hashlib.sha256(canon_req.encode()).hexdigest()
+        string_to_sign = f"AWS4-HMAC-SHA256\n{amz_date}\n{cred_scope}\n{req_digest}"
+        k_date = _hmac_sha256(f"AWS4{self._secret_key}".encode(), date_stamp)
+        k_region = _hmac_sha256(k_date, self._region)
+        k_service = _hmac_sha256(k_region, "s3")
+        k_signing = _hmac_sha256(k_service, "aws4_request")
+        signature = hmac.new(
+            k_signing, string_to_sign.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+
+        headers["Authorization"] = (
+            f"AWS4-HMAC-SHA256 Credential={self._access_key}/{cred_scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        )
+        return headers
+
     async def put_object(self, bucket: str, key: str, data: bytes) -> str:
-        sha = __import__("hashlib").sha256(data).hexdigest()
+        sha = hashlib.sha256(data).hexdigest()
         url = f"{self._endpoint}/{bucket}/{key.lstrip('/')}"
-        resp = await self._client.put(url, content=data, headers={"x-amz-meta-sha256": sha})
+        headers = self._build_s3_headers("PUT", url, data, {"x-amz-meta-sha256": sha})
+        resp = await self._client.put(url, content=data, headers=headers)
         resp.raise_for_status()
         return f"s3://{bucket}/{key.lstrip('/')}"
 
     async def get_object(self, bucket: str, key: str) -> bytes:
         url = f"{self._endpoint}/{bucket}/{key.lstrip('/')}"
-        resp = await self._client.get(url)
+        headers = self._build_s3_headers("GET", url, b"")
+        resp = await self._client.get(url, headers=headers)
         resp.raise_for_status()
         return resp.content
 

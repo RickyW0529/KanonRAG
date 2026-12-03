@@ -101,6 +101,14 @@ class PostgresPartitionManager:
                 f"ON {chunk_part} (org_code, doc_category, visibility_tier) WHERE is_active = TRUE;"
             )
             await conn.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_chunk_emb_{sfx}_vis_cat "
+                f"ON {chunk_part} (visibility_tier, doc_category) WHERE is_active = TRUE;"
+            )
+            await conn.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_chunk_emb_{sfx}_bucket256 "
+                f"ON {chunk_part} ((get_byte(decode(md5(chunk_id), 'hex'), 0))) WHERE is_active = TRUE;"
+            )
+            await conn.execute(
                 f"CREATE INDEX IF NOT EXISTS idx_graph_emb_{sfx}_entity_hnsw "
                 f"ON {graph_part} USING hnsw (embedding vector_cosine_ops) "
                 f"WITH (m = 16, ef_construction = 128) WHERE target_type = 'ENTITY' AND is_active = TRUE;"
@@ -110,8 +118,85 @@ class PostgresPartitionManager:
                 f"ON {graph_part} USING hnsw (embedding vector_cosine_ops) "
                 f"WITH (m = 16, ef_construction = 128) WHERE target_type = 'FACT' AND is_active = TRUE;"
             )
+            await conn.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_graph_emb_{sfx}_bucket256 "
+                f"ON {graph_part} (target_type, (get_byte(decode(md5(target_id), 'hex'), 0))) WHERE is_active = TRUE;"
+            )
             await conn.execute(f"ANALYZE {chunk_part};")
             await conn.execute(f"ANALYZE {graph_part};")
+
+    async def drop_expired_daily_partitions(
+        self,
+        base_date: date | None = None,
+        retention_days: int = 7,
+        max_consumed_scn: int | None = None,
+    ) -> list[str]:
+        """Drop daily `kb_idempotency_keys` & `kb_outbox_events` partitions older than `retention_days` (SPEC-012 §2.6)."""
+        anchor = base_date or date.today()
+        cutoff = anchor - timedelta(days=retention_days)
+        cutoff_sfx = cutoff.strftime("%Y%m%d")
+        dropped: list[str] = []
+        async with self._pool.acquire() as conn:
+            for tbl in ("kb_idempotency_keys", "kb_outbox_events"):
+                rows = await conn.fetch(
+                    """
+                    SELECT c.relname AS part_name
+                    FROM pg_inherits i
+                    JOIN pg_class p ON p.oid = i.inhparent
+                    JOIN pg_class c ON c.oid = i.inhrelid
+                    WHERE p.relname = $1
+                      AND c.relname ~ ('^' || $1 || '_p[0-9]{8}$')
+                    ORDER BY c.relname ASC
+                    """,
+                    tbl,
+                )
+                for r in rows:
+                    pname = str(r["part_name"])
+                    sfx = pname.rsplit("_p", 1)[-1]
+                    if sfx >= cutoff_sfx:
+                        continue
+                    if tbl == "kb_outbox_events" and max_consumed_scn is not None:
+                        part_max_scn = await conn.fetchval(f"SELECT MAX(commit_scn) FROM {pname};")
+                        if part_max_scn is not None and int(part_max_scn) > max_consumed_scn:
+                            continue
+                    await conn.execute(f"DROP TABLE IF EXISTS {pname};")
+                    dropped.append(pname)
+        return dropped
+
+    async def drop_expired_monthly_audit_partitions(
+        self,
+        base_date: date | None = None,
+        retention_months: int = 12,
+    ) -> list[str]:
+        """Detach & drop monthly `kb_query_audit_log` partitions older than `retention_months` (SPEC-012 §2.6)."""
+        anchor = base_date or date.today()
+        cutoff_total = (anchor.year * 12 + (anchor.month - 1)) - retention_months
+        cy, cm = divmod(cutoff_total, 12)
+        cm += 1
+        cutoff_sfx = f"{cy:04d}{cm:02d}"
+        dropped: list[str] = []
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT c.relname AS part_name
+                FROM pg_inherits i
+                JOIN pg_class p ON p.oid = i.inhparent
+                JOIN pg_class c ON c.oid = i.inhrelid
+                WHERE p.relname = 'kb_query_audit_log'
+                  AND c.relname ~ '^kb_query_audit_log_p[0-9]{6}$'
+                ORDER BY c.relname ASC
+                """
+            )
+            for r in rows:
+                pname = str(r["part_name"])
+                sfx = pname.rsplit("_p", 1)[-1]
+                if sfx < cutoff_sfx:
+                    await conn.execute(
+                        f"ALTER TABLE kb_query_audit_log DETACH PARTITION {pname} CONCURRENTLY;"
+                    )
+                    await conn.execute(f"DROP TABLE IF EXISTS {pname};")
+                    dropped.append(pname)
+        return dropped
 
     async def detach_and_drop_vector_model_partitions(self, model_id: str) -> None:
         sfx = sanitize_model_partition_suffix(model_id)

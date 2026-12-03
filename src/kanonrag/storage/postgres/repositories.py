@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import re
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -30,7 +33,21 @@ from kanonrag.core.domain.models import (
     SecurityFilterPredicate,
     StepJournalRecord,
 )
+from kanonrag.storage.ports.interfaces import FORCE_PRIMARY_READ_VAR
 from kanonrag.storage.postgres.partition_manager import PostgresPartitionManager
+
+_TSV_LEXEME_RE = re.compile(r"'((?:''|[^'])+)'")
+
+
+def _parse_tsvector_tokens(raw_tsv: Any) -> list[str]:
+    if isinstance(raw_tsv, (list, tuple)):
+        return [str(x) for x in raw_tsv if x]
+    s = str(raw_tsv or "").strip()
+    if not s:
+        return []
+    if "'" in s:
+        return [m.replace("''", "'") for m in _TSV_LEXEME_RE.findall(s)]
+    return s.split()
 
 
 def _vec_to_pg(vec: list[float]) -> str:
@@ -87,6 +104,15 @@ def _row_to_fact(r: asyncpg.Record) -> FactRecord:
         ver_seq=int(r["ver_seq"]),
         ingested_at=r["ingested_at"],
         invalidated_at=r["invalidated_at"],
+        base_visibility_tier=r["effective_visibility_tier"]
+        if r["source_channel"] == "STRUCTURED_SYNC"
+        else None,
+        base_owner_org_codes=list(r["owner_org_codes"] or [])
+        if r["source_channel"] == "STRUCTURED_SYNC"
+        else [],
+        base_acl_roles=list(r["effective_acl_roles"] or [])
+        if r["source_channel"] == "STRUCTURED_SYNC"
+        else [],
     )
 
 
@@ -103,7 +129,7 @@ def _row_to_chunk(r: asyncpg.Record) -> ChunkRecord:
         raw_text=r["raw_text"],
         contextualized_text=r["contextualized_text"],
         table_coord_meta=json.loads(tmeta) if isinstance(tmeta, str) else tmeta,
-        tsv_tokens=str(r.get("tsv_tokens") or "").split(),
+        tsv_tokens=_parse_tsvector_tokens(r.get("tsv_tokens")),
         doc_category=r["doc_category"],
         org_code=r["org_code"],
         visibility_tier=r["visibility_tier"],
@@ -760,7 +786,7 @@ class PostgresTxSession:
             )
         else:
             await self._conn.execute(
-                "SELECT pg_logical_emit_message(true, 'kb_cdc', $1)", text
+                "SELECT pg_logical_emit_message(true, 'kb_cdc'::text, $1::text)", text
             )
 
     async def mark_idempotency_completed(
@@ -798,12 +824,58 @@ class PostgresRelationalStore:
         self._partition_mgr = PostgresPartitionManager(primary_pool)
         self._last_flush_lsn_hex = ZERO_LSN_HEX
         self._last_replica_lsn_hex = ZERO_LSN_HEX
+        self._last_lsn_probe_ms: int = 0
 
     def current_flush_lsn_hex(self) -> str:
         return self._last_flush_lsn_hex
 
     def replica_replay_lsn_hex(self) -> str:
         return self._last_replica_lsn_hex
+
+    async def refresh_lsn_watermarks(self, min_interval_ms: int = 50) -> None:
+        """Probe primary WAL flush LSN and replica WAL replay LSN for read-after-write routing."""
+        now_ms = int(time.time() * 1000)
+        if now_ms - self._last_lsn_probe_ms < min_interval_ms:
+            return
+        self._last_lsn_probe_ms = now_ms
+        try:
+            async with self._primary.acquire() as conn:
+                if self._cdc_mode == "outbox":
+                    scn = await conn.fetchval("SELECT last_value FROM seq_kb_outbox_scn")
+                    self._last_flush_lsn_hex = encode_lsn_hex(1, int_to_pg_lsn(int(scn or 1)), 0xFFFFF)
+                else:
+                    row = await conn.fetchrow(
+                        "SELECT timeline_id, pg_current_wal_flush_lsn()::text AS lsn FROM pg_control_checkpoint()"
+                    )
+                    if row and row["lsn"]:
+                        self._last_flush_lsn_hex = encode_lsn_hex(
+                            int(row["timeline_id"]), str(row["lsn"]), 0xFFFFF
+                        )
+            if not self._replicas:
+                self._last_replica_lsn_hex = self._last_flush_lsn_hex
+            else:
+                async with self._replicas[0].acquire() as rconn:
+                    if self._cdc_mode == "outbox":
+                        rscn = await rconn.fetchval(
+                            "SELECT COALESCE(MAX(commit_scn), 0) FROM kb_outbox_events WHERE created_date >= CURRENT_DATE - 1"
+                        )
+                        self._last_replica_lsn_hex = encode_lsn_hex(
+                            1, int_to_pg_lsn(int(rscn or 0)), 0xFFFFF
+                        )
+                    else:
+                        rrow = await rconn.fetchrow(
+                            """
+                            SELECT timeline_id,
+                                   COALESCE(pg_last_wal_replay_lsn(), pg_current_wal_flush_lsn())::text AS lsn
+                            FROM pg_control_checkpoint()
+                            """
+                        )
+                        if rrow and rrow["lsn"]:
+                            self._last_replica_lsn_hex = encode_lsn_hex(
+                                int(rrow["timeline_id"]), str(rrow["lsn"]), 0xFFFFF
+                            )
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Watermark LSN probe skipped: %s", exc)
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[PostgresTxSession]:
@@ -1174,7 +1246,7 @@ class PostgresRelationalStore:
     async def list_active_communities(
         self, doc_category: str | None = None, level: int | None = None
     ) -> list[CommunityRecord]:
-        async with self._primary.acquire() as conn:
+        async with self._read_pool().acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT * FROM kb_topic_communities
@@ -1209,51 +1281,57 @@ class PostgresRelationalStore:
             for r in rows
         ]
 
+    @staticmethod
+    async def _upsert_community_on_conn(
+        conn: asyncpg.Connection, community: CommunityRecord
+    ) -> None:
+        await conn.execute(
+            """
+            INSERT INTO kb_topic_communities (
+                community_id, parent_community_id, community_level, doc_category,
+                community_label, keyword_tags, core_entity_ids, relation_stats,
+                member_chunk_ids, rep_chunk_ids, member_count, is_active,
+                ver_tli, ver_lsn, ver_seq, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12,
+                $13, $14::pg_lsn, $15, $16
+            )
+            ON CONFLICT (community_id) DO UPDATE SET
+                parent_community_id = EXCLUDED.parent_community_id,
+                community_label = EXCLUDED.community_label,
+                keyword_tags = EXCLUDED.keyword_tags,
+                core_entity_ids = EXCLUDED.core_entity_ids,
+                relation_stats = EXCLUDED.relation_stats,
+                member_chunk_ids = EXCLUDED.member_chunk_ids,
+                rep_chunk_ids = EXCLUDED.rep_chunk_ids,
+                member_count = EXCLUDED.member_count,
+                is_active = EXCLUDED.is_active,
+                ver_tli = EXCLUDED.ver_tli,
+                ver_lsn = EXCLUDED.ver_lsn,
+                ver_seq = EXCLUDED.ver_seq,
+                updated_at = EXCLUDED.updated_at
+            """,
+            community.community_id,
+            community.parent_community_id,
+            community.community_level,
+            community.doc_category,
+            community.community_label,
+            community.keyword_tags,
+            community.core_entity_ids,
+            json.dumps(community.relation_stats, ensure_ascii=False),
+            community.member_chunk_ids,
+            community.rep_chunk_ids,
+            community.member_count,
+            community.is_active,
+            community.ver_tli,
+            community.ver_lsn,
+            community.ver_seq,
+            community.updated_at,
+        )
+
     async def upsert_community(self, community: CommunityRecord) -> None:
         async with self._primary.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO kb_topic_communities (
-                    community_id, parent_community_id, community_level, doc_category,
-                    community_label, keyword_tags, core_entity_ids, relation_stats,
-                    member_chunk_ids, rep_chunk_ids, member_count, is_active,
-                    ver_tli, ver_lsn, ver_seq, updated_at
-                ) VALUES (
-                    $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12,
-                    $13, $14::pg_lsn, $15, $16
-                )
-                ON CONFLICT (community_id) DO UPDATE SET
-                    parent_community_id = EXCLUDED.parent_community_id,
-                    community_label = EXCLUDED.community_label,
-                    keyword_tags = EXCLUDED.keyword_tags,
-                    core_entity_ids = EXCLUDED.core_entity_ids,
-                    relation_stats = EXCLUDED.relation_stats,
-                    member_chunk_ids = EXCLUDED.member_chunk_ids,
-                    rep_chunk_ids = EXCLUDED.rep_chunk_ids,
-                    member_count = EXCLUDED.member_count,
-                    is_active = EXCLUDED.is_active,
-                    ver_tli = EXCLUDED.ver_tli,
-                    ver_lsn = EXCLUDED.ver_lsn,
-                    ver_seq = EXCLUDED.ver_seq,
-                    updated_at = EXCLUDED.updated_at
-                """,
-                community.community_id,
-                community.parent_community_id,
-                community.community_level,
-                community.doc_category,
-                community.community_label,
-                community.keyword_tags,
-                community.core_entity_ids,
-                json.dumps(community.relation_stats, ensure_ascii=False),
-                community.member_chunk_ids,
-                community.rep_chunk_ids,
-                community.member_count,
-                community.is_active,
-                community.ver_tli,
-                community.ver_lsn,
-                community.ver_seq,
-                community.updated_at,
-            )
+            await self._upsert_community_on_conn(conn, community)
 
     async def replace_communities_for_category(
         self, doc_category: str, communities: list[CommunityRecord]
@@ -1261,7 +1339,7 @@ class PostgresRelationalStore:
         keep_ids = [c.community_id for c in communities]
         async with self._primary.acquire() as conn, conn.transaction():
             for c in sorted(communities, key=lambda x: x.community_level):
-                await self.upsert_community(c)
+                await self._upsert_community_on_conn(conn, c)
             await conn.execute(
                 """
                     UPDATE kb_topic_communities
@@ -1302,7 +1380,7 @@ class PostgresRelationalStore:
             return len(rows)
 
     def _read_pool(self, use_primary: bool = False) -> asyncpg.Pool:
-        if use_primary or not self._replicas:
+        if use_primary or FORCE_PRIMARY_READ_VAR.get() or not self._replicas:
             return self._primary
         return self._replicas[0]
 
@@ -1502,23 +1580,34 @@ class PostgresRelationalStore:
         clean_terms = [t.strip() for t in query_terms if t.strip()]
         if not clean_terms:
             return []
-        tsq = " | ".join(clean_terms)
         async with self._read_pool().acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT *, ts_rank_cd(tsv_tokens, to_tsquery('simple', $1), 32) AS bm25_like_score
-                FROM kb_chunks
-                WHERE (($2::date IS NULL AND is_active = TRUE)
-                       OR ($2::date IS NOT NULL AND valid_from <= $2 AND (valid_to IS NULL OR valid_to > $2)))
-                  AND tsv_tokens @@ to_tsquery('simple', $1)
-                  AND ($3::varchar[] IS NULL OR doc_category = ANY($3::varchar[]))
-                  AND ($4::varchar[] IS NULL OR doc_id = ANY($4::varchar[]))
-                  AND ($5::varchar[] IS NULL OR org_code = ANY($5::varchar[]))
-                  AND (visibility_tier = 'PUBLIC_FULL' OR (org_code = $6 AND acl_roles && $7::text[]))
+                WITH q AS (
+                    SELECT COALESCE(
+                        (SELECT string_agg(qpart::text, ' | ')::tsquery
+                         FROM (
+                             SELECT phraseto_tsquery('simple', term) AS qpart
+                             FROM unnest($1::text[]) AS term
+                         ) sub
+                         WHERE qpart <> ''::tsquery),
+                        ''::tsquery
+                    ) AS query
+                )
+                SELECT c.*, ts_rank_cd(c.tsv_tokens, q.query, 32) AS bm25_like_score
+                FROM kb_chunks c, q
+                WHERE q.query <> ''::tsquery
+                  AND (($2::date IS NULL AND c.is_active = TRUE)
+                       OR ($2::date IS NOT NULL AND c.valid_from <= $2 AND (c.valid_to IS NULL OR c.valid_to > $2)))
+                  AND c.tsv_tokens @@ q.query
+                  AND ($3::varchar[] IS NULL OR c.doc_category = ANY($3::varchar[]))
+                  AND ($4::varchar[] IS NULL OR c.doc_id = ANY($4::varchar[]))
+                  AND ($5::varchar[] IS NULL OR c.org_code = ANY($5::varchar[]))
+                  AND (c.visibility_tier = 'PUBLIC_FULL' OR (c.org_code = $6 AND c.acl_roles && $7::text[]))
                 ORDER BY bm25_like_score DESC
                 LIMIT $8
                 """,
-                tsq,
+                clean_terms,
                 as_of_valid_date,
                 doc_categories,
                 doc_ids,

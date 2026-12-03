@@ -27,7 +27,11 @@ def _validate_write_model(model_cls: type, raw: dict[str, Any], trace_id: str) -
         raise KanonError(
             code=ErrorCode.INVALID_ARGUMENT,
             message="Write/Governance request payload validation failed.",
-            details={"errors": exc.errors(include_url=False)},
+            details={
+                "errors": exc.errors(
+                    include_url=False, include_context=False, include_input=False
+                )
+            },
             trace_id=trace_id,
         ) from exc
 

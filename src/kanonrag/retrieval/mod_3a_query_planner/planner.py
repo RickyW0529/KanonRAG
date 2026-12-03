@@ -25,7 +25,7 @@ from kanonrag.retrieval.mod_3a_query_planner.session_watermarks import (
 from kanonrag.storage.ports.interfaces import RelationalStorePort, StateCachePort
 
 _CERT_IN_QUERY_RE = re.compile(
-    r"(?<![A-Za-z0-9])([0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10}|\d{17}[\dXx])(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])([0-9A-HJ-NPQRTUWXYa-hj-npqrtuwxy]{2}\d{6}[0-9A-HJ-NPQRTUWXYa-hj-npqrtuwxy]{10}|\d{17}[\dXx])(?![A-Za-z0-9])"
 )
 _DOC_NO_RE = re.compile(r"[\u4e00-\u9fffA-Za-z]{1,12}[〔\[（(]20\d{2}[〕\]）)]\d+号")
 _HIST_DATE_RE = re.compile(

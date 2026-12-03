@@ -49,7 +49,7 @@ uv run pytest -v
 ```text
 src/kanonrag/
 ├── app.py                              # 运行时装配容器与 FastAPI 应用工厂
-├── cli.py                              # 命令行入口（serve / demo / print-ddl）
+├── cli.py                              # 命令行入口（serve / worker / demo / print-ddl）
 ├── core/                               # 大模块：全局公共契约
 │   ├── config/settings.py              #   小模块：运行配置 / 全局参数表
 │   ├── codecs/                         #   小模块：编码与密码学工具

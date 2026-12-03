@@ -25,7 +25,10 @@ def sanitize_audit_request_payload(raw_payload: dict[str, Any]) -> dict[str, Any
     if isinstance(cleaned.get("items"), list):
         for item in cleaned["items"]:
             if isinstance(item, dict) and item.get("cert_no"):
-                item["cert_no"] = mask_cert_no(str(item["cert_no"]))
+                try:
+                    item["cert_no"] = mask_cert_no(str(item["cert_no"]))
+                except ValueError:
+                    item["cert_no"] = "****"
     return cleaned
 
 
@@ -155,3 +158,47 @@ class AuditAndSessionPostProcessor:
             for item in batch:
                 self._spillover_to_disk(item)
             return 0
+
+    async def replay_spillover_to_db(self, max_items: int = 500) -> int:
+        """Replay local JSONL audit spillover records back into `kb_query_audit_log` (SPEC-011 §4.2.3)."""
+        path = Path(self._settings.audit_spillover_path)
+        if not path.exists():
+            return 0
+        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines:
+            path.unlink(missing_ok=True)
+            return 0
+
+        to_replay = lines[:max_items]
+        remaining = lines[max_items:]
+        records: list[AuditLogRecord] = []
+        for ln in to_replay:
+            obj = json.loads(ln)
+            c_str = str(obj["created_at"]).replace("Z", "+00:00")
+            c_dt = datetime.fromisoformat(c_str)
+            if c_dt.tzinfo is None:
+                c_dt = c_dt.replace(tzinfo=UTC)
+            records.append(
+                AuditLogRecord(
+                    created_at=c_dt,
+                    trace_id=obj["trace_id"],
+                    caller_id=obj["caller_id"],
+                    org_code=obj["org_code"],
+                    access_roles=list(obj.get("access_roles") or []),
+                    endpoint=obj["endpoint"],
+                    query_mode=obj["query_mode"],
+                    request_payload=dict(obj.get("request_payload") or {}),
+                    hit_fact_ids=list(obj.get("hit_fact_ids") or []),
+                    hit_chunk_ids=list(obj.get("hit_chunk_ids") or []),
+                    degraded_operators=list(obj.get("degraded_operators") or []),
+                    graph_lsn=obj["graph_lsn"],
+                    doc_lsn=obj["doc_lsn"],
+                    latency_ms=int(obj["latency_ms"]),
+                )
+            )
+        await self._relational.insert_audit_logs(records)
+        if remaining:
+            path.write_text("\n".join(remaining) + "\n", encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+        return len(records)

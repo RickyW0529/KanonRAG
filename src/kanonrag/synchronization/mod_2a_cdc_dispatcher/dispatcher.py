@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from typing import Protocol
 
 from kanonrag.core.codecs.ids import compute_cdc_partition
 from kanonrag.core.codecs.lsn import ZERO_LSN_HEX
@@ -10,6 +11,10 @@ from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import CdcEventType
 from kanonrag.core.domain.models import CdcEventEnvelope
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
+
+
+class CdcBatchScannerPort(Protocol):
+    async def poll_ordered_batch(self, limit: int = 1000) -> list[CdcEventEnvelope]: ...
 
 
 class Mod2ACdcDispatcher:
@@ -20,13 +25,18 @@ class Mod2ACdcDispatcher:
         settings: KanonSettings,
         relational: RelationalStorePort,
         bus: EventBusPort,
+        outbox_scanner: CdcBatchScannerPort | None = None,
     ) -> None:
         self._settings = settings
         self._relational = relational
         self._bus = bus
+        self._outbox_scanner = outbox_scanner
         self._num_partitions = settings.sync_cdc_partitions
         self.last_sent_at_ms: list[int] = [0] * self._num_partitions
         self.latest_captured_lsn_hex: str = ZERO_LSN_HEX
+
+    def attach_outbox_scanner(self, scanner: CdcBatchScannerPort) -> None:
+        self._outbox_scanner = scanner
 
     async def dispatch_envelope(self, envelope: CdcEventEnvelope) -> int:
         if envelope.event_type == CdcEventType.HEARTBEAT.value and envelope.partition_id is not None:
@@ -50,6 +60,17 @@ class Mod2ACdcDispatcher:
         flush_lsn = self._relational.current_flush_lsn_hex()
         self.latest_captured_lsn_hex = max(self.latest_captured_lsn_hex, flush_lsn)
         return dispatched
+
+    async def poll_and_dispatch_once(self, limit: int = 1000) -> int:
+        """Poll OutboxGapBarrierScanner (production) or in-memory outbox (standalone) and dispatch to 64 partitions."""
+        if self._outbox_scanner is not None:
+            events = await self._outbox_scanner.poll_ordered_batch(limit=limit)
+            for ev in events:
+                await self.dispatch_envelope(ev)
+            flush_lsn = self._relational.current_flush_lsn_hex()
+            self.latest_captured_lsn_hex = max(self.latest_captured_lsn_hex, flush_lsn)
+            return len(events)
+        return await self.drain_standalone_outbox()
 
     async def emit_idle_heartbeats(self, force_all: bool = False) -> int:
         """Inject HEARTBEAT on partitions idle >= `sync_idle_partition_heartbeat_ms` (200ms)."""

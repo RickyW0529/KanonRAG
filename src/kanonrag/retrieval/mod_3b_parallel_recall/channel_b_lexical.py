@@ -52,7 +52,9 @@ class ChannelBLexicalRecall:
         if run_comm:
             comms = await self._relational.search_communities(
                 query_keywords=terms,
-                seed_entity_ids=list(bundle.seed_candidates.keys()) or plan.seed_entity_ids,
+                seed_entity_ids=list(
+                    dict.fromkeys([*bundle.seed_candidates.keys(), *plan.seed_entity_ids])
+                ),
                 doc_categories=plan.doc_categories,
                 limit=5,
             )

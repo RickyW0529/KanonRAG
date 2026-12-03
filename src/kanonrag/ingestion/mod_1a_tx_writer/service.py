@@ -490,18 +490,7 @@ class Mod1ATransactionService:
                 # 3. Ascending row-level lock over all involved entities
                 locked_entities = await tx.lock_entities_ascending(list(involved_eids))
 
-                # 4. Emit entity CDC events with derived visibility
-                for ent in prepared_entities:
-                    ent_locked = locked_entities[ent.entity_id]
-                    efacts = await tx.list_facts_for_entity(ent.entity_id)
-                    env_e = build_entity_cdc_envelope(
-                        tx, op_counter, ent_locked, derive_entity_visibility(ent_locked, efacts)
-                    )
-                    await tx.upsert_entity(ent_locked)
-                    await tx.emit_cdc_event(env_e)
-                    upserted_ent_cnt += 1
-
-                # 5. Apply bi-temporal segmentation & authority rank rules
+                # 4. Apply bi-temporal segmentation & authority rank rules FIRST so entity visibility reflects new facts
                 (
                     upserted_fact_cnt,
                     truncated_fact_cnt,
@@ -510,6 +499,27 @@ class Mod1ATransactionService:
                 ) = await apply_bitemporal_facts_in_tx(
                     tx, op_counter, cand_facts, locked_entities, ontology_rules, tx_now
                 )
+
+                # 5. Emit entity CDC events with derived visibility (for prepared entities & impacted PROVISIONAL endpoints)
+                prepared_ids = {ent.entity_id for ent in prepared_entities}
+                emit_eids = sorted(
+                    prepared_ids
+                    | {
+                        eid
+                        for eid, le in locked_entities.items()
+                        if le.entity_status == EntityStatus.PROVISIONAL.value
+                    }
+                )
+                for eid in emit_eids:
+                    ent_locked = locked_entities[eid]
+                    efacts = await tx.list_facts_for_entity(eid)
+                    env_e = build_entity_cdc_envelope(
+                        tx, op_counter, ent_locked, derive_entity_visibility(ent_locked, efacts)
+                    )
+                    await tx.upsert_entity(ent_locked)
+                    await tx.emit_cdc_event(env_e)
+                    if eid in prepared_ids:
+                        upserted_ent_cnt += 1
 
                 _, _, _, commit_lsn = tx.allocate_lsn(max(1, op_counter.seq))
                 resp = {
@@ -664,9 +674,7 @@ class Mod1ATransactionService:
                             surv = [cid for cid in f.source_chunk_ids if cid not in dead_set]
                             smap = await tx.get_chunks_by_ids(surv)
                             act_s = [ch for ch in smap.values() if ch.is_active]
-                            has_st = f.source_channel == "STRUCTURED_SYNC" and bool(
-                                f.base_visibility_tier
-                            )
+                            has_st = f.source_channel == "STRUCTURED_SYNC"
                             if not act_s and not has_st:
                                 f.valid_to = max(f.valid_from + timedelta(days=1), tx_now.date())
                                 f.invalidated_at = tx_now

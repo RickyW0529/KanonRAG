@@ -5,9 +5,10 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 
 from kanonrag.core.config.settings import KanonSettings
-from kanonrag.core.domain.enums import EntityType
+from kanonrag.core.domain.enums import EntityStatus, EntityType
 from kanonrag.core.domain.models import (
     CandidateEntitySeed,
+    EntityRecord,
     QueryPlan,
     RawRecallBundle,
     SecurityFilterPredicate,
@@ -28,13 +29,23 @@ class ChannelAGraphRecall:
         self._relational = relational
         self._graph = graph
 
+    async def is_entity_visible(
+        self, ent: EntityRecord, predicate: SecurityFilterPredicate
+    ) -> bool:
+        """Enforce PROVISIONAL strict-isolation visibility guard across all read entrypoints."""
+        if ent.entity_status == EntityStatus.MERGED.value:
+            return False
+        if ent.entity_status == EntityStatus.PROVISIONAL.value:
+            return await self._relational.has_visible_fact_for_entity(ent.entity_id, predicate)
+        return True
+
     async def locate_seeds(
         self, plan: QueryPlan, query_vec: list[float] | None, bundle: RawRecallBundle
     ) -> list[str]:
         # Sub-channel A1: Exact cert_no_hmac, explicit seed_entity_ids, and lexical trigram search
         for eid in plan.seed_entity_ids:
             ent, _ = await self._relational.resolve_entity_chain(eid)
-            if ent is not None:
+            if ent is not None and await self.is_entity_visible(ent, plan.security_predicate):
                 bundle.seed_candidates[ent.entity_id] = CandidateEntitySeed(
                     entity=ent, source="EXACT", score=1.0
                 )
@@ -46,7 +57,7 @@ class ChannelAGraphRecall:
                     found = await tx.find_entity_by_cert_hmac(etype, chmac)
                     if found:
                         ent, _ = await self._relational.resolve_entity_chain(found.entity_id)
-                        if ent:
+                        if ent and await self.is_entity_visible(ent, plan.security_predicate):
                             bundle.seed_candidates[ent.entity_id] = CandidateEntitySeed(
                                 entity=ent, source="EXACT", score=1.0
                             )
@@ -59,6 +70,8 @@ class ChannelAGraphRecall:
                 m_name, entity_type=m_type, limit=10
             )
             for ent, lscore in hits:
+                if not await self.is_entity_visible(ent, plan.security_predicate):
+                    continue
                 is_exact = (ent.canonical_name == m_name) or (m_name in ent.normalized_aliases)
                 src = "EXACT" if is_exact else "TRGM"
                 prev = bundle.seed_candidates.get(ent.entity_id)
@@ -204,6 +217,7 @@ class ChannelAGraphRecall:
                     rel_types=rel_types,
                     predicate=predicate,
                     supernode_degree_threshold=deg_cap,
+                    max_hops=max_hops,
                 )
                 for ev in rev_edges:
                     collected_fids.add(ev.fact_id)
@@ -247,7 +261,7 @@ class ChannelAGraphRecall:
         resolved_seeds: list[str] = []
         for sid in seed_ids:
             ent, _ = await self._relational.resolve_entity_chain(sid)
-            if ent:
+            if ent and await self.is_entity_visible(ent, predicate):
                 resolved_seeds.append(ent.entity_id)
                 bundle.entities[ent.entity_id] = ent
         if not resolved_seeds:

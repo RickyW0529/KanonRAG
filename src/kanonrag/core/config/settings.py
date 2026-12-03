@@ -64,6 +64,7 @@ class KanonSettings(BaseSettings):
     sync_cdc_partitions: int = Field(default=64, ge=1)
     sync_kafka_retention_days: int = Field(default=7, ge=1)
     sync_idle_partition_heartbeat_ms: int = Field(default=200, ge=20)
+    sync_outbox_gap_timeout_ms: int = Field(default=3000, ge=100)
     sync_reconcile_bucket_count: int = 256
     sync_reconcile_max_auto_repair: int = Field(default=2000, ge=1)
     active_embedding_model_id: str = "emb-zh-v1"
@@ -93,6 +94,9 @@ class KanonSettings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     kafka_bootstrap_servers: str = "localhost:9092"
     minio_endpoint: str = "http://localhost:9000"
+    minio_access_key: str = "minioadmin"
+    minio_secret_key: str = "minioadminpassword"
+    minio_region: str = "us-east-1"
     mineru_endpoint: str = "http://localhost:8090"
     model_spi_base_url: str = "http://localhost:8088"
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -31,7 +33,14 @@ from kanonrag.storage.neo4j.graph_store import Neo4jGraphStore
 from kanonrag.storage.ports.interfaces import StorageBundle
 from kanonrag.storage.postgres.repositories import PostgresRelationalStore
 from kanonrag.storage.redis_cache.state_store import RedisStateStore
-from kanonrag.synchronization.mod_2a_cdc_dispatcher.dispatcher import Mod2ACdcDispatcher
+from kanonrag.synchronization.mod_2a_cdc_dispatcher.capture import (
+    OutboxGapBarrierScanner,
+    PostgresLogicalSlotScanner,
+)
+from kanonrag.synchronization.mod_2a_cdc_dispatcher.dispatcher import (
+    CdcBatchScannerPort,
+    Mod2ACdcDispatcher,
+)
 from kanonrag.synchronization.mod_2b_view_sync.community_builder import TopicCommunityBuilder
 from kanonrag.synchronization.mod_2b_view_sync.graph_consumer import GraphAndCommunityConsumer
 from kanonrag.synchronization.mod_2b_view_sync.model_switcher import VectorModelSwitcher
@@ -42,7 +51,7 @@ from kanonrag.synchronization.mod_2c_reconciler.watermark import WatermarkContro
 
 async def build_production_storage_bundle(
     settings: KanonSettings,
-) -> tuple[StorageBundle, list[object]]:
+) -> tuple[StorageBundle, list[object], CdcBatchScannerPort]:
     """Connect PostgreSQL 16 (`asyncpg`), Neo4j 5.x, Redis 7.x Lua, Kafka KRaft & MinIO."""
     primary_pool = await asyncpg.create_pool(dsn=settings.postgres_primary_dsn, min_size=2, max_size=16)
     replica_pools = [
@@ -54,6 +63,16 @@ async def build_production_storage_bundle(
         replica_pools=replica_pools,
         cdc_mode=settings.cdc_capture_mode,
     )
+    await rel_store.refresh_lsn_watermarks(min_interval_ms=0)
+
+    cdc_scanner: CdcBatchScannerPort
+    if settings.cdc_capture_mode == "outbox":
+        cdc_scanner = OutboxGapBarrierScanner(
+            primary_pool, gap_timeout_ms=settings.sync_outbox_gap_timeout_ms
+        )
+    else:
+        cdc_scanner = PostgresLogicalSlotScanner(primary_pool)
+
     graph_store = Neo4jGraphStore.from_credentials(
         uri=settings.neo4j_uri,
         user=settings.neo4j_user,
@@ -65,7 +84,12 @@ async def build_production_storage_bundle(
         num_partitions=settings.sync_cdc_partitions,
     )
     await kafka_bus.start()
-    minio_store = MinioHttpObjectStore(settings.minio_endpoint)
+    minio_store = MinioHttpObjectStore(
+        settings.minio_endpoint,
+        access_key=settings.minio_access_key,
+        secret_key=settings.minio_secret_key,
+        region=settings.minio_region,
+    )
 
     closables: list[object] = [primary_pool, *replica_pools, graph_store, redis_store, kafka_bus, minio_store]
     bundle = StorageBundle(
@@ -75,7 +99,7 @@ async def build_production_storage_bundle(
         bus=kafka_bus,
         objects=minio_store,
     )
-    return bundle, closables
+    return bundle, closables, cdc_scanner
 
 
 class KanonRuntime:
@@ -181,16 +205,28 @@ class KanonRuntime:
             self.spi_client,
         )
 
+    async def close(self) -> None:
+        """Flush buffered audit records and close outbound HTTP/2 connection pools."""
+        await self.retrieval.audit.flush_audit_batch(max_items=8192)
+        pools = getattr(self.spi_client, "_pools", None)
+        if pools is not None:
+            await pools.close()
+
     async def sync_once(self, *, run_leiden: bool = False) -> dict[str, int | str]:
         """Run one full pass of MOD-1B -> MOD-2A (+ idle heartbeats) -> MOD-2B-1 & MOD-2B-2 -> MOD-2C watermarks."""
+        refresh_fn = getattr(self.storage.relational, "refresh_lsn_watermarks", None)
+        if callable(refresh_fn):
+            await refresh_fn(min_interval_ms=0)
         parsed_docs = await self.mod_1b.drain_queue_once(max_tasks=50)
-        cdc_dispatched = await self.mod_2a.drain_standalone_outbox()
+        cdc_dispatched = await self.mod_2a.poll_and_dispatch_once()
         heartbeats = await self.mod_2a.emit_idle_heartbeats(force_all=True)
         graph_events = await self.graph_consumer.poll_all_partitions_once(max_per_partition=500)
         vec_events = await self.vector_consumer.poll_all_partitions_once(max_per_partition=500)
         if run_leiden:
             for cat in ("POLICY", "REPORT", "AUDIT", "EXTERNAL"):
                 await self.community_builder.recompute_leiden_for_category(cat)
+        await self.retrieval.audit.flush_audit_batch(max_items=500)
+        await self.retrieval.audit.replay_spillover_to_db(max_items=500)
         g_lsn, d_lsn = await self.storage.cache.get_dual_watermarks()
         return {
             "parsed_docs": len(parsed_docs),
@@ -202,10 +238,52 @@ class KanonRuntime:
             "doc_lsn": d_lsn,
         }
 
+    async def run_background_workers(
+        self,
+        stop_event: asyncio.Event | None = None,
+        *,
+        poll_interval_ms: int = 100,
+    ) -> None:
+        """Continuous daemon loop driving MOD-1B, MOD-2A, MOD-2B, MOD-2C & MOD-3D spillover replay."""
+        reconcile_bucket_cursor = 0
+        last_reconcile_ms = 0
+        last_leiden_ms = 0
+
+        while stop_event is None or not stop_event.is_set():
+            refresh_fn = getattr(self.storage.relational, "refresh_lsn_watermarks", None)
+            if callable(refresh_fn):
+                await refresh_fn()
+            await self.mod_1b.drain_queue_once(max_tasks=10)
+            await self.mod_2a.poll_and_dispatch_once(limit=500)
+            await self.mod_2a.emit_idle_heartbeats(force_all=False)
+            await self.graph_consumer.poll_all_partitions_once(max_per_partition=200)
+            await self.vector_consumer.poll_all_partitions_once(max_per_partition=200)
+            await self.retrieval.audit.flush_audit_batch(max_items=200)
+            await self.retrieval.audit.replay_spillover_to_db(max_items=100)
+
+            now_ms = int(time.time() * 1000)
+            if now_ms - last_reconcile_ms >= 5000:
+                last_reconcile_ms = now_ms
+                b_id = reconcile_bucket_cursor % self.settings.sync_reconcile_bucket_count
+                reconcile_bucket_cursor += 1
+                for lk in ("GRAPH_FACT", "VEC_CHUNK", "VEC_ENTITY", "VEC_FACT"):
+                    await self.reconciler.reconcile_single_bucket(lk, b_id)
+                if b_id == 0:
+                    await self.reconciler.reconcile_community_coverage()
+
+            if now_ms - last_leiden_ms >= 900_000:
+                last_leiden_ms = now_ms
+                for cat in ("POLICY", "REPORT", "AUDIT", "EXTERNAL"):
+                    await self.community_builder.recompute_leiden_for_category(cat)
+
+            await asyncio.sleep(poll_interval_ms / 1000.0)
+
 
 def create_app(
     runtime: KanonRuntime | None = None,
     settings: KanonSettings | None = None,
+    *,
+    enable_background_workers: bool = False,
 ) -> FastAPI:
     cfg = settings or (runtime.settings if runtime else get_settings())
     explicit_runtime = runtime is not None
@@ -213,18 +291,31 @@ def create_app(
     @asynccontextmanager
     async def _lifespan(app_inst: FastAPI) -> AsyncIterator[None]:
         closables: list[object] = []
+        worker_stop = asyncio.Event()
+        worker_task: asyncio.Task[None] | None = None
         if not explicit_runtime and cfg.runtime_mode == "production":
-            prod_bundle, closables = await build_production_storage_bundle(cfg)
-            app_inst.state.kanon_runtime = KanonRuntime(settings=cfg, storage=prod_bundle)
+            prod_bundle, closables, cdc_scanner = await build_production_storage_bundle(cfg)
+            prod_rt = KanonRuntime(settings=cfg, storage=prod_bundle)
+            prod_rt.mod_2a.attach_outbox_scanner(cdc_scanner)
+            app_inst.state.kanon_runtime = prod_rt
+        if enable_background_workers:
+            worker_task = asyncio.create_task(
+                app_inst.state.kanon_runtime.run_background_workers(worker_stop)
+            )
         try:
             yield
         finally:
+            if worker_task is not None:
+                worker_stop.set()
+                worker_task.cancel()
+                await asyncio.gather(worker_task, return_exceptions=True)
+            active_rt: KanonRuntime | None = getattr(app_inst.state, "kanon_runtime", None)
+            if active_rt is not None and not explicit_runtime:
+                await active_rt.close()
             for res in closables:
                 close_fn = getattr(res, "close", None)
                 if callable(close_fn):
                     await close_fn()
-
-    rt = runtime or KanonRuntime(settings=cfg)
 
     app = FastAPI(
         title="KanonRAG Engine",
@@ -232,7 +323,10 @@ def create_app(
         description="Enterprise bi-temporal knowledge graph and hybrid document retrieval engine",
         lifespan=_lifespan,
     )
-    app.state.kanon_runtime = rt
+    if runtime is not None:
+        app.state.kanon_runtime = runtime
+    elif cfg.runtime_mode == "standalone":
+        app.state.kanon_runtime = KanonRuntime(settings=cfg)
 
     @app.exception_handler(KanonError)
     async def _handle_kanon_error(request: Request, exc: KanonError) -> JSONResponse:
@@ -245,13 +339,14 @@ def create_app(
         return build_validation_error_response(request, exc)
 
     @app.get("/healthz", tags=["System"])
-    async def healthz() -> dict[str, str]:
-        g_lsn, d_lsn = await rt.storage.cache.get_dual_watermarks()
+    async def healthz(request: Request) -> dict[str, str]:
+        cur_rt: KanonRuntime = request.app.state.kanon_runtime
+        g_lsn, d_lsn = await cur_rt.storage.cache.get_dual_watermarks()
         return {
             "status": "ok",
-            "runtime_mode": rt.settings.runtime_mode,
-            "gateway_role": rt.settings.gateway_role,
-            "active_embedding_model_id": rt.settings.active_embedding_model_id,
+            "runtime_mode": cur_rt.settings.runtime_mode,
+            "gateway_role": cur_rt.settings.gateway_role,
+            "active_embedding_model_id": cur_rt.settings.active_embedding_model_id,
             "graph_lsn": g_lsn,
             "doc_lsn": d_lsn,
         }

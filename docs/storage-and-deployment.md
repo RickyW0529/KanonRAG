@@ -65,9 +65,9 @@ docker compose up -d
 uv run kanonrag print-ddl --target neo4j | docker exec -i kanonrag-neo4j cypher-shell -u neo4j -p kanonrag_graph
 ```
 
-### 3.2 分离启动读写网关实例池
+### 3.2 分离启动读写网关与后台同步消费进程
 
-生产环境可将只读查询网关与写入治理网关拆分为独立进程组部署：
+生产环境可将只读查询网关、写入治理网关与异步派生同步进程拆分为独立进程组部署：
 
 ```bash
 # 启动只读查询网关池（仅暴露 5 个 /v1/query/* 接口）
@@ -75,6 +75,9 @@ uv run kanonrag serve --mode production --gateway-role read --host 0.0.0.0 --por
 
 # 启动写入与治理网关池（仅暴露 5 个 /v1/ingestion/* 与 /v1/governance/* 接口）
 uv run kanonrag serve --mode production --gateway-role write --host 0.0.0.0 --port 8002
+
+# 启动文档异步管线（MOD-1B）、CDC 顺序分发与双视图消费（MOD-2A/2B）、256 分桶对账（MOD-2C）守护进程
+uv run kanonrag worker --mode production
 ```
 
 ---

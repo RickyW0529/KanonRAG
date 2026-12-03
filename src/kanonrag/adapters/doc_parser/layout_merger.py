@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -135,8 +136,10 @@ def merge_cross_page_tables(fragments: list[RawTableFragment]) -> list[ParsedBlo
             )
             if same_header:
                 data_rows.extend(_nfkc_row(r) for r in nxt.rows[1:])
-            elif nxt.has_continuation_marker or same_data_mode:
+            elif nxt.has_continuation_marker and (same_data_mode or not data_rows):
                 data_rows.extend(_nfkc_row(r) for r in nxt.rows)
+            elif nxt.has_continuation_marker:
+                raise LayoutQualityGateError("TABLE_COLUMN_MISALIGNMENT")
             else:
                 break
 
@@ -162,10 +165,11 @@ def check_ocr_quality(page_ocr_confidences: list[float], threshold: float = 0.90
     """Validate single-page OCR confidence >= threshold; return min_page_ocr."""
     if not page_ocr_confidences:
         return 1.00
-    min_ocr = round(min(float(c) for c in page_ocr_confidences), 2)
-    if min_ocr < threshold:
-        raise LayoutQualityGateError("LOW_OCR_CONFIDENCE", min_ocr=min_ocr)
-    return min_ocr
+    raw_min = min(float(c) for c in page_ocr_confidences)
+    if raw_min < threshold:
+        floored = math.floor(raw_min * 100.0 + 1e-9) / 100.0
+        raise LayoutQualityGateError("LOW_OCR_CONFIDENCE", min_ocr=floored)
+    return round(raw_min, 2)
 
 
 _CN_CHAPTER_RE = re.compile(r"^(第[一二三四五六七八九十百零\d]+章)\s*(.*)$")

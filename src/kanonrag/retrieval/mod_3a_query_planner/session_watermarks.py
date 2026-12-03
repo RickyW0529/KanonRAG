@@ -11,7 +11,11 @@ from kanonrag.core.codecs.lsn import ZERO_LSN_HEX
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import DegradedOperator
 from kanonrag.core.domain.models import ReadRequestContext
-from kanonrag.storage.ports.interfaces import RelationalStorePort, StateCachePort
+from kanonrag.storage.ports.interfaces import (
+    FORCE_PRIMARY_READ_VAR,
+    RelationalStorePort,
+    StateCachePort,
+)
 
 _COMPANY_PRONOUNS = ("该公司", "这家企业", "上述公司", "目标集团", "借款人", "申请人")
 _PERSON_PRONOUNS = ("其本人", "该自然人", "原法人")
@@ -27,19 +31,26 @@ async def bind_watermarks_and_replica(
     cache: StateCachePort,
 ) -> bool:
     """Read `graph_lsn` & `doc_lsn` and decide whether to fall back from replica to primary (SPEC-008 §4.2)."""
+    refresh_fn = getattr(relational, "refresh_lsn_watermarks", None)
+    if callable(refresh_fn):
+        await refresh_fn()
+
     g_lsn, d_lsn = await cache.get_dual_watermarks()
     ctx.graph_lsn = g_lsn or ZERO_LSN_HEX
     ctx.doc_lsn = d_lsn or ZERO_LSN_HEX
 
     required_lsn = max(min_watermark_lsn or ZERO_LSN_HEX, ctx.graph_lsn, ctx.doc_lsn)
     if required_lsn == ZERO_LSN_HEX:
+        FORCE_PRIMARY_READ_VAR.set(False)
         return False
 
     # Compare target (tli, lsn) prefix [0:20] against replica replay position
     replica_lsn = relational.replica_replay_lsn_hex()
     if replica_lsn[:20] < required_lsn[:20]:
         ctx.mark_degraded(DegradedOperator.REPLICA_FALLBACK.value)
+        FORCE_PRIMARY_READ_VAR.set(True)
         return True
+    FORCE_PRIMARY_READ_VAR.set(False)
     return False
 
 

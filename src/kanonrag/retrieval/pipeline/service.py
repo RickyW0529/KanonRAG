@@ -138,7 +138,7 @@ class OnlineRetrievalPipeline:
         bundle = RawRecallBundle()
         for sid in payload["start_entity_ids"]:
             ent, _ = await self._relational.resolve_entity_chain(sid)
-            if ent:
+            if ent and await self.mod_3b.channel_a.is_entity_visible(ent, predicate):
                 resolved_starts.append(ent.entity_id)
                 bundle.entities[ent.entity_id] = ent
 

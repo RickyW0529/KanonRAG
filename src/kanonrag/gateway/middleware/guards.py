@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -298,9 +299,12 @@ def build_kanon_error_response(request: Request, err: KanonError) -> JSONRespons
     trace_id = err.trace_id or getattr(request.state, "trace_id", None) or make_trace_id()
     hdrs = {"X-Trace-Id": trace_id, **err.headers}
     log_desensitized_access(request, err.http_status)
+    safe_body = jsonable_encoder(
+        err.to_response_body(trace_id), custom_encoder={Exception: str}
+    )
     return JSONResponse(
         status_code=err.http_status,
-        content=err.to_response_body(trace_id),
+        content=safe_body,
         headers=hdrs,
     )
 

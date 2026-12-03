@@ -94,6 +94,41 @@ def make_community_id(
     return f"comm_{doc_category.lower()}_l{community_level}_{digest}"
 
 
+def _jcs_format_float(val: float) -> str:
+    """Format IEEE-754 binary64 float per RFC 8785 §3.2.2.3 (ECMAScript Number::toString)."""
+    if not math.isfinite(val):
+        raise ValueError("RFC 8785 JCS forbids NaN or Infinity")
+    if val == 0.0:
+        return "0"
+    sign = "-" if val < 0.0 else ""
+    mant, _, exp_part = repr(abs(val)).lower().partition("e")
+    exp = int(exp_part) if exp_part else 0
+    if "." in mant:
+        int_part, frac_part = mant.split(".")
+        raw_digits = int_part + frac_part
+        dec_exp = exp - len(frac_part)
+    else:
+        raw_digits = mant
+        dec_exp = exp
+    stripped_leading = raw_digits.lstrip("0")
+    digits = stripped_leading.rstrip("0")
+    dec_exp += len(stripped_leading) - len(digits)
+    k = len(digits)
+    n = dec_exp + k
+    if k <= n <= 21:
+        body = digits + ("0" * (n - k))
+    elif 0 < n <= 21:
+        body = f"{digits[:n]}.{digits[n:]}"
+    elif -6 < n <= 0:
+        body = f"0.{'0' * (-n)}{digits}"
+    else:
+        sci_exp = n - 1
+        exp_sign = "+" if sci_exp > 0 else "-"
+        mant_str = digits if k == 1 else f"{digits[0]}.{digits[1:]}"
+        body = f"{mant_str}e{exp_sign}{abs(sci_exp)}"
+    return f"{sign}{body}"
+
+
 def _jcs_format_value(val: Any) -> str:
     if val is None:
         return "null"
@@ -104,20 +139,14 @@ def _jcs_format_value(val: Any) -> str:
     if isinstance(val, int):
         return str(val)
     if isinstance(val, float):
-        if not math.isfinite(val):
-            raise ValueError("RFC 8785 JCS forbids NaN or Infinity")
-        if val == 0.0:
-            return "0"
-        if val.is_integer() and abs(val) < 1e21:
-            return str(int(val))
-        return json.dumps(val, ensure_ascii=False)
+        return _jcs_format_float(val)
     if isinstance(val, str):
         return json.dumps(val, ensure_ascii=False)
     if isinstance(val, (list, tuple)):
         return "[" + ",".join(_jcs_format_value(item) for item in val) + "]"
     if isinstance(val, dict):
-        # Sort keys by Unicode code point order per SPEC-000 §3.2
-        sorted_items = sorted(val.items(), key=lambda kv: [ord(ch) for ch in str(kv[0])])
+        # Sort keys lexicographically by UTF-16 code units per RFC 8785 §3.2.3
+        sorted_items = sorted(val.items(), key=lambda kv: str(kv[0]).encode("utf-16-be"))
         parts = [f"{json.dumps(str(k), ensure_ascii=False)}:{_jcs_format_value(v)}" for k, v in sorted_items]
         return "{" + ",".join(parts) + "}"
     raise TypeError(f"Unsupported type for RFC 8785 JCS serialization: {type(val)!r}")

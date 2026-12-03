@@ -87,9 +87,13 @@ class Mod3BParallelRecallCoordinator:
             asyncio.create_task(_run_b()),
             asyncio.create_task(_run_c()),
         ]
-        _, pending = await asyncio.wait(tasks, timeout=stage_budget_sec)
+        done, pending = await asyncio.wait(tasks, timeout=stage_budget_sec)
+        for d in done:
+            _ = d.exception()
         for p in pending:
             p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         return bundle
 
     async def recall_documents_hybrid(

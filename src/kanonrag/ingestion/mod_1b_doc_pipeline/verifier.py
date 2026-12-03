@@ -54,8 +54,16 @@ def verify_exact_evidence_in_chunk(item: dict[str, Any], chunk: ChunkRecord) -> 
         subj_norm = norm_quote(str(item.get("subj_name", "")))
         obj_norm = norm_quote(str(item.get("obj_name", "")))
         pronouns = ("本公司", "本集团", "本行", "申请人", "借款人", "该公司")
+        subj_stem = re.sub(
+            r"(?:集团有限公司|股份有限公司|有限责任公司|有限公司|集团|公司)$", "", subj_norm
+        )
         subj_ok = bool(subj_norm) and (
-            subj_norm in n_ctx or any(p in n_raw for p in pronouns)
+            subj_norm in n_ctx
+            or (
+                any(p in n_raw for p in pronouns)
+                and len(subj_stem) >= 2
+                and subj_stem in n_ctx
+            )
         )
         obj_ok = bool(obj_norm) and (obj_norm in n_ctx)
         return subj_ok and obj_ok

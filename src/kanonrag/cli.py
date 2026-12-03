@@ -11,7 +11,7 @@ from importlib import resources
 import httpx
 import uvicorn
 
-from kanonrag.app import KanonRuntime, create_app
+from kanonrag.app import KanonRuntime, build_production_storage_bundle, create_app
 from kanonrag.core.config.settings import KanonSettings
 
 
@@ -187,7 +187,7 @@ async def run_interactive_demo() -> dict[str, object]:
         r_query.raise_for_status()
         evidence = r_query.json()
 
-        # 4. Query historical bi-temporal snapshot (`2024-05-01` -> returns पूर्व legal rep 陈建国!)
+        # 4. Query historical bi-temporal snapshot (`2024-05-01` -> returns former legal rep 陈建国!)
         huadong_id = next(
             e["entity_id"]
             for e in evidence["entities"]
@@ -228,6 +228,27 @@ async def run_interactive_demo() -> dict[str, object]:
     return summary
 
 
+async def _run_worker_cli(cfg: KanonSettings, *, once: bool) -> dict[str, int | str] | None:
+    closables: list[object] = []
+    if cfg.runtime_mode == "production":
+        bundle, closables, cdc_scanner = await build_production_storage_bundle(cfg)
+        rt = KanonRuntime(settings=cfg, storage=bundle)
+        rt.mod_2a.attach_outbox_scanner(cdc_scanner)
+    else:
+        rt = KanonRuntime(settings=cfg)
+    try:
+        if once:
+            return await rt.sync_once(run_leiden=True)
+        await rt.run_background_workers()
+        return None
+    finally:
+        await rt.close()
+        for res in closables:
+            close_fn = getattr(res, "close", None)
+            if callable(close_fn):
+                await close_fn()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="kanonrag", description="KanonRAG CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -236,10 +257,24 @@ def main() -> None:
     serve_p.add_argument("--host", default="127.0.0.1")
     serve_p.add_argument("--port", type=int, default=8000)
     serve_p.add_argument(
-        "--mode", choices=["standalone", "production"], default="standalone"
+        "--mode", choices=["standalone", "production"], default=None
     )
     serve_p.add_argument(
-        "--gateway-role", choices=["all", "read", "write"], default="all"
+        "--gateway-role", choices=["all", "read", "write"], default=None
+    )
+    serve_p.add_argument(
+        "--with-workers",
+        action="store_true",
+        help="Run MOD-1B/2A/2B/2C background workers inside the gateway process",
+    )
+
+    worker_p = sub.add_parser(
+        "worker",
+        help="Run asynchronous MOD-1B ingestion, MOD-2A/2B CDC view sync, and MOD-2C reconciliation worker",
+    )
+    worker_p.add_argument("--mode", choices=["standalone", "production"], default=None)
+    worker_p.add_argument(
+        "--once", action="store_true", help="Execute one full sync + Leiden pass and exit"
     )
 
     sub.add_parser("demo", help="Run zero-infrastructure end-to-end hybrid retrieval walkthrough")
@@ -268,9 +303,22 @@ def main() -> None:
         print(ddl_text)
         return
 
+    if args.command == "worker":
+        overrides = {"runtime_mode": args.mode} if args.mode is not None else {}
+        cfg = KanonSettings(**overrides)
+        out = asyncio.run(_run_worker_cli(cfg, once=bool(args.once)))
+        if out is not None:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+
     if args.command == "serve":
-        cfg = KanonSettings(runtime_mode=args.mode, gateway_role=args.gateway_role)
-        app = create_app(settings=cfg)
+        overrides = {}
+        if args.mode is not None:
+            overrides["runtime_mode"] = args.mode
+        if args.gateway_role is not None:
+            overrides["gateway_role"] = args.gateway_role
+        cfg = KanonSettings(**overrides)
+        app = create_app(settings=cfg, enable_background_workers=bool(args.with_workers))
         uvicorn.run(app, host=args.host, port=args.port)
 
 

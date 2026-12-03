@@ -11,9 +11,9 @@ import unicodedata
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 _INTERNAL_STRIP_RE = re.compile(r"[\s\u3000\-]+")
-# 18-char Unified Social Credit Code or PRC Resident ID pattern for audit log scrubbing
+# 18-char Unified Social Credit Code (case-insensitive) or PRC Resident ID pattern for audit log scrubbing
 _SENSITIVE_CERT_IN_TEXT_RE = re.compile(
-    r"(?<![A-Za-z0-9])([0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10}|\d{17}[\dXx])(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])([0-9A-HJ-NPQRTUWXYa-hj-npqrtuwxy]{2}\d{6}[0-9A-HJ-NPQRTUWXYa-hj-npqrtuwxy]{10}|\d{17}[\dXx])(?![A-Za-z0-9])"
 )
 
 

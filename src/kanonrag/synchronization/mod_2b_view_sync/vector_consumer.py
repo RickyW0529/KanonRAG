@@ -108,9 +108,59 @@ class DualVectorConsumer:
             else:
                 flat.append(env)
 
-        pending_embed: list[tuple[str, CdcEventEnvelope, str]] = []  # (kind, env, text)
+        # Stage 1: Pre-compute micro-batched embeddings for standard upserts while preserving exact event indices
+        batch_embed_specs: list[tuple[int, str]] = []  # (flat_idx, semantic_text)
+        sem_text_by_idx: dict[int, str] = {}
+        for idx, env in enumerate(flat):
+            ev_t = env.event_type
+            p = env.payload
+            if ev_t in (
+                CdcEventType.HEARTBEAT.value,
+                CdcEventType.DOC_UPSERT.value,
+                CdcEventType.CHUNK_DEACTIVATE.value,
+                CdcEventType.FACT_ARCHIVE.value,
+            ):
+                continue
+            if ev_t == CdcEventType.ENTITY_UPSERT.value and p.get("entity_status") == "MERGED":
+                continue
 
-        for env in flat:
+            sem: str | None = None
+            if ev_t == CdcEventType.CHUNK_UPSERT.value:
+                sem = p["contextualized_text"]
+            elif ev_t == CdcEventType.ENTITY_UPSERT.value:
+                sem = format_entity_semantic_text(
+                    p["entity_type"],
+                    p["canonical_name"],
+                    list(p.get("normalized_aliases") or []),
+                    p.get("risk_status", "正常"),
+                )
+            elif ev_t == CdcEventType.FACT_UPSERT.value:
+                sem = format_fact_semantic_text(
+                    p["rel_type"],
+                    p.get("rel_sub_type") or "",
+                    p.get("subj_canonical_name") or p["subj_entity_id"],
+                    p.get("obj_canonical_name") or p["obj_entity_id"],
+                    p.get("rel_props") or {},
+                    str(p["valid_from"]),
+                    p.get("valid_to"),
+                )
+
+            if sem is not None:
+                sem_text_by_idx[idx] = sem
+                if not p.get("scalar_only_change", False):
+                    batch_embed_specs.append((idx, sem))
+
+        precomputed_vecs: dict[str, dict[int, list[float]]] = {m: {} for m in target_models}
+        if batch_embed_specs:
+            texts = [t for _, t in batch_embed_specs]
+            for model_id in target_models:
+                vecs = await self._spi.embed_passages_offline(texts, model_id=model_id)
+                for (f_idx, _), vec in zip(batch_embed_specs, vecs, strict=True):
+                    precomputed_vecs[model_id][f_idx] = vec
+
+        # Stage 2: Apply all events strictly in partition sequence order so same-key UPSERT -> ARCHIVE never invert
+        now = datetime.now(UTC)
+        for idx, env in enumerate(flat):
             comp = decode_lsn_hex(env.lsn_hex)
             ev_t = env.event_type
             p = env.payload
@@ -119,7 +169,6 @@ class DualVectorConsumer:
             if ev_t in (CdcEventType.HEARTBEAT.value, CdcEventType.DOC_UPSERT.value):
                 continue
 
-            # Fast path 1: Deactivation events skip `/spi/v1/embeddings`
             if ev_t == CdcEventType.CHUNK_DEACTIVATE.value:
                 await self._relational.update_chunk_embedding_scalars(
                     target_models,
@@ -168,7 +217,6 @@ class DualVectorConsumer:
                 )
                 continue
 
-            # Fast path 2: Scalar-only permission updates skip `/spi/v1/embeddings` if row exists
             if p.get("scalar_only_change", False):
                 if ev_t == CdcEventType.CHUNK_UPSERT.value:
                     updated = await self._relational.update_chunk_embedding_scalars(
@@ -203,41 +251,15 @@ class DualVectorConsumer:
                     if updated >= len(target_models):
                         continue
 
-            # Standard path: queue for micro-batched passage embedding
-            if ev_t == CdcEventType.CHUNK_UPSERT.value:
-                pending_embed.append(("CHUNK", env, p["contextualized_text"]))
-            elif ev_t == CdcEventType.ENTITY_UPSERT.value:
-                sem = format_entity_semantic_text(
-                    p["entity_type"],
-                    p["canonical_name"],
-                    list(p.get("normalized_aliases") or []),
-                    p.get("risk_status", "正常"),
-                )
-                pending_embed.append(("ENTITY", env, sem))
-            elif ev_t == CdcEventType.FACT_UPSERT.value:
-                sem = format_fact_semantic_text(
-                    p["rel_type"],
-                    p.get("rel_sub_type") or "",
-                    p.get("subj_canonical_name") or p["subj_entity_id"],
-                    p.get("obj_canonical_name") or p["obj_entity_id"],
-                    p.get("rel_props") or {},
-                    str(p["valid_from"]),
-                    p.get("valid_to"),
-                )
-                pending_embed.append(("FACT", env, sem))
+            sem_text = sem_text_by_idx.get(idx)
+            if sem_text is None:
+                continue
 
-        if not pending_embed:
-            return
-
-        texts = [item[2] for item in pending_embed]
-        now = datetime.now(UTC)
-
-        for model_id in target_models:
-            vecs = await self._spi.embed_passages_offline(texts, model_id=model_id)
-            for (kind, env, sem_text), vec in zip(pending_embed, vecs, strict=True):
-                comp = decode_lsn_hex(env.lsn_hex)
-                p = env.payload
-                if kind == "CHUNK":
+            for model_id in target_models:
+                vec = precomputed_vecs[model_id].get(idx)
+                if vec is None:
+                    vec = (await self._spi.embed_passages_offline([sem_text], model_id=model_id))[0]
+                if ev_t == CdcEventType.CHUNK_UPSERT.value:
                     await self._relational.upsert_chunk_embeddings(
                         [
                             ChunkEmbeddingRecord(
@@ -255,9 +277,9 @@ class DualVectorConsumer:
                                 updated_at=now,
                             )
                         ],
-                        force_overwrite=env.force_idempotent_overwrite,
+                        force_overwrite=force,
                     )
-                elif kind == "ENTITY":
+                elif ev_t == CdcEventType.ENTITY_UPSERT.value:
                     await self._relational.upsert_graph_embeddings(
                         [
                             GraphEmbeddingRecord(
@@ -277,9 +299,9 @@ class DualVectorConsumer:
                                 updated_at=now,
                             )
                         ],
-                        force_overwrite=env.force_idempotent_overwrite,
+                        force_overwrite=force,
                     )
-                elif kind == "FACT":
+                elif ev_t == CdcEventType.FACT_UPSERT.value:
                     await self._relational.upsert_graph_embeddings(
                         [
                             GraphEmbeddingRecord(
@@ -300,7 +322,7 @@ class DualVectorConsumer:
                                 updated_at=now,
                             )
                         ],
-                        force_overwrite=env.force_idempotent_overwrite,
+                        force_overwrite=force,
                     )
 
     async def poll_all_partitions_once(self, max_per_partition: int = 200) -> int:

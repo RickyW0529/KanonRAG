@@ -278,6 +278,9 @@ async def disambiguate_document_candidates(
                     clause_tag = rc.get("target_clause")
                     hit_cids: list[str] = []
                     tgt_eid: str | None = None
+                    tgt_etype = EntityType.POLICY_DOC.value
+                    tgt_cname = tgt_doc.doc_title
+                    tgt_aliases = [f"DOC_ID:{tgt_doc.doc_id}"]
                     if clause_tag:
                         for tc in tgt_chunks:
                             if tc.chunk_type == "CLAUSE_BODY" and tc.section_path.endswith(clause_tag):
@@ -287,6 +290,9 @@ async def disambiguate_document_candidates(
                                     doc_id=tgt_doc.doc_id,
                                     section_path=tc.section_path,
                                 )
+                                tgt_etype = EntityType.CLAUSE.value
+                                tgt_cname = f"{tgt_doc.doc_title} {tc.section_path}"
+                                tgt_aliases = [f"CLAUSE:{tgt_doc.doc_id}:{tc.section_path}"]
                                 break
                     if tgt_eid is None:
                         tgt_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=tgt_doc.doc_id)
@@ -304,9 +310,9 @@ async def disambiguate_document_candidates(
                             tgt_eid,
                             EntityRecord(
                                 entity_id=tgt_eid,
-                                entity_type=EntityType.POLICY_DOC.value,
-                                canonical_name=tgt_doc.doc_title,
-                                normalized_aliases=[f"DOC_ID:{tgt_doc.doc_id}"],
+                                entity_type=tgt_etype,
+                                canonical_name=tgt_cname,
+                                normalized_aliases=tgt_aliases,
                                 cert_no_hmac=None,
                                 cert_no_cipher=None,
                                 cert_no_masked=None,

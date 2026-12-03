@@ -75,7 +75,7 @@ class Mod3CSubgraphRanker:
             and not ctx.followup_executed
             and ctx.remaining_ms() > self._settings.query_followup_min_remaining_ms
         ):
-            followup_terms = await self._detect_novel_followup_clues(plan, ranked)
+            followup_terms = await self._detect_novel_followup_clues(plan, bundle, ranked)
             if followup_terms:
                 ctx.followup_executed = True
                 timeout_sec = self._settings.query_followup_hard_timeout_ms / 1000.0
@@ -118,12 +118,14 @@ class Mod3CSubgraphRanker:
         return ranked
 
     async def _detect_novel_followup_clues(
-        self, plan: QueryPlan, ranked: RankedSubgraphBundle
+        self, plan: QueryPlan, bundle: RawRecallBundle, ranked: RankedSubgraphBundle
     ) -> list[str]:
         known_names = {
             m["name"] for m in plan.extracted_entity_mentions if m.get("name")
         }
-        known_eids = set(plan.seed_entity_ids)
+        known_eids = set(plan.seed_entity_ids) | {
+            eid for eid, seed in bundle.seed_candidates.items() if seed.source == "EXACT"
+        }
         ent_score_map = {e.entity_id: (e, sc) for e, sc in ranked.entities}
 
         novel_names: list[tuple[float, str]] = []

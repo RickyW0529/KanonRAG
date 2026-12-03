@@ -113,6 +113,9 @@ def derive_entity_visibility(
             orgs = sorted({o for f in unmasked for o in f.owner_org_codes})
             roles = sorted({r for f in unmasked for r in f.effective_acl_roles})
             return best_tier, orgs, roles
+        if doc_visibility is not None:
+            return doc_visibility
+        return VisibilityTier.STRICT_ISOLATED.value, [], []
     return VisibilityTier.PUBLIC_FULL.value, [], []
 
 

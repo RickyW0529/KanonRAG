@@ -54,7 +54,9 @@ class OutboxGapBarrierScanner:
                     has_older_tx = await conn.fetchval(
                         """
                         SELECT 1 FROM pg_stat_activity
-                        WHERE state = 'active' AND backend_xid IS NOT NULL
+                        WHERE state = 'active'
+                          AND backend_xid IS NOT NULL
+                          AND pid <> pg_backend_pid()
                         LIMIT 1
                         """
                     )
@@ -103,3 +105,72 @@ class OutboxGapBarrierScanner:
                 self.last_seq = seq
 
             return accepted
+
+
+class PostgresLogicalSlotScanner:
+    """Consumes committed `kb_cdc` logical WAL messages via `test_decoding` slot (SPEC-005 §2.1)."""
+
+    def __init__(self, pool: asyncpg.Pool, slot_name: str = "kanonrag_cdc_slot") -> None:
+        self._pool = pool
+        self._slot_name = slot_name
+        self._slot_initialized = False
+
+    async def ensure_slot(self) -> None:
+        if self._slot_initialized:
+            return
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                SELECT pg_create_logical_replication_slot($1, 'test_decoding')
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM pg_replication_slots WHERE slot_name = $1
+                )
+                """,
+                self._slot_name,
+            )
+        self._slot_initialized = True
+
+    async def poll_ordered_batch(self, limit: int = 1000) -> list[CdcEventEnvelope]:
+        await self.ensure_slot()
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT lsn::text AS lsn, data FROM pg_logical_slot_get_changes($1, NULL, $2)",
+                self._slot_name,
+                limit,
+            )
+        if not rows:
+            return []
+
+        now_ms = int(time.time() * 1000)
+        envelopes: list[CdcEventEnvelope] = []
+        for r in rows:
+            data = str(r["data"] or "")
+            if "prefix: kb_cdc" not in data:
+                continue
+            json_idx = data.find("{")
+            raw_json: str | None = None
+            if json_idx >= 0:
+                raw_json = data[json_idx:]
+            elif "\\x" in data:
+                hex_part = data.split("\\x", 1)[1].strip()
+                raw_json = bytes.fromhex(hex_part).decode("utf-8")
+            if not raw_json:
+                continue
+            raw_p: dict[str, Any] = json.loads(raw_json)
+            envelopes.append(
+                CdcEventEnvelope(
+                    event_id=raw_p["event_id"],
+                    event_type=raw_p["event_type"],
+                    routing_key=raw_p["routing_key"],
+                    ver_tli=int(raw_p["ver_tli"]),
+                    ver_lsn=str(raw_p["ver_lsn"]),
+                    ver_seq=int(raw_p["ver_seq"]),
+                    lsn_hex=raw_p["lsn_hex"],
+                    force_idempotent_overwrite=bool(
+                        raw_p.get("force_idempotent_overwrite", False)
+                    ),
+                    emitted_at_ms=int(raw_p.get("emitted_at_ms", now_ms)),
+                    payload=dict(raw_p["payload"]),
+                )
+            )
+        return envelopes

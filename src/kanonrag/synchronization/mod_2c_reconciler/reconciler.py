@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from kanonrag.core.codecs.ids import compute_bucket_id
-from kanonrag.core.codecs.lsn import ZERO_LSN_HEX, encode_lsn_hex
+from kanonrag.core.codecs.lsn import ZERO_LSN_HEX, decode_lsn_hex, encode_lsn_hex
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import CdcEventType, ExclusivityMode
 from kanonrag.core.domain.models import (
@@ -86,13 +86,91 @@ class BucketReconciler:
         return matched_buckets
 
     async def _build_repair_envelope(
-        self, kind: str, pk: str, master_row: Any | None, target_lsn_hex: str | None
+        self,
+        kind: str,
+        pk: str,
+        master_row: Any | None,
+        target_lsn_hex: str | None,
+        cur_wm: str,
     ) -> CdcEventEnvelope | None:
         now_ms = int(time.time() * 1000)
 
-        if kind in ("FACT", "FACT_VEC"):
-            if master_row is None:
+        # Phantom record present in target view (`tgt_map`) but absent in primary DB (`master_row is None`):
+        # emit forced deactivation / archive repair per SPEC-007 §4 Step 3.
+        if master_row is None:
+            if target_lsn_hex is None:
                 return None
+            purge_lsn = max(target_lsn_hex, cur_wm)
+            comp = decode_lsn_hex(purge_lsn)
+            if kind in ("FACT", "FACT_VEC"):
+                return CdcEventEnvelope(
+                    event_id=f"rep_purge_{pk}_{now_ms}",
+                    event_type=CdcEventType.RECONCILE_REPAIR.value,
+                    routing_key=pk,
+                    ver_tli=comp.ver_tli,
+                    ver_lsn=comp.pg_lsn,
+                    ver_seq=comp.ver_seq,
+                    lsn_hex=purge_lsn,
+                    force_idempotent_overwrite=True,
+                    emitted_at_ms=now_ms,
+                    payload={
+                        "inner_event_type": CdcEventType.FACT_ARCHIVE.value,
+                        "inner_payload": {
+                            "fact_id": pk,
+                            "rel_type": "*",
+                            "is_masked": True,
+                            "valid_to": None,
+                            "bucket_id": compute_bucket_id(pk),
+                        },
+                    },
+                )
+            if kind == "CHUNK":
+                return CdcEventEnvelope(
+                    event_id=f"rep_purge_{pk}_{now_ms}",
+                    event_type=CdcEventType.RECONCILE_REPAIR.value,
+                    routing_key=pk,
+                    ver_tli=comp.ver_tli,
+                    ver_lsn=comp.pg_lsn,
+                    ver_seq=comp.ver_seq,
+                    lsn_hex=purge_lsn,
+                    force_idempotent_overwrite=True,
+                    emitted_at_ms=now_ms,
+                    payload={
+                        "inner_event_type": CdcEventType.CHUNK_DEACTIVATE.value,
+                        "inner_payload": {
+                            "chunk_id": pk,
+                            "is_active": False,
+                            "bucket_id": compute_bucket_id(pk),
+                        },
+                    },
+                )
+            if kind == "ENTITY":
+                return CdcEventEnvelope(
+                    event_id=f"rep_purge_{pk}_{now_ms}",
+                    event_type=CdcEventType.RECONCILE_REPAIR.value,
+                    routing_key=pk,
+                    ver_tli=comp.ver_tli,
+                    ver_lsn=comp.pg_lsn,
+                    ver_seq=comp.ver_seq,
+                    lsn_hex=purge_lsn,
+                    force_idempotent_overwrite=True,
+                    emitted_at_ms=now_ms,
+                    payload={
+                        "inner_event_type": CdcEventType.ENTITY_UPSERT.value,
+                        "inner_payload": {
+                            "entity_id": pk,
+                            "entity_type": "Company",
+                            "canonical_name": pk,
+                            "normalized_aliases": [],
+                            "entity_status": "MERGED",
+                            "merged_into_id": None,
+                            "bucket_id": compute_bucket_id(pk),
+                        },
+                    },
+                )
+            return None
+
+        if kind in ("FACT", "FACT_VEC"):
             f: FactRecord = master_row
             master_lsn = encode_lsn_hex(f.ver_tli, f.ver_lsn, f.ver_seq)
             force = target_lsn_hex == master_lsn
@@ -148,8 +226,6 @@ class BucketReconciler:
             )
 
         if kind == "CHUNK":
-            if master_row is None:
-                return None
             c: ChunkRecord = master_row
             master_lsn = encode_lsn_hex(c.ver_tli, c.ver_lsn, c.ver_seq)
             force = target_lsn_hex == master_lsn
@@ -187,14 +263,31 @@ class BucketReconciler:
             )
 
         if kind == "ENTITY":
-            if master_row is None:
-                return None
             e: EntityRecord = master_row
             master_lsn = encode_lsn_hex(e.ver_tli, e.ver_lsn, e.ver_seq)
             force = target_lsn_hex == master_lsn
+            doc_vis: tuple[str, list[str], list[str]] | None = None
+            if e.entity_type in ("PolicyDoc", "Clause"):
+                for al in e.normalized_aliases:
+                    if al.startswith("DOC_ID:"):
+                        did = al.split(":", 1)[1]
+                        dmap = await self._relational.get_documents_map([did])
+                        if did in dmap:
+                            d = dmap[did]
+                            doc_vis = (d.visibility_tier, [d.org_code], list(d.acl_roles))
+                            break
+                    elif al.startswith("CLAUSE:"):
+                        parts = al.split(":", 2)
+                        if len(parts) >= 2:
+                            did = parts[1]
+                            dmap = await self._relational.get_documents_map([did])
+                            if did in dmap:
+                                d = dmap[did]
+                                doc_vis = (d.visibility_tier, [d.org_code], list(d.acl_roles))
+                                break
             async with self._relational.transaction() as tx:
                 efacts = await tx.list_facts_for_entity(e.entity_id)
-            vt, vorgs, vroles = derive_entity_visibility(e, efacts)
+            vt, vorgs, vroles = derive_entity_visibility(e, efacts, doc_visibility=doc_vis)
             inner_payload = {
                 "entity_id": e.entity_id,
                 "entity_type": e.entity_type,
@@ -296,7 +389,7 @@ class BucketReconciler:
                     continue
             tgt_entry = tgt_map.get(pk)
             tgt_lsn = tgt_entry[1] if tgt_entry else None
-            env = await self._build_repair_envelope(master_kind, pk, master_row, tgt_lsn)
+            env = await self._build_repair_envelope(master_kind, pk, master_row, tgt_lsn, cur_wm)
             if env is not None:
                 repairs.append(env)
 

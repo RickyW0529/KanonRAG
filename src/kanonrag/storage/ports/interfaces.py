@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from contextlib import AbstractAsyncContextManager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
+
+FORCE_PRIMARY_READ_VAR: ContextVar[bool] = ContextVar("kanon_force_primary_read", default=False)
 
 from kanonrag.core.domain.models import (
     AuditLogRecord,
@@ -335,6 +338,7 @@ class GraphStorePort(Protocol):
         rel_types: list[str] | None,
         predicate: SecurityFilterPredicate,
         supernode_degree_threshold: int = 2000,
+        max_hops: int = 2,
     ) -> tuple[list[GraphEdgeView], set[str]]: ...
     async def sample_supernode_top_edges(
         self,

@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from kanonrag.core.codecs.crypto import normalize_cert_no
 from kanonrag.core.domain.enums import (
     ALL_ACTIVE_REL_TYPES,
     DocCategory,
@@ -105,6 +106,15 @@ class BatchEntityInput(BaseModel):
     risk_status: str = Field(default="正常", max_length=32)
     entity_status: Literal["VERIFIED", "PROVISIONAL"] = "VERIFIED"
 
+    @field_validator("cert_no")
+    @classmethod
+    def _valid_cert_no(cls, v: str | None) -> str | None:
+        if v is not None:
+            norm = normalize_cert_no(v)
+            if len(norm) < 4:
+                raise ValueError("Normalized cert_no must be at least 4 characters")
+        return v
+
 
 class BatchFactInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -130,6 +140,15 @@ class BatchFactInput(BaseModel):
     effective_visibility_tier: str = "PUBLIC_FULL"
     owner_org_codes: list[str] = Field(default_factory=list)
     effective_acl_roles: list[str] = Field(default_factory=list)
+
+    @field_validator("subj_cert_no", "obj_cert_no")
+    @classmethod
+    def _valid_endpoint_cert_no(cls, v: str | None) -> str | None:
+        if v is not None:
+            norm = normalize_cert_no(v)
+            if len(norm) < 4:
+                raise ValueError("Normalized endpoint cert_no must be at least 4 characters")
+        return v
 
     @field_validator("rel_type")
     @classmethod

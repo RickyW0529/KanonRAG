@@ -1284,6 +1284,13 @@ class InMemoryGraphStore:
         max_lsn = self._max_stored_edge_lsn(fid)
         if not (lsn_hex > max_lsn or (force_overwrite and lsn_hex == max_lsn)):
             return False
+        if payload.get("rel_type") == "*" or "subj_entity_id" not in payload:
+            removed = self.active_edges.pop(fid, None)
+            if fid in self.hist_edges:
+                self.hist_edges[fid].is_masked = True
+                self.hist_edges[fid].lsn_hex = lsn_hex
+                return True
+            return removed is not None
         for nid in (payload["subj_entity_id"], payload["obj_entity_id"]):
             self.nodes.setdefault(
                 nid,
@@ -1341,7 +1348,7 @@ class InMemoryGraphStore:
         collected: dict[str, GraphEdgeView] = {}
         encountered_hubs: set[str] = set()
 
-        for _ in range(max_hops):
+        for _hop in range(max_hops):
             if not frontier or len(collected) >= max_edges:
                 break
             degs = await self.get_active_degrees(list(frontier))
@@ -1375,7 +1382,7 @@ class InMemoryGraphStore:
                         visited.add(neighbor)
                         next_frontier.add(neighbor)
 
-            if next_frontier:
+            if next_frontier and (_hop + 1 < max_hops):
                 ndegs = await self.get_active_degrees(list(next_frontier))
                 frontier = set()
                 for nid in next_frontier:
@@ -1400,6 +1407,7 @@ class InMemoryGraphStore:
         rel_types: list[str] | None,
         predicate: SecurityFilterPredicate,
         supernode_degree_threshold: int = 2000,
+        max_hops: int = 2,
     ) -> tuple[list[GraphEdgeView], set[str]]:
         if not peer_entity_ids or not hub_entity_ids:
             return [], set()
@@ -1437,6 +1445,9 @@ class InMemoryGraphStore:
                         break
             if one_hop_cnt >= 100:
                 break
+
+        if max_hops < 2:
+            return list(hit_edges.values()), bridge_fids
 
         # 2-hop peer - mid - hub where active_degree(mid) < supernode_degree_threshold (limit 200)
         cand_mids = {

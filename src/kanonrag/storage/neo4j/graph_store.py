@@ -169,10 +169,43 @@ class Neo4jGraphStore:
     async def apply_fact_archive(
         self, payload: dict[str, Any], lsn_hex: str, force_overwrite: bool = False
     ) -> bool:
-        rel_type = _validate_rel_types([payload["rel_type"]])[0]
         comp = decode_lsn_hex(lsn_hex)
         fact_id = payload["fact_id"]
         bucket_id = payload.get("bucket_id", compute_bucket_id(fact_id))
+
+        # Wildcard / phantom active edge cleanup when primary record does not exist (MOD-2C repair)
+        if payload.get("rel_type") == "*" or "subj_entity_id" not in payload:
+            purge_cypher = """
+            OPTIONAL MATCH ()-[r_act {fact_id: $fact_id}]->() WHERE type(r_act) <> 'HIST_REL'
+            OPTIONAL MATCH ()-[r_hist:HIST_REL {fact_id: $fact_id}]->()
+            WITH r_act, r_hist,
+                 CASE
+                   WHEN r_act IS NOT NULL AND r_hist IS NOT NULL THEN
+                     CASE WHEN r_act.lsn_hex >= r_hist.lsn_hex THEN r_act.lsn_hex ELSE r_hist.lsn_hex END
+                   WHEN r_act IS NOT NULL THEN r_act.lsn_hex
+                   WHEN r_hist IS NOT NULL THEN r_hist.lsn_hex
+                   ELSE $zero_lsn
+                 END AS max_stored_lsn
+            WHERE (r_act IS NOT NULL OR r_hist IS NOT NULL)
+              AND ($lsn_hex > max_stored_lsn OR ($force_overwrite = true AND $lsn_hex = max_stored_lsn))
+            FOREACH (_ IN CASE WHEN r_act IS NOT NULL THEN [1] ELSE [] END | DELETE r_act)
+            FOREACH (_ IN CASE WHEN r_hist IS NOT NULL THEN [1] ELSE [] END |
+              SET r_hist.is_masked = true, r_hist.lsn_hex = $lsn_hex
+            )
+            RETURN $fact_id AS purged_fid
+            """
+            async with self._driver.session(database=self._database) as session:
+                res = await session.run(
+                    purge_cypher,
+                    zero_lsn=ZERO_LSN_HEX,
+                    fact_id=fact_id,
+                    lsn_hex=lsn_hex,
+                    force_overwrite=force_overwrite,
+                )
+                rec = await res.single()
+                return rec is not None
+
+        rel_type = _validate_rel_types([payload["rel_type"]])[0]
         cypher = f"""
         MERGE (subj:Entity {{entity_id: $subj_entity_id}})
           ON CREATE SET subj.lsn_hex = $zero_lsn, subj.entity_status = 'PROVISIONAL'
@@ -364,7 +397,7 @@ class Neo4jGraphStore:
                     visited.add(nid)
                     next_frontier.add(nid)
 
-            if next_frontier:
+            if next_frontier and (_hop + 1 < max_hops):
                 ndegs = await self.get_active_degrees(list(next_frontier))
                 frontier = set()
                 for nid in next_frontier:
@@ -389,22 +422,15 @@ class Neo4jGraphStore:
         rel_types: list[str] | None,
         predicate: SecurityFilterPredicate,
         supernode_degree_threshold: int = 2000,
+        max_hops: int = 2,
     ) -> tuple[list[GraphEdgeView], set[str]]:
         if not peer_entity_ids or not hub_entity_ids:
             return [], set()
         rels = _validate_rel_types(rel_types)
         rel_pat = "|".join(rels)
-        cypher = f"""
-        CALL {{
-          MATCH (peer:Entity)-[r1:{rel_pat}]-(hub:Entity)
-          WHERE peer.entity_id IN $peer_ids
-            AND hub.entity_id IN $hub_ids
-            AND (r1.effective_visibility_tier IN ['PUBLIC_FULL', 'CROSS_ORG_CLUE']
-                 OR (r1.effective_visibility_tier = 'STRICT_ISOLATED'
-                     AND $caller_org IN r1.owner_org_codes
-                     AND any(x IN $caller_roles WHERE x IN r1.effective_acl_roles)))
-          RETURN [r1] AS rel_list, null AS mid_id
-          LIMIT 100
+        two_hop_union = ""
+        if max_hops >= 2:
+            two_hop_union = f"""
           UNION ALL
           MATCH (peer:Entity)-[ra:{rel_pat}]-(mid:Entity)-[rb:{rel_pat}]-(hub:Entity)
           WHERE peer.entity_id IN $peer_ids
@@ -422,6 +448,19 @@ class Neo4jGraphStore:
                      AND any(x IN $caller_roles WHERE x IN rb.effective_acl_roles)))
           RETURN [ra, rb] AS rel_list, mid.entity_id AS mid_id
           LIMIT 200
+            """
+        cypher = f"""
+        CALL {{
+          MATCH (peer:Entity)-[r1:{rel_pat}]-(hub:Entity)
+          WHERE peer.entity_id IN $peer_ids
+            AND hub.entity_id IN $hub_ids
+            AND (r1.effective_visibility_tier IN ['PUBLIC_FULL', 'CROSS_ORG_CLUE']
+                 OR (r1.effective_visibility_tier = 'STRICT_ISOLATED'
+                     AND $caller_org IN r1.owner_org_codes
+                     AND any(x IN $caller_roles WHERE x IN r1.effective_acl_roles)))
+          RETURN [r1] AS rel_list, null AS mid_id
+          LIMIT 100
+          {two_hop_union}
         }}
         UNWIND rel_list AS r
         RETURN DISTINCT startNode(r).entity_id AS subj_id,

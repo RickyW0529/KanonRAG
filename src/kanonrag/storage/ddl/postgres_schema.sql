@@ -489,6 +489,37 @@ CREATE TABLE IF NOT EXISTS kb_outbox_events (
 CREATE TABLE IF NOT EXISTS kb_outbox_events_default PARTITION OF kb_outbox_events DEFAULT;
 CREATE INDEX IF NOT EXISTS idx_kb_outbox_scn_seq ON kb_outbox_events (commit_scn ASC, tx_op_seq ASC);
 
+-- Pre-create initial daily (D-1 .. D+7) and monthly (M0 .. M+3) range partitions on bootstrap
+DO $$
+DECLARE
+    d DATE;
+    m_start TIMESTAMPTZ;
+    m_end TIMESTAMPTZ;
+    sfx TEXT;
+BEGIN
+    FOR d IN SELECT generate_series(CURRENT_DATE - 1, CURRENT_DATE + 7, INTERVAL '1 day')::date LOOP
+        sfx := to_char(d, 'YYYYMMDD');
+        EXECUTE format(
+            'CREATE TABLE IF NOT EXISTS kb_idempotency_keys_p%s PARTITION OF kb_idempotency_keys FOR VALUES FROM (%L) TO (%L)',
+            sfx, d, d + 1
+        );
+        EXECUTE format(
+            'CREATE TABLE IF NOT EXISTS kb_outbox_events_p%s PARTITION OF kb_outbox_events FOR VALUES FROM (%L) TO (%L)',
+            sfx, d, d + 1
+        );
+    END LOOP;
+
+    FOR i IN 0..3 LOOP
+        m_start := date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' + make_interval(months => i);
+        m_end := m_start + INTERVAL '1 month';
+        sfx := to_char(m_start AT TIME ZONE 'UTC', 'YYYYMM');
+        EXECUTE format(
+            'CREATE TABLE IF NOT EXISTS kb_query_audit_log_p%s PARTITION OF kb_query_audit_log FOR VALUES FROM (%L) TO (%L)',
+            sfx, m_start, m_end
+        );
+    END LOOP;
+END $$;
+
 -- Seed Default Ontology Rules (v1.0)
 INSERT INTO kb_ontology_schemas (
     ontology_version, rel_type, allowed_subj_types, allowed_obj_types,

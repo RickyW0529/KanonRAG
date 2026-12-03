@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from kanonrag.core.codecs.crypto import normalize_cert_no
 from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES, DocCategory
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{4,64}$")
@@ -72,6 +73,15 @@ class EntityResolveItem(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=256)
     cert_no: str | None = Field(default=None, min_length=4, max_length=64)
     co_occurring_org_entity_ids: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("cert_no")
+    @classmethod
+    def _valid_cert_no(cls, v: str | None) -> str | None:
+        if v is not None:
+            norm = normalize_cert_no(v)
+            if len(norm) < 4:
+                raise ValueError("Normalized cert_no must be at least 4 characters")
+        return v
 
     @model_validator(mode="after")
     def _require_name_or_cert(self) -> EntityResolveItem:
@@ -143,6 +153,13 @@ class SnapshotHistoryRequest(BaseModel):
     @classmethod
     def _valid_vdate(cls, v: str) -> str:
         date.fromisoformat(v)
+        return v
+
+    @field_validator("as_of_ingested_at")
+    @classmethod
+    def _valid_ingested_at(cls, v: str | None) -> str | None:
+        if v is not None:
+            datetime.fromisoformat(v)
         return v
 
     @field_validator("rel_types")
