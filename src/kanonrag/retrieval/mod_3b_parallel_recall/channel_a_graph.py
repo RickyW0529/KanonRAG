@@ -1,0 +1,296 @@
+"""MOD-3B Channel A: Dual-Channel Graph Seed Location, Supernode Reverse Intersect & History (SPEC-009 §2)."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+
+from kanonrag.core.config.settings import KanonSettings
+from kanonrag.core.domain.enums import EntityType
+from kanonrag.core.domain.models import (
+    CandidateEntitySeed,
+    QueryPlan,
+    RawRecallBundle,
+    SecurityFilterPredicate,
+)
+from kanonrag.storage.ports.interfaces import GraphStorePort, RelationalStorePort
+
+
+class ChannelAGraphRecall:
+    """Executes A1 lexical/cert seed location + A2 graph vector location + bounded/reverse/history traversal."""
+
+    def __init__(
+        self,
+        settings: KanonSettings,
+        relational: RelationalStorePort,
+        graph: GraphStorePort,
+    ) -> None:
+        self._settings = settings
+        self._relational = relational
+        self._graph = graph
+
+    async def locate_seeds(
+        self, plan: QueryPlan, query_vec: list[float] | None, bundle: RawRecallBundle
+    ) -> list[str]:
+        # Sub-channel A1: Exact cert_no_hmac, explicit seed_entity_ids, and lexical trigram search
+        for eid in plan.seed_entity_ids:
+            ent, _ = await self._relational.resolve_entity_chain(eid)
+            if ent is not None:
+                bundle.seed_candidates[ent.entity_id] = CandidateEntitySeed(
+                    entity=ent, source="EXACT", score=1.0
+                )
+                bundle.entities[ent.entity_id] = ent
+
+        for chmac in plan.extracted_cert_nos_hmac:
+            async with self._relational.transaction() as tx:
+                for etype in (EntityType.COMPANY.value, EntityType.PERSON.value):
+                    found = await tx.find_entity_by_cert_hmac(etype, chmac)
+                    if found:
+                        ent, _ = await self._relational.resolve_entity_chain(found.entity_id)
+                        if ent:
+                            bundle.seed_candidates[ent.entity_id] = CandidateEntitySeed(
+                                entity=ent, source="EXACT", score=1.0
+                            )
+                            bundle.entities[ent.entity_id] = ent
+
+        for mention in plan.extracted_entity_mentions:
+            m_name = mention.get("name") or ""
+            m_type = mention.get("type_hint")
+            hits = await self._relational.search_entities_lexical(
+                m_name, entity_type=m_type, limit=10
+            )
+            for ent, lscore in hits:
+                is_exact = (ent.canonical_name == m_name) or (m_name in ent.normalized_aliases)
+                src = "EXACT" if is_exact else "TRGM"
+                prev = bundle.seed_candidates.get(ent.entity_id)
+                if prev is None or (src == "EXACT" and prev.source != "EXACT") or lscore > prev.score:
+                    bundle.seed_candidates[ent.entity_id] = CandidateEntitySeed(
+                        entity=ent, source=src, score=1.0 if is_exact else lscore
+                    )
+                bundle.entities[ent.entity_id] = ent
+
+        # Sub-channel A2: Graph semantic vector kNN over Table 8 (`ENTITY` top-20 & `FACT` top-30)
+        if query_vec is not None:
+            model_id = self._settings.active_embedding_model_id
+            ent_vec_hits = await self._relational.search_graph_embeddings(
+                model_id,
+                "ENTITY",
+                query_vec,
+                plan.security_predicate,
+                limit=20,
+            )
+            if ent_vec_hits:
+                emap = await self._relational.get_entities_by_ids(
+                    [eid for eid, _ in ent_vec_hits], use_primary=plan.use_primary_fallback
+                )
+                for eid, vsim in ent_vec_hits:
+                    ent = emap.get(eid)
+                    if ent is None or ent.entity_status == "MERGED":
+                        continue
+                    bundle.entities.setdefault(eid, ent)
+                    if eid not in bundle.seed_candidates:
+                        bundle.seed_candidates[eid] = CandidateEntitySeed(
+                            entity=ent, source="VECTOR", score=vsim
+                        )
+
+            fact_vec_hits = await self._relational.search_graph_embeddings(
+                model_id,
+                "FACT",
+                query_vec,
+                plan.security_predicate,
+                rel_type_hints=plan.rel_type_hints or None,
+                limit=30,
+            )
+            if fact_vec_hits:
+                fmap = await self._relational.get_facts_by_ids([fid for fid, _ in fact_vec_hits])
+                endpoint_ids: set[str] = set()
+                for fid, vsim in fact_vec_hits:
+                    f = fmap.get(fid)
+                    if f is None or f.is_masked or f.valid_to is not None:
+                        continue
+                    bundle.facts[fid] = f
+                    bundle.fact_vector_scores[fid] = vsim
+                    endpoint_ids.add(f.subj_entity_id)
+                    endpoint_ids.add(f.obj_entity_id)
+                if endpoint_ids:
+                    ep_map = await self._relational.get_entities_by_ids(
+                        list(endpoint_ids), use_primary=plan.use_primary_fallback
+                    )
+                    for eid, ent in ep_map.items():
+                        bundle.entities.setdefault(eid, ent)
+                        if eid not in bundle.seed_candidates:
+                            bundle.seed_candidates[eid] = CandidateEntitySeed(
+                                entity=ent, source="VECTOR", score=0.65
+                            )
+
+        ordered_seeds = sorted(
+            [
+                s
+                for s in bundle.seed_candidates.values()
+                if s.source != "VECTOR" or s.score >= 0.62
+            ],
+            key=lambda s: (s.source == "EXACT", s.score),
+            reverse=True,
+        )[:30]
+        if not ordered_seeds and bundle.seed_candidates:
+            ordered_seeds = sorted(
+                bundle.seed_candidates.values(), key=lambda s: s.score, reverse=True
+            )[:3]
+        return [s.entity.entity_id for s in ordered_seeds]
+
+    async def execute_active_traversal(
+        self,
+        seed_ids: list[str],
+        *,
+        max_hops: int,
+        rel_types: list[str] | None,
+        direction: str,
+        counterpart_entity_ids: list[str] | None,
+        predicate: SecurityFilterPredicate,
+        bundle: RawRecallBundle,
+        max_edges: int = 300,
+    ) -> None:
+        if not seed_ids:
+            return
+        deg_cap = self._settings.query_supernode_active_degree
+        degs = await self._graph.get_active_degrees(seed_ids)
+        s_normal = [sid for sid in seed_ids if degs.get(sid, 0) < deg_cap]
+        s_hub: set[str] = {sid for sid in seed_ids if degs.get(sid, 0) >= deg_cap}
+
+        collected_fids: set[str] = set()
+
+        if s_normal:
+            fwd_edges, mid_hubs = await self._graph.traverse_active_subgraph(
+                start_entity_ids=s_normal,
+                max_hops=max_hops,
+                rel_types=rel_types,
+                direction=direction,
+                predicate=predicate,
+                supernode_degree_threshold=deg_cap,
+                max_edges=max_edges,
+            )
+            s_hub.update(mid_hubs)
+            seed_set = set(s_normal)
+            for ev in fwd_edges:
+                collected_fids.add(ev.fact_id)
+                if ev.subj_entity_id in seed_set or ev.obj_entity_id in seed_set:
+                    bundle.one_hop_fact_ids.add(ev.fact_id)
+
+        # Supernode >= 2000 reverse intersection (SPEC-009 §2.3)
+        if s_hub:
+            peer_cands: list[str] = []
+            if counterpart_entity_ids:
+                for cid in counterpart_entity_ids:
+                    ent, _ = await self._relational.resolve_entity_chain(cid)
+                    if ent:
+                        peer_cands.append(ent.entity_id)
+            else:
+                peer_cands.extend(s_normal)
+                for f in bundle.facts.values():
+                    peer_cands.extend([f.subj_entity_id, f.obj_entity_id])
+
+            dedup_peers = [p for p in dict.fromkeys(peer_cands) if p not in s_hub]
+            if dedup_peers:
+                pdegs = await self._graph.get_active_degrees(dedup_peers)
+                low_deg_peers = [
+                    p for p in dedup_peers if pdegs.get(p, 0) < deg_cap
+                ][: self._settings.query_reverse_intersect_max_seeds]
+            else:
+                low_deg_peers = []
+
+            if low_deg_peers:
+                rev_edges, bridge_fids = await self._graph.reverse_intersect_supernodes(
+                    peer_entity_ids=low_deg_peers,
+                    hub_entity_ids=list(s_hub),
+                    rel_types=rel_types,
+                    predicate=predicate,
+                    supernode_degree_threshold=deg_cap,
+                )
+                for ev in rev_edges:
+                    collected_fids.add(ev.fact_id)
+                bundle.bridge_fact_ids.update(bridge_fids)
+            else:
+                # Single-point supernode query without peer candidates: sample top-50 1-hop edges
+                for hid in sorted(s_hub):
+                    sampled = await self._graph.sample_supernode_top_edges(
+                        hid, rel_types=rel_types, predicate=predicate, limit=50
+                    )
+                    for ev in sampled:
+                        collected_fids.add(ev.fact_id)
+                        bundle.one_hop_fact_ids.add(ev.fact_id)
+                    bundle.truncated_supernode_ids.append(hid)
+
+        if collected_fids:
+            fmap = await self._relational.get_facts_by_ids(list(collected_fids))
+            ep_ids: set[str] = set()
+            for fid, f in fmap.items():
+                if f.valid_to is None and not f.is_masked and predicate.allow_graph_or_fact(
+                    f.effective_visibility_tier, f.owner_org_codes, f.effective_acl_roles
+                ):
+                    bundle.facts[fid] = f
+                    ep_ids.add(f.subj_entity_id)
+                    ep_ids.add(f.obj_entity_id)
+            if ep_ids:
+                emap = await self._relational.get_entities_by_ids(list(ep_ids))
+                bundle.entities.update(emap)
+
+    async def execute_historical_snapshot(
+        self,
+        seed_ids: list[str],
+        as_of_valid_date: date,
+        as_of_ingested_at: datetime | None,
+        rel_types: list[str] | None,
+        hops: int,
+        predicate: SecurityFilterPredicate,
+        bundle: RawRecallBundle,
+    ) -> None:
+        i_ts = as_of_ingested_at or datetime.now(UTC)
+        resolved_seeds: list[str] = []
+        for sid in seed_ids:
+            ent, _ = await self._relational.resolve_entity_chain(sid)
+            if ent:
+                resolved_seeds.append(ent.entity_id)
+                bundle.entities[ent.entity_id] = ent
+        if not resolved_seeds:
+            return
+
+        coarse_fids = await self._graph.query_historical_coarse_edges(
+            resolved_seeds, as_of_valid_date, rel_types, predicate
+        )
+        hop1_rows = await self._relational.query_bitemporal_facts(
+            resolved_seeds, coarse_fids, as_of_valid_date, i_ts, rel_types, predicate
+        )
+        hop2_cand_eids: set[str] = set()
+        seed_set = set(resolved_seeds)
+        for f, was_arch in hop1_rows:
+            bundle.facts[f.fact_id] = f
+            bundle.was_archived_map[f.fact_id] = was_arch
+            bundle.one_hop_fact_ids.add(f.fact_id)
+            for ep in (f.subj_entity_id, f.obj_entity_id):
+                if ep not in seed_set:
+                    hop2_cand_eids.add(ep)
+
+        if hops >= 2 and hop2_cand_eids:
+            degs = await self._graph.get_active_degrees(list(hop2_cand_eids))
+            low_deg_hop2 = [
+                eid
+                for eid in hop2_cand_eids
+                if degs.get(eid, 0) < self._settings.query_supernode_active_degree
+            ][:50]
+            if low_deg_hop2:
+                coarse2 = await self._graph.query_historical_coarse_edges(
+                    low_deg_hop2, as_of_valid_date, rel_types, predicate
+                )
+                hop2_rows = await self._relational.query_bitemporal_facts(
+                    low_deg_hop2, coarse2, as_of_valid_date, i_ts, rel_types, predicate
+                )
+                for f, was_arch in hop2_rows:
+                    bundle.facts[f.fact_id] = f
+                    bundle.was_archived_map[f.fact_id] = was_arch
+
+        all_eids = (
+            set(resolved_seeds)
+            | {f.subj_entity_id for f in bundle.facts.values()}
+            | {f.obj_entity_id for f in bundle.facts.values()}
+        )
+        emap = await self._relational.get_entities_by_ids(list(all_eids))
+        bundle.entities.update(emap)

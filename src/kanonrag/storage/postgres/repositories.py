@@ -1,0 +1,1983 @@
+"""PostgreSQL 16 + pgvector asyncpg repository implementation (SPEC-003, SPEC-009, SPEC-012)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+
+import asyncpg
+
+from kanonrag.core.codecs.lsn import ZERO_LSN_HEX, decode_lsn_hex, encode_lsn_hex, int_to_pg_lsn
+from kanonrag.core.domain.errors import ErrorCode, KanonError
+from kanonrag.core.domain.models import (
+    AuditLogRecord,
+    CdcEventEnvelope,
+    ChunkEmbeddingRecord,
+    ChunkRecord,
+    CommunityRecord,
+    DocumentRecord,
+    EntityRecord,
+    FactRecord,
+    GraphEmbeddingRecord,
+    IdempotencyRecord,
+    MergeLineageRecord,
+    OntologySchemaRule,
+    ReviewQueueRecord,
+    SecurityFilterPredicate,
+    StepJournalRecord,
+)
+from kanonrag.storage.postgres.partition_manager import PostgresPartitionManager
+
+
+def _vec_to_pg(vec: list[float]) -> str:
+    return "[" + ",".join(f"{x:.8f}" for x in vec) + "]"
+
+
+def _row_to_entity(r: asyncpg.Record) -> EntityRecord:
+    return EntityRecord(
+        entity_id=r["entity_id"],
+        entity_type=r["entity_type"],
+        canonical_name=r["canonical_name"],
+        normalized_aliases=list(r["normalized_aliases"] or []),
+        cert_no_hmac=r["cert_no_hmac"],
+        cert_no_cipher=bytes(r["cert_no_cipher"]) if r["cert_no_cipher"] is not None else None,
+        cert_no_masked=r["cert_no_masked"],
+        risk_status=r["risk_status"],
+        entity_status=r["entity_status"],
+        merged_into_id=r["merged_into_id"],
+        ver_tli=int(r["ver_tli"]),
+        ver_lsn=str(r["ver_lsn"]),
+        ver_seq=int(r["ver_seq"]),
+        created_at=r["created_at"],
+        updated_at=r["updated_at"],
+    )
+
+
+def _row_to_fact(r: asyncpg.Record) -> FactRecord:
+    props = r["rel_props"]
+    tref = r["table_cell_ref"]
+    return FactRecord(
+        fact_id=r["fact_id"],
+        subj_entity_id=r["subj_entity_id"],
+        obj_entity_id=r["obj_entity_id"],
+        rel_type=r["rel_type"],
+        rel_sub_type=r["rel_sub_type"],
+        external_biz_key=r["external_biz_key"],
+        exclusivity_mode=r["exclusivity_mode"],
+        rel_props=json.loads(props) if isinstance(props, str) else dict(props or {}),
+        source_channel=r["source_channel"],
+        authority_rank=int(r["authority_rank"]),
+        source_chunk_ids=list(r["source_chunk_ids"] or []),
+        verbatim_quote=r["verbatim_quote"],
+        table_cell_ref=json.loads(tref) if isinstance(tref, str) else tref,
+        confidence=float(r["confidence"]),
+        report_publish_date=r["report_publish_date"],
+        valid_from=r["valid_from"],
+        valid_to=r["valid_to"],
+        is_masked=bool(r["is_masked"]),
+        effective_visibility_tier=r["effective_visibility_tier"],
+        owner_org_codes=list(r["owner_org_codes"] or []),
+        effective_acl_roles=list(r["effective_acl_roles"] or []),
+        ver_tli=int(r["ver_tli"]),
+        ver_lsn=str(r["ver_lsn"]),
+        ver_seq=int(r["ver_seq"]),
+        ingested_at=r["ingested_at"],
+        invalidated_at=r["invalidated_at"],
+    )
+
+
+def _row_to_chunk(r: asyncpg.Record) -> ChunkRecord:
+    tmeta = r["table_coord_meta"]
+    return ChunkRecord(
+        chunk_id=r["chunk_id"],
+        doc_id=r["doc_id"],
+        parent_chunk_id=r["parent_chunk_id"],
+        prev_chunk_id=r["prev_chunk_id"],
+        chunk_type=r["chunk_type"],
+        page_no=int(r["page_no"]),
+        section_path=r["section_path"],
+        raw_text=r["raw_text"],
+        contextualized_text=r["contextualized_text"],
+        table_coord_meta=json.loads(tmeta) if isinstance(tmeta, str) else tmeta,
+        tsv_tokens=str(r.get("tsv_tokens") or "").split(),
+        doc_category=r["doc_category"],
+        org_code=r["org_code"],
+        visibility_tier=r["visibility_tier"],
+        acl_roles=list(r["acl_roles"] or []),
+        is_active=bool(r["is_active"]),
+        valid_from=r["valid_from"],
+        valid_to=r["valid_to"],
+        ver_tli=int(r["ver_tli"]),
+        ver_lsn=str(r["ver_lsn"]),
+        ver_seq=int(r["ver_seq"]),
+    )
+
+
+def _row_to_doc(r: asyncpg.Record) -> DocumentRecord:
+    return DocumentRecord(
+        doc_id=r["doc_id"],
+        doc_title=r["doc_title"],
+        masked_doc_title=r["masked_doc_title"],
+        doc_no=r["doc_no"],
+        doc_category=r["doc_category"],
+        provenance_type=r["provenance_type"],
+        visibility_tier=r["visibility_tier"],
+        org_code=r["org_code"],
+        acl_roles=list(r["acl_roles"] or []),
+        ocr_confidence=float(r["ocr_confidence"]),
+        ingest_status=r["ingest_status"],
+        publish_date=r["publish_date"],
+        valid_from=r["valid_from"],
+        valid_to=r["valid_to"],
+        content_uri=r["content_uri"],
+        content_sha256=r["content_sha256"],
+        ingested_at=r["ingested_at"],
+        invalidated_at=r["invalidated_at"],
+    )
+
+
+class PostgresTxSession:
+    """Single ACID transaction bound to an asyncpg connection."""
+
+    def __init__(self, conn: asyncpg.Connection, cdc_mode: str = "pg_logical") -> None:
+        self._conn = conn
+        self._cdc_mode = cdc_mode
+        self._cached_tli: int = 1
+        self._cached_lsn: str = "0/1"
+        self._cached_scn: int | None = None
+
+    async def prepare_lsn_anchor(self) -> None:
+        if self._cdc_mode == "outbox":
+            row = await self._conn.fetchrow("SELECT nextval('seq_kb_outbox_scn') AS scn")
+            scn = int(row["scn"])
+            self._cached_scn = scn
+            self._cached_tli = 1
+            self._cached_lsn = int_to_pg_lsn(scn)
+        else:
+            row = await self._conn.fetchrow(
+                "SELECT timeline_id, pg_current_wal_insert_lsn()::text AS lsn FROM pg_control_checkpoint()"
+            )
+            self._cached_tli = int(row["timeline_id"])
+            self._cached_lsn = str(row["lsn"])
+
+    def allocate_lsn(self, tx_op_seq: int) -> tuple[int, str, int, str]:
+        lsn_hex = encode_lsn_hex(self._cached_tli, self._cached_lsn, tx_op_seq)
+        return self._cached_tli, self._cached_lsn, tx_op_seq, lsn_hex
+
+    async def lock_entities_ascending(self, entity_ids: list[str]) -> dict[str, EntityRecord]:
+        sorted_ids = sorted(set(entity_ids))
+        if not sorted_ids:
+            return {}
+        rows = await self._conn.fetch(
+            """
+            SELECT * FROM kb_entities
+            WHERE entity_id = ANY($1::varchar[])
+            ORDER BY entity_id ASC
+            FOR UPDATE
+            """,
+            sorted_ids,
+        )
+        await self.prepare_lsn_anchor()
+        return {r["entity_id"]: _row_to_entity(r) for r in rows}
+
+    async def get_entity(self, entity_id: str) -> EntityRecord | None:
+        r = await self._conn.fetchrow("SELECT * FROM kb_entities WHERE entity_id = $1", entity_id)
+        return _row_to_entity(r) if r else None
+
+    async def find_entity_by_cert_hmac(self, entity_type: str, cert_no_hmac: str) -> EntityRecord | None:
+        r = await self._conn.fetchrow(
+            """
+            SELECT * FROM kb_entities
+            WHERE entity_type = $1 AND cert_no_hmac = $2
+            ORDER BY (entity_status <> 'MERGED') DESC
+            LIMIT 1
+            """,
+            entity_type,
+            cert_no_hmac,
+        )
+        return _row_to_entity(r) if r else None
+
+    async def find_entities_by_name_or_alias(
+        self, entity_type: str, norm_name: str
+    ) -> list[EntityRecord]:
+        rows = await self._conn.fetch(
+            """
+            SELECT * FROM kb_entities
+            WHERE entity_type = $1
+              AND entity_status <> 'MERGED'
+              AND (canonical_name = $2 OR normalized_aliases @> ARRAY[$2]::text[])
+            """,
+            entity_type,
+            norm_name,
+        )
+        return [_row_to_entity(r) for r in rows]
+
+    async def find_downstream_merged_entities(self, target_entity_id: str) -> list[EntityRecord]:
+        rows = await self._conn.fetch(
+            "SELECT * FROM kb_entities WHERE merged_into_id = $1 FOR UPDATE",
+            target_entity_id,
+        )
+        return [_row_to_entity(r) for r in rows]
+
+    async def upsert_entity(self, entity: EntityRecord) -> None:
+        await self._conn.execute(
+            """
+            INSERT INTO kb_entities (
+                entity_id, entity_type, canonical_name, normalized_aliases,
+                cert_no_hmac, cert_no_cipher, cert_no_masked, risk_status,
+                entity_status, merged_into_id, ver_tli, ver_lsn, ver_seq,
+                created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12::pg_lsn, $13, $14, $15
+            )
+            ON CONFLICT (entity_id) DO UPDATE SET
+                canonical_name = EXCLUDED.canonical_name,
+                normalized_aliases = EXCLUDED.normalized_aliases,
+                cert_no_hmac = COALESCE(EXCLUDED.cert_no_hmac, kb_entities.cert_no_hmac),
+                cert_no_cipher = COALESCE(EXCLUDED.cert_no_cipher, kb_entities.cert_no_cipher),
+                cert_no_masked = COALESCE(EXCLUDED.cert_no_masked, kb_entities.cert_no_masked),
+                risk_status = EXCLUDED.risk_status,
+                entity_status = EXCLUDED.entity_status,
+                merged_into_id = EXCLUDED.merged_into_id,
+                ver_tli = EXCLUDED.ver_tli,
+                ver_lsn = EXCLUDED.ver_lsn,
+                ver_seq = EXCLUDED.ver_seq,
+                updated_at = EXCLUDED.updated_at
+            """,
+            entity.entity_id,
+            entity.entity_type,
+            entity.canonical_name,
+            entity.normalized_aliases,
+            entity.cert_no_hmac,
+            entity.cert_no_cipher,
+            entity.cert_no_masked,
+            entity.risk_status,
+            entity.entity_status,
+            entity.merged_into_id,
+            entity.ver_tli,
+            entity.ver_lsn,
+            entity.ver_seq,
+            entity.created_at,
+            entity.updated_at,
+        )
+
+    async def get_fact(self, fact_id: str) -> FactRecord | None:
+        r = await self._conn.fetchrow(
+            "SELECT * FROM kb_canonical_facts WHERE fact_id = $1 FOR UPDATE", fact_id
+        )
+        return _row_to_fact(r) if r else None
+
+    async def find_non_exclusive_fact(
+        self,
+        fact_id: str,
+        subj_id: str,
+        obj_id: str,
+        rel_type: str,
+        rel_sub_type: str,
+        external_biz_key: str,
+        valid_from: date,
+    ) -> FactRecord | None:
+        r = await self._conn.fetchrow(
+            """
+            SELECT * FROM kb_canonical_facts
+            WHERE fact_id = $1
+               OR (subj_entity_id = $2 AND obj_entity_id = $3 AND rel_type = $4
+                   AND rel_sub_type = $5 AND external_biz_key = $6
+                   AND valid_from = $7 AND is_masked = FALSE)
+            ORDER BY (fact_id = $1) DESC
+            LIMIT 1
+            FOR UPDATE
+            """,
+            fact_id,
+            subj_id,
+            obj_id,
+            rel_type,
+            rel_sub_type,
+            external_biz_key,
+            valid_from,
+        )
+        return _row_to_fact(r) if r else None
+
+    async def list_exclusive_scope_facts(
+        self,
+        exclusivity_mode: str,
+        subj_id: str,
+        obj_id: str,
+        rel_type: str,
+        rel_sub_type: str,
+    ) -> list[FactRecord]:
+        if exclusivity_mode == "TARGET_EXCLUSIVE":
+            rows = await self._conn.fetch(
+                """
+                SELECT * FROM kb_canonical_facts
+                WHERE obj_entity_id = $1 AND rel_type = $2 AND is_masked = FALSE
+                FOR UPDATE
+                """,
+                obj_id,
+                rel_type,
+            )
+        else:
+            rows = await self._conn.fetch(
+                """
+                SELECT * FROM kb_canonical_facts
+                WHERE rel_type = $1 AND rel_sub_type = $2 AND is_masked = FALSE
+                  AND (subj_entity_id IN ($3, $4) OR obj_entity_id IN ($3, $4))
+                FOR UPDATE
+                """,
+                rel_type,
+                rel_sub_type,
+                subj_id,
+                obj_id,
+            )
+        return [_row_to_fact(r) for r in rows]
+
+    async def list_facts_for_entity(self, entity_id: str) -> list[FactRecord]:
+        rows = await self._conn.fetch(
+            """
+            SELECT * FROM kb_canonical_facts
+            WHERE subj_entity_id = $1 OR obj_entity_id = $1
+            FOR UPDATE
+            """,
+            entity_id,
+        )
+        return [_row_to_fact(r) for r in rows]
+
+    async def list_active_facts_referencing_chunks(self, chunk_ids: list[str]) -> list[FactRecord]:
+        if not chunk_ids:
+            return []
+        rows = await self._conn.fetch(
+            """
+            SELECT * FROM kb_canonical_facts
+            WHERE source_chunk_ids && $1::text[] AND valid_to IS NULL
+            FOR UPDATE
+            """,
+            chunk_ids,
+        )
+        return [_row_to_fact(r) for r in rows]
+
+    async def upsert_fact(self, fact: FactRecord) -> None:
+        await self._conn.execute(
+            """
+            INSERT INTO kb_canonical_facts (
+                fact_id, subj_entity_id, obj_entity_id, rel_type, rel_sub_type,
+                external_biz_key, exclusivity_mode, rel_props, source_channel,
+                authority_rank, source_chunk_ids, verbatim_quote, table_cell_ref,
+                confidence, report_publish_date, valid_from, valid_to, is_masked,
+                effective_visibility_tier, owner_org_codes, effective_acl_roles,
+                ver_tli, ver_lsn, ver_seq, ingested_at, invalidated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8::jsonb, $9,
+                $10, $11, $12, $13::jsonb,
+                $14, $15, $16, $17, $18,
+                $19, $20, $21,
+                $22, $23::pg_lsn, $24, $25, $26
+            )
+            ON CONFLICT (fact_id) DO UPDATE SET
+                subj_entity_id = EXCLUDED.subj_entity_id,
+                obj_entity_id = EXCLUDED.obj_entity_id,
+                rel_props = EXCLUDED.rel_props,
+                authority_rank = EXCLUDED.authority_rank,
+                source_chunk_ids = EXCLUDED.source_chunk_ids,
+                verbatim_quote = EXCLUDED.verbatim_quote,
+                table_cell_ref = EXCLUDED.table_cell_ref,
+                confidence = EXCLUDED.confidence,
+                report_publish_date = EXCLUDED.report_publish_date,
+                valid_from = EXCLUDED.valid_from,
+                valid_to = EXCLUDED.valid_to,
+                is_masked = EXCLUDED.is_masked,
+                effective_visibility_tier = EXCLUDED.effective_visibility_tier,
+                owner_org_codes = EXCLUDED.owner_org_codes,
+                effective_acl_roles = EXCLUDED.effective_acl_roles,
+                ver_tli = EXCLUDED.ver_tli,
+                ver_lsn = EXCLUDED.ver_lsn,
+                ver_seq = EXCLUDED.ver_seq,
+                ingested_at = EXCLUDED.ingested_at,
+                invalidated_at = EXCLUDED.invalidated_at
+            """,
+            fact.fact_id,
+            fact.subj_entity_id,
+            fact.obj_entity_id,
+            fact.rel_type,
+            fact.rel_sub_type,
+            fact.external_biz_key,
+            fact.exclusivity_mode,
+            json.dumps(fact.rel_props, ensure_ascii=False),
+            fact.source_channel,
+            fact.authority_rank,
+            fact.source_chunk_ids,
+            fact.verbatim_quote,
+            json.dumps(fact.table_cell_ref, ensure_ascii=False) if fact.table_cell_ref else None,
+            fact.confidence,
+            fact.report_publish_date,
+            fact.valid_from,
+            fact.valid_to,
+            fact.is_masked,
+            fact.effective_visibility_tier,
+            fact.owner_org_codes,
+            fact.effective_acl_roles,
+            fact.ver_tli,
+            fact.ver_lsn,
+            fact.ver_seq,
+            fact.ingested_at,
+            fact.invalidated_at,
+        )
+
+    async def insert_merge_lineage(
+        self,
+        action_type: str,
+        source_entity_id: str,
+        target_entity_id: str,
+        affected_fact_ids: list[str],
+        prev_entity_status: str,
+        parent_merge_id: int | None,
+        operator_id: str,
+        reason: str,
+        commit_lsn: str,
+    ) -> MergeLineageRecord:
+        now = datetime.now(UTC)
+        r = await self._conn.fetchrow(
+            """
+            INSERT INTO kb_entity_merge_lineage (
+                action_type, source_entity_id, target_entity_id, affected_fact_ids,
+                prev_entity_status, parent_merge_id, operator_id, reason, commit_lsn, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::pg_lsn, $10)
+            RETURNING *
+            """,
+            action_type,
+            source_entity_id,
+            target_entity_id,
+            affected_fact_ids,
+            prev_entity_status,
+            parent_merge_id,
+            operator_id,
+            reason,
+            commit_lsn,
+            now,
+        )
+        return MergeLineageRecord(
+            lineage_id=int(r["lineage_id"]),
+            action_type=r["action_type"],
+            source_entity_id=r["source_entity_id"],
+            target_entity_id=r["target_entity_id"],
+            affected_fact_ids=list(r["affected_fact_ids"] or []),
+            prev_entity_status=r["prev_entity_status"],
+            parent_merge_id=int(r["parent_merge_id"]) if r["parent_merge_id"] is not None else None,
+            operator_id=r["operator_id"],
+            reason=r["reason"],
+            commit_lsn=str(r["commit_lsn"]),
+            created_at=r["created_at"],
+        )
+
+    async def get_merge_lineage(self, lineage_id: int) -> MergeLineageRecord | None:
+        r = await self._conn.fetchrow(
+            "SELECT * FROM kb_entity_merge_lineage WHERE lineage_id = $1 FOR UPDATE", lineage_id
+        )
+        if not r:
+            return None
+        return MergeLineageRecord(
+            lineage_id=int(r["lineage_id"]),
+            action_type=r["action_type"],
+            source_entity_id=r["source_entity_id"],
+            target_entity_id=r["target_entity_id"],
+            affected_fact_ids=list(r["affected_fact_ids"] or []),
+            prev_entity_status=r["prev_entity_status"],
+            parent_merge_id=int(r["parent_merge_id"]) if r["parent_merge_id"] is not None else None,
+            operator_id=r["operator_id"],
+            reason=r["reason"],
+            commit_lsn=str(r["commit_lsn"]),
+            created_at=r["created_at"],
+        )
+
+    async def has_split_for_merge(self, parent_merge_id: int) -> bool:
+        val = await self._conn.fetchval(
+            "SELECT 1 FROM kb_entity_merge_lineage WHERE parent_merge_id = $1 AND action_type = 'SPLIT'",
+            parent_merge_id,
+        )
+        return val is not None
+
+    async def find_latest_merge_for_source(self, source_entity_id: str) -> MergeLineageRecord | None:
+        r = await self._conn.fetchrow(
+            """
+            SELECT m.* FROM kb_entity_merge_lineage m
+            WHERE m.source_entity_id = $1 AND m.action_type = 'MERGE'
+              AND NOT EXISTS (
+                  SELECT 1 FROM kb_entity_merge_lineage s
+                  WHERE s.parent_merge_id = m.lineage_id AND s.action_type = 'SPLIT'
+              )
+            ORDER BY m.lineage_id DESC LIMIT 1
+            """,
+            source_entity_id,
+        )
+        if not r:
+            return None
+        return MergeLineageRecord(
+            lineage_id=int(r["lineage_id"]),
+            action_type=r["action_type"],
+            source_entity_id=r["source_entity_id"],
+            target_entity_id=r["target_entity_id"],
+            affected_fact_ids=list(r["affected_fact_ids"] or []),
+            prev_entity_status=r["prev_entity_status"],
+            parent_merge_id=None,
+            operator_id=r["operator_id"],
+            reason=r["reason"],
+            commit_lsn=str(r["commit_lsn"]),
+            created_at=r["created_at"],
+        )
+
+    async def get_document(self, doc_id: str) -> DocumentRecord | None:
+        r = await self._conn.fetchrow(
+            "SELECT * FROM kb_documents WHERE doc_id = $1 FOR UPDATE", doc_id
+        )
+        return _row_to_doc(r) if r else None
+
+    async def find_documents_by_no_or_title(self, token: str) -> list[DocumentRecord]:
+        rows = await self._conn.fetch(
+            "SELECT * FROM kb_documents WHERE doc_no = $1 OR doc_title = $1", token
+        )
+        return [_row_to_doc(r) for r in rows]
+
+    async def upsert_document(self, doc: DocumentRecord) -> None:
+        await self._conn.execute(
+            """
+            INSERT INTO kb_documents (
+                doc_id, doc_title, masked_doc_title, doc_no, doc_category,
+                provenance_type, visibility_tier, org_code, acl_roles,
+                ocr_confidence, ingest_status, publish_date, valid_from, valid_to,
+                content_uri, content_sha256, ingested_at, invalidated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9,
+                $10, $11, $12, $13, $14,
+                $15, $16, $17, $18
+            )
+            ON CONFLICT (doc_id) DO UPDATE SET
+                doc_title = EXCLUDED.doc_title,
+                masked_doc_title = EXCLUDED.masked_doc_title,
+                doc_no = EXCLUDED.doc_no,
+                doc_category = EXCLUDED.doc_category,
+                provenance_type = EXCLUDED.provenance_type,
+                visibility_tier = EXCLUDED.visibility_tier,
+                org_code = EXCLUDED.org_code,
+                acl_roles = EXCLUDED.acl_roles,
+                ocr_confidence = EXCLUDED.ocr_confidence,
+                ingest_status = EXCLUDED.ingest_status,
+                publish_date = EXCLUDED.publish_date,
+                valid_from = EXCLUDED.valid_from,
+                valid_to = EXCLUDED.valid_to,
+                content_uri = EXCLUDED.content_uri,
+                content_sha256 = EXCLUDED.content_sha256,
+                invalidated_at = EXCLUDED.invalidated_at
+            """,
+            doc.doc_id,
+            doc.doc_title,
+            doc.masked_doc_title,
+            doc.doc_no,
+            doc.doc_category,
+            doc.provenance_type,
+            doc.visibility_tier,
+            doc.org_code,
+            doc.acl_roles,
+            doc.ocr_confidence,
+            doc.ingest_status,
+            doc.publish_date,
+            doc.valid_from,
+            doc.valid_to,
+            doc.content_uri,
+            doc.content_sha256,
+            doc.ingested_at,
+            doc.invalidated_at,
+        )
+
+    async def list_chunks_by_doc(self, doc_id: str, active_only: bool = False) -> list[ChunkRecord]:
+        sql = "SELECT * FROM kb_chunks WHERE doc_id = $1"
+        if active_only:
+            sql += " AND is_active = TRUE"
+        sql += " FOR UPDATE"
+        rows = await self._conn.fetch(sql, doc_id)
+        return [_row_to_chunk(r) for r in rows]
+
+    async def get_chunks_by_ids(self, chunk_ids: list[str]) -> dict[str, ChunkRecord]:
+        if not chunk_ids:
+            return {}
+        rows = await self._conn.fetch(
+            "SELECT * FROM kb_chunks WHERE chunk_id = ANY($1::varchar[])", chunk_ids
+        )
+        return {r["chunk_id"]: _row_to_chunk(r) for r in rows}
+
+    async def upsert_chunk(self, chunk: ChunkRecord) -> None:
+        tsv_expr = " ".join(f"'{tok.replace(chr(39), '')}'" for tok in chunk.tsv_tokens)
+        await self._conn.execute(
+            """
+            INSERT INTO kb_chunks (
+                chunk_id, doc_id, parent_chunk_id, prev_chunk_id, chunk_type,
+                page_no, section_path, raw_text, contextualized_text, table_coord_meta,
+                tsv_tokens, doc_category, org_code, visibility_tier, acl_roles,
+                is_active, valid_from, valid_to, ver_tli, ver_lsn, ver_seq
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9, $10::jsonb,
+                to_tsvector('simple', $11), $12, $13, $14, $15,
+                $16, $17, $18, $19, $20::pg_lsn, $21
+            )
+            ON CONFLICT (chunk_id) DO UPDATE SET
+                doc_category = EXCLUDED.doc_category,
+                org_code = EXCLUDED.org_code,
+                visibility_tier = EXCLUDED.visibility_tier,
+                acl_roles = EXCLUDED.acl_roles,
+                is_active = EXCLUDED.is_active,
+                valid_from = EXCLUDED.valid_from,
+                valid_to = EXCLUDED.valid_to,
+                ver_tli = EXCLUDED.ver_tli,
+                ver_lsn = EXCLUDED.ver_lsn,
+                ver_seq = EXCLUDED.ver_seq
+            """,
+            chunk.chunk_id,
+            chunk.doc_id,
+            chunk.parent_chunk_id,
+            chunk.prev_chunk_id,
+            chunk.chunk_type,
+            chunk.page_no,
+            chunk.section_path,
+            chunk.raw_text,
+            chunk.contextualized_text,
+            json.dumps(chunk.table_coord_meta, ensure_ascii=False) if chunk.table_coord_meta else None,
+            tsv_expr or chunk.contextualized_text,
+            chunk.doc_category,
+            chunk.org_code,
+            chunk.visibility_tier,
+            chunk.acl_roles,
+            chunk.is_active,
+            chunk.valid_from,
+            chunk.valid_to,
+            chunk.ver_tli,
+            chunk.ver_lsn,
+            chunk.ver_seq,
+        )
+
+    async def enqueue_review(
+        self,
+        doc_id: str | None,
+        chunk_id: str | None,
+        candidate_json: dict[str, Any],
+        nli_score: float | None,
+        trigger_reason: str,
+    ) -> ReviewQueueRecord:
+        cand_text = json.dumps(candidate_json, sort_keys=True, ensure_ascii=False)
+        if doc_id and chunk_id:
+            existing = await self._conn.fetchrow(
+                """
+                SELECT * FROM kb_extract_review_queue
+                WHERE doc_id = $1 AND chunk_id = $2 AND md5(candidate_json::text) = md5($3::jsonb::text)
+                LIMIT 1
+                """,
+                doc_id,
+                chunk_id,
+                cand_text,
+            )
+            if existing:
+                return ReviewQueueRecord(
+                    review_id=int(existing["review_id"]),
+                    doc_id=existing["doc_id"],
+                    chunk_id=existing["chunk_id"],
+                    candidate_json=json.loads(existing["candidate_json"])
+                    if isinstance(existing["candidate_json"], str)
+                    else dict(existing["candidate_json"]),
+                    nli_score=float(existing["nli_score"]) if existing["nli_score"] is not None else None,
+                    trigger_reason=existing["trigger_reason"],
+                    status=existing["status"],
+                    created_at=existing["created_at"],
+                )
+        r = await self._conn.fetchrow(
+            """
+            INSERT INTO kb_extract_review_queue (
+                doc_id, chunk_id, candidate_json, nli_score, trigger_reason, status
+            ) VALUES ($1, $2, $3::jsonb, $4, $5, 'PENDING')
+            RETURNING *
+            """,
+            doc_id,
+            chunk_id,
+            cand_text,
+            nli_score,
+            trigger_reason,
+        )
+        return ReviewQueueRecord(
+            review_id=int(r["review_id"]),
+            doc_id=r["doc_id"],
+            chunk_id=r["chunk_id"],
+            candidate_json=candidate_json,
+            nli_score=nli_score,
+            trigger_reason=trigger_reason,
+            status=r["status"],
+            created_at=r["created_at"],
+        )
+
+    async def get_review_item(self, review_id: int) -> ReviewQueueRecord | None:
+        r = await self._conn.fetchrow(
+            "SELECT * FROM kb_extract_review_queue WHERE review_id = $1 FOR UPDATE", review_id
+        )
+        if not r:
+            return None
+        cjson = r["candidate_json"]
+        return ReviewQueueRecord(
+            review_id=int(r["review_id"]),
+            doc_id=r["doc_id"],
+            chunk_id=r["chunk_id"],
+            candidate_json=json.loads(cjson) if isinstance(cjson, str) else dict(cjson),
+            nli_score=float(r["nli_score"]) if r["nli_score"] is not None else None,
+            trigger_reason=r["trigger_reason"],
+            status=r["status"],
+            created_at=r["created_at"],
+        )
+
+    async def update_review_status(self, review_id: int, status: str) -> None:
+        await self._conn.execute(
+            "UPDATE kb_extract_review_queue SET status = $2 WHERE review_id = $1",
+            review_id,
+            status,
+        )
+
+    async def emit_cdc_event(self, envelope: CdcEventEnvelope) -> None:
+        text = json.dumps(envelope.to_dict(), ensure_ascii=False)
+        if self._cdc_mode == "outbox":
+            scn = self._cached_scn or decode_lsn_hex(envelope.lsn_hex).ver_lsn_int
+            await self._conn.execute(
+                """
+                INSERT INTO kb_outbox_events (
+                    created_date, commit_scn, tx_op_seq, routing_key, event_type, payload
+                ) VALUES (CURRENT_DATE, $1, $2, $3, $4, $5::jsonb)
+                """,
+                scn,
+                envelope.ver_seq,
+                envelope.routing_key,
+                envelope.event_type,
+                text,
+            )
+        else:
+            await self._conn.execute(
+                "SELECT pg_logical_emit_message(true, 'kb_cdc', $1)", text
+            )
+
+    async def mark_idempotency_completed(
+        self,
+        created_date: date,
+        idempotency_key: str,
+        http_status: int,
+        response_json: dict[str, Any],
+    ) -> None:
+        await self._conn.execute(
+            """
+            UPDATE kb_idempotency_keys
+            SET lock_status = 'COMPLETED', http_status = $3, response_json = $4::jsonb
+            WHERE created_date = $1 AND idempotency_key = $2
+            """,
+            created_date,
+            idempotency_key,
+            http_status,
+            json.dumps(response_json, ensure_ascii=False),
+        )
+
+
+class PostgresRelationalStore:
+    """Production PostgreSQL 16 + pgvector primary/replica store."""
+
+    def __init__(
+        self,
+        primary_pool: asyncpg.Pool,
+        replica_pools: list[asyncpg.Pool] | None = None,
+        cdc_mode: str = "pg_logical",
+    ) -> None:
+        self._primary = primary_pool
+        self._replicas = replica_pools or []
+        self._cdc_mode = cdc_mode
+        self._partition_mgr = PostgresPartitionManager(primary_pool)
+        self._last_flush_lsn_hex = ZERO_LSN_HEX
+        self._last_replica_lsn_hex = ZERO_LSN_HEX
+
+    def current_flush_lsn_hex(self) -> str:
+        return self._last_flush_lsn_hex
+
+    def replica_replay_lsn_hex(self) -> str:
+        return self._last_replica_lsn_hex
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[PostgresTxSession]:
+        async with self._primary.acquire() as conn:
+            async with conn.transaction(isolation="read_committed"):
+                session = PostgresTxSession(conn, cdc_mode=self._cdc_mode)
+                await session.prepare_lsn_anchor()
+                yield session
+                self._last_flush_lsn_hex = session.allocate_lsn(0xFFFFF)[3]
+
+    async def acquire_idempotency_lease(
+        self,
+        idempotency_key: str,
+        request_sha256: str,
+        lease_seconds: int,
+    ) -> tuple[str, IdempotencyRecord]:
+        now = datetime.now(UTC)
+        locked_until = now + timedelta(seconds=lease_seconds)
+        async with self._primary.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                    idempotency_key,
+                )
+                row = await conn.fetchrow(
+                    """
+                    SELECT * FROM kb_idempotency_keys
+                    WHERE created_date IN (CURRENT_DATE - 1, CURRENT_DATE)
+                      AND idempotency_key = $1
+                    ORDER BY created_date DESC
+                    LIMIT 1
+                    """,
+                    idempotency_key,
+                )
+                if row is None:
+                    ins = await conn.fetchrow(
+                        """
+                        INSERT INTO kb_idempotency_keys (
+                            created_date, idempotency_key, request_sha256, lock_status, locked_until, created_at
+                        ) VALUES (CURRENT_DATE, $1, $2, 'IN_PROGRESS', $3, $4)
+                        RETURNING *
+                        """,
+                        idempotency_key,
+                        request_sha256,
+                        locked_until,
+                        now,
+                    )
+                    return "ACQUIRED", IdempotencyRecord(
+                        created_date=ins["created_date"],
+                        idempotency_key=ins["idempotency_key"],
+                        request_sha256=ins["request_sha256"],
+                        lock_status=ins["lock_status"],
+                        locked_until=ins["locked_until"],
+                        http_status=None,
+                        response_json=None,
+                        created_at=ins["created_at"],
+                    )
+
+                if row["request_sha256"] != request_sha256:
+                    raise KanonError(
+                        code=ErrorCode.IDEMPOTENCY_PAYLOAD_MISMATCH,
+                        message="Idempotency-Key payload SHA-256 does not match existing record.",
+                    )
+
+                rjson = row["response_json"]
+                rec = IdempotencyRecord(
+                    created_date=row["created_date"],
+                    idempotency_key=row["idempotency_key"],
+                    request_sha256=row["request_sha256"],
+                    lock_status=row["lock_status"],
+                    locked_until=row["locked_until"],
+                    http_status=row["http_status"],
+                    response_json=json.loads(rjson) if isinstance(rjson, str) else rjson,
+                    created_at=row["created_at"],
+                )
+                if rec.lock_status == "COMPLETED":
+                    return "COMPLETED", rec
+                if rec.locked_until > now:
+                    raise KanonError(
+                        code=ErrorCode.IDEMPOTENCY_CONFLICT_IN_PROGRESS,
+                        message="Idempotency-Key is currently held by an active execution lease.",
+                        details={"locked_until": rec.locked_until.isoformat()},
+                        headers={"Retry-After": "2"},
+                    )
+                await conn.execute(
+                    """
+                    UPDATE kb_idempotency_keys
+                    SET locked_until = $3
+                    WHERE created_date = $1 AND idempotency_key = $2
+                    """,
+                    rec.created_date,
+                    idempotency_key,
+                    locked_until,
+                )
+                rec.locked_until = locked_until
+                return "ACQUIRED", rec
+
+    async def release_idempotency_lease(self, created_date: date, idempotency_key: str) -> None:
+        async with self._primary.acquire() as conn:
+            await conn.execute(
+                """
+                DELETE FROM kb_idempotency_keys
+                WHERE created_date = $1 AND idempotency_key = $2 AND lock_status = 'IN_PROGRESS'
+                """,
+                created_date,
+                idempotency_key,
+            )
+
+    async def count_active_facts(self) -> int:
+        async with self._primary.acquire() as conn:
+            val = await conn.fetchval(
+                "SELECT count(*) FROM kb_canonical_facts WHERE valid_to IS NULL AND is_masked = FALSE"
+            )
+            return int(val or 0)
+
+    async def list_active_ontology_rules(self) -> dict[str, OntologySchemaRule]:
+        async with self._primary.acquire() as conn:
+            rows = await conn.fetch("SELECT * FROM kb_ontology_schemas WHERE is_active = TRUE")
+        out: dict[str, OntologySchemaRule] = {}
+        for r in rows:
+            schema = r["extract_json_schema"]
+            out[r["rel_type"]] = OntologySchemaRule(
+                ontology_version=r["ontology_version"],
+                rel_type=r["rel_type"],
+                allowed_subj_types=list(r["allowed_subj_types"]),
+                allowed_obj_types=list(r["allowed_obj_types"]),
+                exclusivity_policy=r["exclusivity_policy"],
+                ppr_edge_weight=float(r["ppr_edge_weight"]),
+                extract_json_schema=json.loads(schema) if isinstance(schema, str) else dict(schema),
+                nli_hypothesis_tpl=r["nli_hypothesis_tpl"],
+                is_active=True,
+            )
+        return out
+
+    async def list_step_journals(self, doc_id: str, content_sha256: str) -> dict[str, StepJournalRecord]:
+        async with self._primary.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM kb_ingestion_step_journal WHERE doc_id = $1 AND content_sha256 = $2",
+                doc_id,
+                content_sha256,
+            )
+        out: dict[str, StepJournalRecord] = {}
+        for r in rows:
+            ap = r["artifact_payload"]
+            out[r["step_name"]] = StepJournalRecord(
+                doc_id=r["doc_id"],
+                step_name=r["step_name"],
+                content_sha256=r["content_sha256"],
+                step_status=r["step_status"],
+                artifact_payload=json.loads(ap) if isinstance(ap, str) else ap,
+                updated_at=r["updated_at"],
+            )
+        return out
+
+    async def upsert_step_journal(self, record: StepJournalRecord) -> None:
+        async with self._primary.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO kb_ingestion_step_journal (
+                    doc_id, step_name, content_sha256, step_status, artifact_payload, updated_at
+                ) VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+                ON CONFLICT (doc_id, step_name, content_sha256) DO UPDATE SET
+                    step_status = EXCLUDED.step_status,
+                    artifact_payload = EXCLUDED.artifact_payload,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                record.doc_id,
+                record.step_name,
+                record.content_sha256,
+                record.step_status,
+                json.dumps(record.artifact_payload, ensure_ascii=False)
+                if record.artifact_payload is not None
+                else None,
+                record.updated_at,
+            )
+
+    async def ensure_embedding_model_partition(self, model_id: str) -> None:
+        await self._partition_mgr.create_vector_model_partitions(model_id, build_indexes=True)
+
+    async def drop_embedding_model_partition(self, model_id: str) -> None:
+        await self._partition_mgr.detach_and_drop_vector_model_partitions(model_id)
+
+    async def upsert_chunk_embeddings(
+        self, records: list[ChunkEmbeddingRecord], force_overwrite: bool = False
+    ) -> int:
+        if not records:
+            return 0
+        cmp_op = ">=" if force_overwrite else ">"
+        sql = f"""
+        INSERT INTO kb_chunk_embeddings (
+            model_id, chunk_id, embedding, doc_category, org_code,
+            visibility_tier, acl_roles, is_active, ver_tli, ver_lsn, ver_seq, updated_at
+        ) VALUES (
+            $1, $2, $3::vector, $4, $5, $6, $7, $8, $9, $10::pg_lsn, $11, $12
+        )
+        ON CONFLICT (model_id, chunk_id) DO UPDATE SET
+            embedding = EXCLUDED.embedding,
+            doc_category = EXCLUDED.doc_category,
+            org_code = EXCLUDED.org_code,
+            visibility_tier = EXCLUDED.visibility_tier,
+            acl_roles = EXCLUDED.acl_roles,
+            is_active = EXCLUDED.is_active,
+            ver_tli = EXCLUDED.ver_tli,
+            ver_lsn = EXCLUDED.ver_lsn,
+            ver_seq = EXCLUDED.ver_seq,
+            updated_at = EXCLUDED.updated_at
+        WHERE (EXCLUDED.ver_tli, EXCLUDED.ver_lsn, EXCLUDED.ver_seq)
+              {cmp_op} (kb_chunk_embeddings.ver_tli, kb_chunk_embeddings.ver_lsn, kb_chunk_embeddings.ver_seq)
+        """
+        applied = 0
+        async with self._primary.acquire() as conn:
+            for r in records:
+                tag = await conn.execute(
+                    sql,
+                    r.model_id,
+                    r.chunk_id,
+                    _vec_to_pg(r.embedding),
+                    r.doc_category,
+                    r.org_code,
+                    r.visibility_tier,
+                    r.acl_roles,
+                    r.is_active,
+                    r.ver_tli,
+                    r.ver_lsn,
+                    r.ver_seq,
+                    r.updated_at,
+                )
+                if not tag.endswith(" 0"):
+                    applied += 1
+        return applied
+
+    async def update_chunk_embedding_scalars(
+        self,
+        model_ids: list[str],
+        chunk_id: str,
+        *,
+        is_active: bool | None,
+        doc_category: str | None,
+        org_code: str | None,
+        visibility_tier: str | None,
+        acl_roles: list[str] | None,
+        ver_tli: int,
+        ver_lsn: str,
+        ver_seq: int,
+        force_overwrite: bool = False,
+    ) -> int:
+        cmp_op = "<=" if force_overwrite else "<"
+        async with self._primary.acquire() as conn:
+            tag = await conn.execute(
+                f"""
+                UPDATE kb_chunk_embeddings
+                SET is_active = COALESCE($3, is_active),
+                    doc_category = COALESCE($4, doc_category),
+                    org_code = COALESCE($5, org_code),
+                    visibility_tier = COALESCE($6, visibility_tier),
+                    acl_roles = COALESCE($7, acl_roles),
+                    ver_tli = $8, ver_lsn = $9::pg_lsn, ver_seq = $10, updated_at = now()
+                WHERE model_id = ANY($1::varchar[]) AND chunk_id = $2
+                  AND (ver_tli, ver_lsn, ver_seq) {cmp_op} ($8, $9::pg_lsn, $10)
+                """,
+                model_ids,
+                chunk_id,
+                is_active,
+                doc_category,
+                org_code,
+                visibility_tier,
+                acl_roles,
+                ver_tli,
+                ver_lsn,
+                ver_seq,
+            )
+            return int(tag.split()[-1])
+
+    async def upsert_graph_embeddings(
+        self, records: list[GraphEmbeddingRecord], force_overwrite: bool = False
+    ) -> int:
+        if not records:
+            return 0
+        cmp_op = ">=" if force_overwrite else ">"
+        sql = f"""
+        INSERT INTO kb_graph_embeddings (
+            model_id, target_type, target_id, semantic_text, embedding,
+            type_filter_code, visibility_tier, owner_org_codes, acl_roles,
+            is_active, ver_tli, ver_lsn, ver_seq, updated_at
+        ) VALUES (
+            $1, $2, $3, $4, $5::vector, $6, $7, $8, $9, $10, $11, $12::pg_lsn, $13, $14
+        )
+        ON CONFLICT (model_id, target_type, target_id) DO UPDATE SET
+            semantic_text = EXCLUDED.semantic_text,
+            embedding = EXCLUDED.embedding,
+            type_filter_code = EXCLUDED.type_filter_code,
+            visibility_tier = EXCLUDED.visibility_tier,
+            owner_org_codes = EXCLUDED.owner_org_codes,
+            acl_roles = EXCLUDED.acl_roles,
+            is_active = EXCLUDED.is_active,
+            ver_tli = EXCLUDED.ver_tli,
+            ver_lsn = EXCLUDED.ver_lsn,
+            ver_seq = EXCLUDED.ver_seq,
+            updated_at = EXCLUDED.updated_at
+        WHERE (EXCLUDED.ver_tli, EXCLUDED.ver_lsn, EXCLUDED.ver_seq)
+              {cmp_op} (kb_graph_embeddings.ver_tli, kb_graph_embeddings.ver_lsn, kb_graph_embeddings.ver_seq)
+        """
+        applied = 0
+        async with self._primary.acquire() as conn:
+            for r in records:
+                tag = await conn.execute(
+                    sql,
+                    r.model_id,
+                    r.target_type,
+                    r.target_id,
+                    r.semantic_text,
+                    _vec_to_pg(r.embedding),
+                    r.type_filter_code,
+                    r.visibility_tier,
+                    r.owner_org_codes,
+                    r.acl_roles,
+                    r.is_active,
+                    r.ver_tli,
+                    r.ver_lsn,
+                    r.ver_seq,
+                    r.updated_at,
+                )
+                if not tag.endswith(" 0"):
+                    applied += 1
+        return applied
+
+    async def update_graph_embedding_scalars(
+        self,
+        model_ids: list[str],
+        target_type: str,
+        target_id: str,
+        *,
+        is_active: bool | None,
+        visibility_tier: str | None,
+        owner_org_codes: list[str] | None,
+        acl_roles: list[str] | None,
+        ver_tli: int,
+        ver_lsn: str,
+        ver_seq: int,
+        force_overwrite: bool = False,
+    ) -> int:
+        cmp_op = "<=" if force_overwrite else "<"
+        async with self._primary.acquire() as conn:
+            tag = await conn.execute(
+                f"""
+                UPDATE kb_graph_embeddings
+                SET is_active = COALESCE($4, is_active),
+                    visibility_tier = COALESCE($5, visibility_tier),
+                    owner_org_codes = COALESCE($6, owner_org_codes),
+                    acl_roles = COALESCE($7, acl_roles),
+                    ver_tli = $8, ver_lsn = $9::pg_lsn, ver_seq = $10, updated_at = now()
+                WHERE model_id = ANY($1::varchar[]) AND target_type = $2 AND target_id = $3
+                  AND (ver_tli, ver_lsn, ver_seq) {cmp_op} ($8, $9::pg_lsn, $10)
+                """,
+                model_ids,
+                target_type,
+                target_id,
+                is_active,
+                visibility_tier,
+                owner_org_codes,
+                acl_roles,
+                ver_tli,
+                ver_lsn,
+                ver_seq,
+            )
+            return int(tag.split()[-1])
+
+    async def list_active_communities(
+        self, doc_category: str | None = None, level: int | None = None
+    ) -> list[CommunityRecord]:
+        async with self._primary.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT * FROM kb_topic_communities
+                WHERE is_active = TRUE
+                  AND ($1::varchar IS NULL OR doc_category = $1)
+                  AND ($2::smallint IS NULL OR community_level = $2)
+                """,
+                doc_category,
+                level,
+            )
+        return [
+            CommunityRecord(
+                community_id=r["community_id"],
+                parent_community_id=r["parent_community_id"],
+                community_level=int(r["community_level"]),
+                doc_category=r["doc_category"],
+                community_label=r["community_label"],
+                keyword_tags=list(r["keyword_tags"] or []),
+                core_entity_ids=list(r["core_entity_ids"] or []),
+                relation_stats=json.loads(r["relation_stats"])
+                if isinstance(r["relation_stats"], str)
+                else dict(r["relation_stats"] or {}),
+                member_chunk_ids=list(r["member_chunk_ids"] or []),
+                rep_chunk_ids=list(r["rep_chunk_ids"] or []),
+                member_count=int(r["member_count"]),
+                is_active=bool(r["is_active"]),
+                ver_tli=int(r["ver_tli"]),
+                ver_lsn=str(r["ver_lsn"]),
+                ver_seq=int(r["ver_seq"]),
+                updated_at=r["updated_at"],
+            )
+            for r in rows
+        ]
+
+    async def upsert_community(self, community: CommunityRecord) -> None:
+        async with self._primary.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO kb_topic_communities (
+                    community_id, parent_community_id, community_level, doc_category,
+                    community_label, keyword_tags, core_entity_ids, relation_stats,
+                    member_chunk_ids, rep_chunk_ids, member_count, is_active,
+                    ver_tli, ver_lsn, ver_seq, updated_at
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12,
+                    $13, $14::pg_lsn, $15, $16
+                )
+                ON CONFLICT (community_id) DO UPDATE SET
+                    parent_community_id = EXCLUDED.parent_community_id,
+                    community_label = EXCLUDED.community_label,
+                    keyword_tags = EXCLUDED.keyword_tags,
+                    core_entity_ids = EXCLUDED.core_entity_ids,
+                    relation_stats = EXCLUDED.relation_stats,
+                    member_chunk_ids = EXCLUDED.member_chunk_ids,
+                    rep_chunk_ids = EXCLUDED.rep_chunk_ids,
+                    member_count = EXCLUDED.member_count,
+                    is_active = EXCLUDED.is_active,
+                    ver_tli = EXCLUDED.ver_tli,
+                    ver_lsn = EXCLUDED.ver_lsn,
+                    ver_seq = EXCLUDED.ver_seq,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                community.community_id,
+                community.parent_community_id,
+                community.community_level,
+                community.doc_category,
+                community.community_label,
+                community.keyword_tags,
+                community.core_entity_ids,
+                json.dumps(community.relation_stats, ensure_ascii=False),
+                community.member_chunk_ids,
+                community.rep_chunk_ids,
+                community.member_count,
+                community.is_active,
+                community.ver_tli,
+                community.ver_lsn,
+                community.ver_seq,
+                community.updated_at,
+            )
+
+    async def replace_communities_for_category(
+        self, doc_category: str, communities: list[CommunityRecord]
+    ) -> None:
+        keep_ids = [c.community_id for c in communities]
+        async with self._primary.acquire() as conn, conn.transaction():
+            for c in sorted(communities, key=lambda x: x.community_level):
+                await self.upsert_community(c)
+            await conn.execute(
+                """
+                    UPDATE kb_topic_communities
+                    SET is_active = FALSE, updated_at = now()
+                    WHERE doc_category = $1 AND NOT (community_id = ANY($2::varchar[]))
+                    """,
+                doc_category,
+                keep_ids,
+            )
+
+    async def remove_chunk_from_communities(self, chunk_id: str) -> int:
+        async with self._primary.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM kb_topic_communities WHERE is_active = TRUE AND member_chunk_ids @> ARRAY[$1]::text[]",
+                chunk_id,
+            )
+            for r in rows:
+                members = [m for m in (r["member_chunk_ids"] or []) if m != chunk_id]
+                reps = [m for m in (r["rep_chunk_ids"] or []) if m != chunk_id]
+                if members and not reps:
+                    reps = members[:5]
+                await conn.execute(
+                    """
+                    UPDATE kb_topic_communities
+                    SET member_chunk_ids = $2,
+                        rep_chunk_ids = $3,
+                        member_count = $4,
+                        is_active = $5,
+                        updated_at = now()
+                    WHERE community_id = $1
+                    """,
+                    r["community_id"],
+                    members,
+                    reps,
+                    len(members),
+                    bool(members),
+                )
+            return len(rows)
+
+    def _read_pool(self, use_primary: bool = False) -> asyncpg.Pool:
+        if use_primary or not self._replicas:
+            return self._primary
+        return self._replicas[0]
+
+    async def get_entities_by_ids(
+        self, entity_ids: list[str], use_primary: bool = False
+    ) -> dict[str, EntityRecord]:
+        if not entity_ids:
+            return {}
+        async with self._read_pool(use_primary).acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM kb_entities WHERE entity_id = ANY($1::varchar[])", entity_ids
+            )
+        return {r["entity_id"]: _row_to_entity(r) for r in rows}
+
+    async def search_entities_lexical(
+        self, mention: str, entity_type: str | None = None, limit: int = 10
+    ) -> list[tuple[EntityRecord, float]]:
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT *,
+                       GREATEST(
+                           similarity(canonical_name, $1),
+                           CASE WHEN normalized_aliases @> ARRAY[$1]::text[] THEN 1.0 ELSE 0.0 END
+                       ) AS lex_score
+                FROM kb_entities
+                WHERE (canonical_name % $1 OR canonical_name = $1 OR normalized_aliases @> ARRAY[$1]::text[])
+                  AND entity_status <> 'MERGED'
+                  AND ($2::varchar IS NULL OR entity_type = $2)
+                ORDER BY lex_score DESC
+                LIMIT $3
+                """,
+                mention,
+                entity_type,
+                limit,
+            )
+        return [(_row_to_entity(r), float(r["lex_score"])) for r in rows]
+
+    async def resolve_entity_chain(
+        self, entity_id: str, max_hops: int = 8
+    ) -> tuple[EntityRecord | None, str | None]:
+        cur_id = entity_id
+        redirected_from: str | None = None
+        seen: set[str] = set()
+        for _ in range(max_hops + 1):
+            if cur_id in seen:
+                raise KanonError(
+                    code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                    message=f"Cycle detected in entity merge chain at {cur_id}",
+                )
+            seen.add(cur_id)
+            m = await self.get_entities_by_ids([cur_id], use_primary=True)
+            ent = m.get(cur_id)
+            if ent is None:
+                return None, redirected_from
+            if ent.entity_status != "MERGED" or not ent.merged_into_id:
+                return ent, redirected_from
+            if redirected_from is None:
+                redirected_from = ent.entity_id
+            cur_id = ent.merged_into_id
+        raise KanonError(
+            code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+            message=f"Entity merge redirect chain exceeded {max_hops} hops",
+        )
+
+    async def find_active_1_to_2_hop_org_matches(
+        self, candidate_person_ids: list[str], co_org_ids: list[str]
+    ) -> list[str]:
+        if not candidate_person_ids or not co_org_ids:
+            return []
+        async with self._primary.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                WITH active_edges AS (
+                    SELECT subj_entity_id AS a, obj_entity_id AS b
+                    FROM kb_canonical_facts WHERE valid_to IS NULL AND is_masked = FALSE
+                    UNION ALL
+                    SELECT obj_entity_id AS a, subj_entity_id AS b
+                    FROM kb_canonical_facts WHERE valid_to IS NULL AND is_masked = FALSE
+                )
+                SELECT DISTINCT p_id FROM (
+                    SELECT a AS p_id FROM active_edges
+                    WHERE a = ANY($1::varchar[]) AND b = ANY($2::varchar[])
+                    UNION
+                    SELECT e1.a AS p_id
+                    FROM active_edges e1 JOIN active_edges e2 ON e1.b = e2.a
+                    WHERE e1.a = ANY($1::varchar[]) AND e2.b = ANY($2::varchar[])
+                ) matched
+                """,
+                candidate_person_ids,
+                co_org_ids,
+            )
+        return [r["p_id"] for r in rows]
+
+    async def has_visible_fact_for_entity(
+        self, entity_id: str, predicate: SecurityFilterPredicate
+    ) -> bool:
+        async with self._primary.acquire() as conn:
+            val = await conn.fetchval(
+                """
+                SELECT 1 FROM kb_canonical_facts
+                WHERE is_masked = FALSE
+                  AND (subj_entity_id = $1 OR obj_entity_id = $1)
+                  AND (
+                      effective_visibility_tier IN ('PUBLIC_FULL', 'CROSS_ORG_CLUE')
+                      OR ($2 = ANY(owner_org_codes) AND effective_acl_roles && $3::text[])
+                  )
+                LIMIT 1
+                """,
+                entity_id,
+                predicate.caller_org,
+                list(predicate.caller_roles),
+            )
+        return val is not None
+
+    async def get_facts_by_ids(self, fact_ids: list[str]) -> dict[str, FactRecord]:
+        if not fact_ids:
+            return {}
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM kb_canonical_facts WHERE fact_id = ANY($1::varchar[])", fact_ids
+            )
+        return {r["fact_id"]: _row_to_fact(r) for r in rows}
+
+    async def query_bitemporal_facts(
+        self,
+        seed_entity_ids: list[str],
+        candidate_fact_ids: list[str],
+        as_of_valid_date: date,
+        as_of_ingested_at: datetime,
+        rel_types: list[str] | None,
+        predicate: SecurityFilterPredicate,
+    ) -> list[tuple[FactRecord, bool]]:
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT *, (valid_to IS NOT NULL OR is_masked = TRUE) AS was_archived
+                FROM kb_canonical_facts
+                WHERE (fact_id = ANY($1::varchar[])
+                       OR subj_entity_id = ANY($2::varchar[])
+                       OR obj_entity_id = ANY($2::varchar[]))
+                  AND ($3::varchar[] IS NULL OR rel_type = ANY($3::varchar[]))
+                  AND ingested_at <= $4
+                  AND valid_from <= $5
+                  AND (is_masked = FALSE OR invalidated_at > $4)
+                  AND (
+                      valid_to IS NULL
+                      OR valid_to > $5
+                      OR (is_masked = FALSE AND invalidated_at IS NOT NULL
+                          AND invalidated_at > ingested_at AND invalidated_at > $4)
+                  )
+                  AND (
+                      effective_visibility_tier IN ('PUBLIC_FULL', 'CROSS_ORG_CLUE')
+                      OR (effective_visibility_tier = 'STRICT_ISOLATED'
+                          AND $6 = ANY(owner_org_codes)
+                          AND effective_acl_roles && $7::text[])
+                  )
+                """,
+                candidate_fact_ids,
+                seed_entity_ids,
+                rel_types,
+                as_of_ingested_at,
+                as_of_valid_date,
+                predicate.caller_org,
+                list(predicate.caller_roles),
+            )
+        return [(_row_to_fact(r), bool(r["was_archived"])) for r in rows]
+
+    async def query_reference_facts_for_entities(
+        self, clause_or_doc_entity_ids: list[str]
+    ) -> list[FactRecord]:
+        if not clause_or_doc_entity_ids:
+            return []
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT * FROM kb_canonical_facts
+                WHERE valid_to IS NULL AND is_masked = FALSE
+                  AND rel_type IN ('SUPPLEMENTS', 'REFERS_TO')
+                  AND (subj_entity_id = ANY($1::varchar[]) OR obj_entity_id = ANY($1::varchar[]))
+                """,
+                clause_or_doc_entity_ids,
+            )
+        return [_row_to_fact(r) for r in rows]
+
+    async def search_chunks_lexical(
+        self,
+        query_terms: list[str],
+        predicate: SecurityFilterPredicate,
+        *,
+        doc_categories: list[str] | None = None,
+        doc_ids: list[str] | None = None,
+        filter_org_codes: list[str] | None = None,
+        as_of_valid_date: date | None = None,
+        limit: int = 40,
+    ) -> list[tuple[ChunkRecord, float]]:
+        clean_terms = [t.strip() for t in query_terms if t.strip()]
+        if not clean_terms:
+            return []
+        tsq = " | ".join(clean_terms)
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT *, ts_rank_cd(tsv_tokens, to_tsquery('simple', $1), 32) AS bm25_like_score
+                FROM kb_chunks
+                WHERE (($2::date IS NULL AND is_active = TRUE)
+                       OR ($2::date IS NOT NULL AND valid_from <= $2 AND (valid_to IS NULL OR valid_to > $2)))
+                  AND tsv_tokens @@ to_tsquery('simple', $1)
+                  AND ($3::varchar[] IS NULL OR doc_category = ANY($3::varchar[]))
+                  AND ($4::varchar[] IS NULL OR doc_id = ANY($4::varchar[]))
+                  AND ($5::varchar[] IS NULL OR org_code = ANY($5::varchar[]))
+                  AND (visibility_tier = 'PUBLIC_FULL' OR (org_code = $6 AND acl_roles && $7::text[]))
+                ORDER BY bm25_like_score DESC
+                LIMIT $8
+                """,
+                tsq,
+                as_of_valid_date,
+                doc_categories,
+                doc_ids,
+                filter_org_codes,
+                predicate.caller_org,
+                list(predicate.caller_roles),
+                limit,
+            )
+        return [(_row_to_chunk(r), float(r["bm25_like_score"])) for r in rows]
+
+    async def estimate_chunk_vector_candidates(
+        self,
+        model_id: str,
+        predicate: SecurityFilterPredicate,
+        *,
+        doc_categories: list[str] | None = None,
+        filter_org_codes: list[str] | None = None,
+        cap: int = 1500,
+    ) -> int:
+        async with self._read_pool().acquire() as conn:
+            cnt = await conn.fetchval(
+                """
+                SELECT count(*) FROM (
+                    SELECT 1 FROM kb_chunk_embeddings
+                    WHERE model_id = $1 AND is_active = TRUE
+                      AND ($2::varchar[] IS NULL OR doc_category = ANY($2::varchar[]))
+                      AND ($3::varchar[] IS NULL OR org_code = ANY($3::varchar[]))
+                      AND (visibility_tier = 'PUBLIC_FULL' OR (org_code = $4 AND acl_roles && $5::text[]))
+                    LIMIT $6
+                ) probe
+                """,
+                model_id,
+                doc_categories,
+                filter_org_codes,
+                predicate.caller_org,
+                list(predicate.caller_roles),
+                cap,
+            )
+        return int(cnt or 0)
+
+    async def search_chunk_embeddings(
+        self,
+        model_id: str,
+        query_vec: list[float],
+        predicate: SecurityFilterPredicate,
+        *,
+        exact_scan: bool,
+        doc_categories: list[str] | None = None,
+        filter_org_codes: list[str] | None = None,
+        limit: int = 40,
+    ) -> list[tuple[str, float]]:
+        qvec = _vec_to_pg(query_vec)
+        async with self._read_pool().acquire() as conn:
+            if exact_scan:
+                rows = await conn.fetch(
+                    """
+                    WITH filtered AS MATERIALIZED (
+                        SELECT chunk_id, embedding
+                        FROM kb_chunk_embeddings
+                        WHERE model_id = $1 AND is_active = TRUE
+                          AND ($2::varchar[] IS NULL OR doc_category = ANY($2::varchar[]))
+                          AND ($3::varchar[] IS NULL OR org_code = ANY($3::varchar[]))
+                          AND (visibility_tier = 'PUBLIC_FULL' OR (org_code = $4 AND acl_roles && $5::text[]))
+                    )
+                    SELECT chunk_id, 1.0 - (embedding <=> $6::vector) AS vec_sim
+                    FROM filtered
+                    ORDER BY vec_sim DESC
+                    LIMIT $7
+                    """,
+                    model_id,
+                    doc_categories,
+                    filter_org_codes,
+                    predicate.caller_org,
+                    list(predicate.caller_roles),
+                    qvec,
+                    limit,
+                )
+            else:
+                async with conn.transaction():
+                    await conn.execute("SET LOCAL hnsw.ef_search = 80;")
+                    await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order;")
+                    rows = await conn.fetch(
+                        """
+                        SELECT chunk_id, 1.0 - (embedding <=> $6::vector) AS vec_sim
+                        FROM kb_chunk_embeddings
+                        WHERE model_id = $1 AND is_active = TRUE
+                          AND ($2::varchar[] IS NULL OR doc_category = ANY($2::varchar[]))
+                          AND ($3::varchar[] IS NULL OR org_code = ANY($3::varchar[]))
+                          AND (visibility_tier = 'PUBLIC_FULL' OR (org_code = $4 AND acl_roles && $5::text[]))
+                        ORDER BY embedding <=> $6::vector ASC
+                        LIMIT $7
+                        """,
+                        model_id,
+                        doc_categories,
+                        filter_org_codes,
+                        predicate.caller_org,
+                        list(predicate.caller_roles),
+                        qvec,
+                        limit,
+                    )
+        return [(r["chunk_id"], float(r["vec_sim"])) for r in rows]
+
+    async def search_graph_embeddings(
+        self,
+        model_id: str,
+        target_type: str,
+        query_vec: list[float],
+        predicate: SecurityFilterPredicate,
+        *,
+        rel_type_hints: list[str] | None = None,
+        limit: int = 20,
+    ) -> list[tuple[str, float]]:
+        qvec = _vec_to_pg(query_vec)
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT target_id, 1.0 - (embedding <=> $5::vector) AS vec_sim
+                FROM kb_graph_embeddings
+                WHERE model_id = $1 AND target_type = $2 AND is_active = TRUE
+                  AND ($3::varchar[] IS NULL OR type_filter_code = ANY($3::varchar[]))
+                  AND (visibility_tier IN ('PUBLIC_FULL', 'CROSS_ORG_CLUE')
+                       OR (visibility_tier = 'STRICT_ISOLATED'
+                           AND $4 = ANY(owner_org_codes)
+                           AND acl_roles && $6::text[]))
+                ORDER BY embedding <=> $5::vector ASC
+                LIMIT $7
+                """,
+                model_id,
+                target_type,
+                rel_type_hints,
+                predicate.caller_org,
+                qvec,
+                list(predicate.caller_roles),
+                limit,
+            )
+        return [(r["target_id"], float(r["vec_sim"])) for r in rows]
+
+    async def search_communities(
+        self,
+        query_keywords: list[str],
+        seed_entity_ids: list[str],
+        doc_categories: list[str] | None = None,
+        limit: int = 5,
+    ) -> list[CommunityRecord]:
+        all_active = await self.list_active_communities()
+        scored: list[tuple[int, CommunityRecord]] = []
+        kw_set = set(query_keywords)
+        ent_set = set(seed_entity_ids)
+        for c in all_active:
+            if doc_categories and c.doc_category not in doc_categories:
+                continue
+            overlap = len(kw_set.intersection(c.keyword_tags)) + 2 * len(
+                ent_set.intersection(c.core_entity_ids)
+            )
+            if overlap > 0:
+                scored.append((overlap, c))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [c for _, c in scored[:limit]]
+
+    async def get_chunks_map(self, chunk_ids: list[str]) -> dict[str, ChunkRecord]:
+        if not chunk_ids:
+            return {}
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM kb_chunks WHERE chunk_id = ANY($1::varchar[])", chunk_ids
+            )
+        return {r["chunk_id"]: _row_to_chunk(r) for r in rows}
+
+    async def get_documents_map(self, doc_ids: list[str]) -> dict[str, DocumentRecord]:
+        if not doc_ids:
+            return {}
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM kb_documents WHERE doc_id = ANY($1::varchar[])", doc_ids
+            )
+        return {r["doc_id"]: _row_to_doc(r) for r in rows}
+
+    async def list_snapshot_for_backfill(
+        self,
+    ) -> tuple[str, list[ChunkRecord], list[EntityRecord], list[FactRecord]]:
+        async with self._primary.acquire() as conn:
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                row = await conn.fetchrow(
+                    "SELECT timeline_id, pg_current_wal_flush_lsn()::text AS lsn FROM pg_control_checkpoint()"
+                )
+                snap_hex = encode_lsn_hex(int(row["timeline_id"]), str(row["lsn"]), 0)
+                c_rows = await conn.fetch("SELECT * FROM kb_chunks WHERE is_active = TRUE")
+                e_rows = await conn.fetch("SELECT * FROM kb_entities WHERE entity_status <> 'MERGED'")
+                f_rows = await conn.fetch(
+                    "SELECT * FROM kb_canonical_facts WHERE valid_to IS NULL AND is_masked = FALSE"
+                )
+        return (
+            snap_hex,
+            [_row_to_chunk(r) for r in c_rows],
+            [_row_to_entity(r) for r in e_rows],
+            [_row_to_fact(r) for r in f_rows],
+        )
+
+    async def list_snapshot_for_leiden(
+        self, doc_category: str
+    ) -> tuple[list[ChunkRecord], list[EntityRecord], list[FactRecord]]:
+        async with self._primary.acquire() as conn:
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                c_rows = await conn.fetch(
+                    "SELECT * FROM kb_chunks WHERE is_active = TRUE AND doc_category = $1",
+                    doc_category,
+                )
+                f_rows = await conn.fetch(
+                    "SELECT * FROM kb_canonical_facts WHERE valid_to IS NULL AND is_masked = FALSE"
+                )
+                e_rows = await conn.fetch("SELECT * FROM kb_entities WHERE entity_status <> 'MERGED'")
+        return (
+            [_row_to_chunk(r) for r in c_rows],
+            [_row_to_entity(r) for r in e_rows],
+            [_row_to_fact(r) for r in f_rows],
+        )
+
+    async def scan_primary_bucket_fingerprints(
+        self, kind: str, bucket_id: int, safe_lsn_hex: str
+    ) -> dict[str, tuple[str, str]]:
+        comp = decode_lsn_hex(safe_lsn_hex)
+        async with self._read_pool().acquire() as conn:
+            if kind == "FACT":
+                rows = await conn.fetch(
+                    """
+                    SELECT fact_id, subj_entity_id, rel_type, obj_entity_id, effective_visibility_tier,
+                           fn_format_lsn_hex(ver_tli, ver_lsn, ver_seq) AS lsn_hex
+                    FROM kb_canonical_facts
+                    WHERE valid_to IS NULL AND is_masked = FALSE
+                      AND get_byte(decode(md5(fact_id), 'hex'), 0) = $1
+                      AND (ver_tli, ver_lsn, ver_seq) <= ($2, $3::pg_lsn, $4)
+                    """,
+                    bucket_id,
+                    comp.ver_tli,
+                    comp.pg_lsn,
+                    comp.ver_seq,
+                )
+                return {
+                    r["fact_id"]: (
+                        hashlib.md5(
+                            f"{r['fact_id']}|{r['subj_entity_id']}|{r['rel_type']}|{r['obj_entity_id']}|{r['effective_visibility_tier']}|{r['lsn_hex']}".encode()
+                        ).hexdigest(),
+                        r["lsn_hex"],
+                    )
+                    for r in rows
+                }
+            if kind == "FACT_VEC":
+                rows = await conn.fetch(
+                    """
+                    SELECT fact_id, effective_visibility_tier,
+                           fn_format_lsn_hex(ver_tli, ver_lsn, ver_seq) AS lsn_hex
+                    FROM kb_canonical_facts
+                    WHERE valid_to IS NULL AND is_masked = FALSE
+                      AND get_byte(decode(md5(fact_id), 'hex'), 0) = $1
+                      AND (ver_tli, ver_lsn, ver_seq) <= ($2, $3::pg_lsn, $4)
+                    """,
+                    bucket_id,
+                    comp.ver_tli,
+                    comp.pg_lsn,
+                    comp.ver_seq,
+                )
+                return {
+                    r["fact_id"]: (
+                        hashlib.md5(
+                            f"FACT|{r['fact_id']}|{r['effective_visibility_tier']}|{r['lsn_hex']}".encode()
+                        ).hexdigest(),
+                        r["lsn_hex"],
+                    )
+                    for r in rows
+                }
+            if kind == "CHUNK":
+                rows = await conn.fetch(
+                    """
+                    SELECT chunk_id, visibility_tier, org_code,
+                           fn_format_lsn_hex(ver_tli, ver_lsn, ver_seq) AS lsn_hex
+                    FROM kb_chunks
+                    WHERE is_active = TRUE
+                      AND get_byte(decode(md5(chunk_id), 'hex'), 0) = $1
+                      AND (ver_tli, ver_lsn, ver_seq) <= ($2, $3::pg_lsn, $4)
+                    """,
+                    bucket_id,
+                    comp.ver_tli,
+                    comp.pg_lsn,
+                    comp.ver_seq,
+                )
+                return {
+                    r["chunk_id"]: (
+                        hashlib.md5(
+                            f"{r['chunk_id']}|{r['visibility_tier']}|{r['org_code']}|{r['lsn_hex']}".encode()
+                        ).hexdigest(),
+                        r["lsn_hex"],
+                    )
+                    for r in rows
+                }
+            if kind == "ENTITY":
+                rows = await conn.fetch(
+                    """
+                    SELECT entity_id, entity_status,
+                           fn_format_lsn_hex(ver_tli, ver_lsn, ver_seq) AS lsn_hex
+                    FROM kb_entities
+                    WHERE entity_status <> 'MERGED'
+                      AND get_byte(decode(md5(entity_id), 'hex'), 0) = $1
+                      AND (ver_tli, ver_lsn, ver_seq) <= ($2, $3::pg_lsn, $4)
+                    """,
+                    bucket_id,
+                    comp.ver_tli,
+                    comp.pg_lsn,
+                    comp.ver_seq,
+                )
+                return {
+                    r["entity_id"]: (
+                        hashlib.md5(
+                            f"ENTITY|{r['entity_id']}|{r['entity_status']}|{r['lsn_hex']}".encode()
+                        ).hexdigest(),
+                        r["lsn_hex"],
+                    )
+                    for r in rows
+                }
+        raise ValueError(f"Unsupported bucket scan kind: {kind!r}")
+
+    async def scan_vector_bucket_fingerprints(
+        self, kind: str, model_id: str, bucket_id: int, safe_lsn_hex: str
+    ) -> dict[str, tuple[str, str]]:
+        comp = decode_lsn_hex(safe_lsn_hex)
+        async with self._read_pool().acquire() as conn:
+            if kind == "CHUNK":
+                rows = await conn.fetch(
+                    """
+                    SELECT chunk_id, visibility_tier, org_code,
+                           fn_format_lsn_hex(ver_tli, ver_lsn, ver_seq) AS lsn_hex
+                    FROM kb_chunk_embeddings
+                    WHERE model_id = $1 AND is_active = TRUE
+                      AND get_byte(decode(md5(chunk_id), 'hex'), 0) = $2
+                      AND (ver_tli, ver_lsn, ver_seq) <= ($3, $4::pg_lsn, $5)
+                    """,
+                    model_id,
+                    bucket_id,
+                    comp.ver_tli,
+                    comp.pg_lsn,
+                    comp.ver_seq,
+                )
+                return {
+                    r["chunk_id"]: (
+                        hashlib.md5(
+                            f"{r['chunk_id']}|{r['visibility_tier']}|{r['org_code']}|{r['lsn_hex']}".encode()
+                        ).hexdigest(),
+                        r["lsn_hex"],
+                    )
+                    for r in rows
+                }
+            target_type = "ENTITY" if kind == "ENTITY" else "FACT"
+            rows = await conn.fetch(
+                """
+                SELECT target_id, visibility_tier,
+                       fn_format_lsn_hex(ver_tli, ver_lsn, ver_seq) AS lsn_hex
+                FROM kb_graph_embeddings
+                WHERE model_id = $1 AND target_type = $2 AND is_active = TRUE
+                  AND get_byte(decode(md5(target_id), 'hex'), 0) = $3
+                  AND (ver_tli, ver_lsn, ver_seq) <= ($4, $5::pg_lsn, $6)
+                """,
+                model_id,
+                target_type,
+                bucket_id,
+                comp.ver_tli,
+                comp.pg_lsn,
+                comp.ver_seq,
+            )
+            if target_type == "ENTITY":
+                ents = await self.get_entities_by_ids([r["target_id"] for r in rows], use_primary=False)
+                return {
+                    r["target_id"]: (
+                        hashlib.md5(
+                            f"ENTITY|{r['target_id']}|{ents[r['target_id']].entity_status if r['target_id'] in ents else 'VERIFIED'}|{r['lsn_hex']}".encode()
+                        ).hexdigest(),
+                        r["lsn_hex"],
+                    )
+                    for r in rows
+                }
+            return {
+                r["target_id"]: (
+                    hashlib.md5(
+                        f"FACT|{r['target_id']}|{r['visibility_tier']}|{r['lsn_hex']}".encode()
+                    ).hexdigest(),
+                    r["lsn_hex"],
+                )
+                for r in rows
+            }
+
+    async def get_master_row_for_reconcile(self, kind: str, pk: str) -> Any | None:
+        async with self._primary.acquire() as conn:
+            if kind in ("FACT", "FACT_VEC"):
+                r = await conn.fetchrow("SELECT * FROM kb_canonical_facts WHERE fact_id = $1", pk)
+                return _row_to_fact(r) if r else None
+            if kind == "CHUNK":
+                r = await conn.fetchrow("SELECT * FROM kb_chunks WHERE chunk_id = $1", pk)
+                return _row_to_chunk(r) if r else None
+            if kind == "ENTITY":
+                r = await conn.fetchrow("SELECT * FROM kb_entities WHERE entity_id = $1", pk)
+                return _row_to_entity(r) if r else None
+        return None
+
+    async def insert_audit_logs(self, logs: list[AuditLogRecord]) -> None:
+        if not logs:
+            return
+        async with self._primary.acquire() as conn:
+            await conn.executemany(
+                """
+                INSERT INTO kb_query_audit_log (
+                    created_at, trace_id, caller_id, org_code, access_roles,
+                    endpoint, query_mode, request_payload, hit_fact_ids,
+                    hit_chunk_ids, degraded_operators, graph_lsn, doc_lsn, latency_ms
+                ) VALUES (
+                    $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13, $14
+                ) ON CONFLICT DO NOTHING
+                """,
+                [
+                    (
+                        item.created_at,
+                        item.trace_id,
+                        item.caller_id,
+                        item.org_code,
+                        item.access_roles,
+                        item.endpoint,
+                        item.query_mode,
+                        json.dumps(item.request_payload, ensure_ascii=False),
+                        item.hit_fact_ids,
+                        item.hit_chunk_ids,
+                        item.degraded_operators,
+                        item.graph_lsn,
+                        item.doc_lsn,
+                        item.latency_ms,
+                    )
+                    for item in logs
+                ],
+            )
+
+    async def list_audit_logs(self, limit: int = 100) -> list[AuditLogRecord]:
+        async with self._primary.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM kb_query_audit_log ORDER BY created_at DESC LIMIT $1", limit
+            )
+        return [
+            AuditLogRecord(
+                created_at=r["created_at"],
+                trace_id=r["trace_id"],
+                caller_id=r["caller_id"],
+                org_code=r["org_code"],
+                access_roles=list(r["access_roles"] or []),
+                endpoint=r["endpoint"],
+                query_mode=r["query_mode"],
+                request_payload=json.loads(r["request_payload"])
+                if isinstance(r["request_payload"], str)
+                else dict(r["request_payload"]),
+                hit_fact_ids=list(r["hit_fact_ids"] or []),
+                hit_chunk_ids=list(r["hit_chunk_ids"] or []),
+                degraded_operators=list(r["degraded_operators"] or []),
+                graph_lsn=r["graph_lsn"],
+                doc_lsn=r["doc_lsn"],
+                latency_ms=int(r["latency_ms"]),
+            )
+            for r in rows
+        ]

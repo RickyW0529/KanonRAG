@@ -1,0 +1,371 @@
+"""MOD-3A Deadline Guard, Composite Query Decomposer & Direct Entity Resolution (SPEC-008 §2, §5)."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, date, datetime
+from typing import Any
+
+from kanonrag.core.codecs.crypto import compute_cert_no_hmac
+from kanonrag.core.config.settings import KanonSettings
+from kanonrag.core.domain.enums import EntityStatus, EntityType, QueryMode, RelationType
+from kanonrag.core.domain.errors import ErrorCode, KanonError
+from kanonrag.core.domain.models import (
+    EntityRecord,
+    QueryPlan,
+    ReadRequestContext,
+    SubQuerySpec,
+)
+from kanonrag.ingestion.mod_1b_doc_pipeline.disambiguator import normalize_entity_name
+from kanonrag.retrieval.mod_3a_query_planner.security import build_security_predicate
+from kanonrag.retrieval.mod_3a_query_planner.session_watermarks import (
+    bind_watermarks_and_replica,
+    resolve_session_coreference,
+)
+from kanonrag.storage.ports.interfaces import RelationalStorePort, StateCachePort
+
+_CERT_IN_QUERY_RE = re.compile(
+    r"(?<![A-Za-z0-9])([0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10}|\d{17}[\dXx])(?![A-Za-z0-9])"
+)
+_DOC_NO_RE = re.compile(r"[\u4e00-\u9fffA-Za-z]{1,12}[〔\[（(]20\d{2}[〕\]）)]\d+号")
+_HIST_DATE_RE = re.compile(
+    r"(?:截至|在|于)?\s*(20\d{2})\s*[-年/]\s*(\d{1,2})\s*(?:[-月/]\s*(\d{1,2})\s*日?)?"
+)
+_COMPANY_MENTION_RE = re.compile(
+    r"[\u4e00-\u9fffA-Za-z0-9]{2,20}(?:集团有限公司|集团|股份有限公司|有限公司|有限责任公司|贸易|银行|科技|制造|实业)"
+)
+_STOP_PREFIX_RE = re.compile(r"^(?:请问|查询|核查|分析|目前|当前|关于|以及|或者|与|和|对)+")
+
+_REL_KEYWORD_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("法定代表人", "法人代表", "法人"), RelationType.LEGAL_REP_OF.value),
+    (("担保", "保证", "抵押", "质押"), RelationType.GUARANTEES.value),
+    (("股东", "持股", "股权", "出资"), RelationType.HOLDS_SHARE.value),
+    (("亲属", "配偶", "夫妻", "子女"), RelationType.KINSHIP_WITH.value),
+    (("隐性关联", "关联方", "实际控制", "代持"), RelationType.IMPLICIT_ASSOC.value),
+    (("废止", "替代", "换版"), RelationType.SUPERSEDES.value),
+    (("补充", "修订"), RelationType.SUPPLEMENTS.value),
+    (("引用", "依照", "适用"), RelationType.REFERS_TO.value),
+)
+
+_GLOBAL_SUMMARY_CUES = ("哪些规则", "准入要求", "核算规则", "总体要求", "制度规定", "风险特征", "审查标准", "管理办法")
+
+
+def check_remaining_budget_or_503(ctx: ReadRequestContext, settings: KanonSettings) -> int:
+    rem = ctx.remaining_ms()
+    if rem < settings.gateway_min_remaining_budget_ms:
+        raise KanonError(
+            code=ErrorCode.DEADLINE_BUDGET_EXHAUSTED,
+            message=f"Remaining deadline budget ({rem}ms) < {settings.gateway_min_remaining_budget_ms}ms minimum.",
+            headers={"Retry-After": "1"},
+            trace_id=ctx.trace_id,
+        )
+    return rem
+
+
+def _extract_rel_hints(text: str) -> list[str]:
+    hints: list[str] = []
+    for kws, rel in _REL_KEYWORD_MAP:
+        if any(k in text for k in kws) and rel not in hints:
+            hints.append(rel)
+    return hints
+
+
+def _extract_company_mentions(text: str) -> list[dict[str, str | None]]:
+    found: list[dict[str, str | None]] = []
+    seen: set[str] = set()
+    for raw in _COMPANY_MENTION_RE.findall(text):
+        cleaned = _STOP_PREFIX_RE.sub("", raw).strip()
+        # Split on conjunctions if captured inside a single span (e.g., "A集团与B贸易")
+        parts = [p.strip() for p in re.split(r"[与和及跟同]", cleaned) if len(p.strip()) >= 3]
+        for p in parts:
+            if any(bad in p for bad in ("制度", "办法", "细则", "规定", "报告")):
+                continue
+            if p not in seen:
+                seen.add(p)
+                found.append({"name": p, "type_hint": EntityType.COMPANY.value})
+    return found
+
+
+def _parse_query_dates(text: str) -> list[date]:
+    dates: list[date] = []
+    for m in _HIST_DATE_RE.finditer(text):
+        y = int(m.group(1))
+        mo = int(m.group(2))
+        d = int(m.group(3)) if m.group(3) else 28
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            try:
+                dates.append(date(y, mo, d))
+            except ValueError:
+                dates.append(date(y, mo, 28))
+    return dates
+
+
+class Mod3AQueryPlanner:
+    """Orchestrates budget verification, security predicate construction, QueryPlan, and `entities:resolve`."""
+
+    def __init__(
+        self,
+        settings: KanonSettings,
+        relational: RelationalStorePort,
+        cache: StateCachePort,
+    ) -> None:
+        self._settings = settings
+        self._relational = relational
+        self._cache = cache
+
+    async def build_evidence_query_plan(
+        self, ctx: ReadRequestContext, payload: dict[str, Any]
+    ) -> QueryPlan:
+        check_remaining_budget_or_503(ctx, self._settings)
+        predicate = build_security_predicate(ctx)
+        use_primary = await bind_watermarks_and_replica(
+            ctx, payload.get("min_watermark_lsn"), self._relational, self._cache
+        )
+
+        raw_query: str = payload["query"].strip()
+        initial_mentions = _extract_company_mentions(raw_query)
+        parsed_dates = _parse_query_dates(raw_query)
+        explicit_as_of = (
+            date.fromisoformat(payload["as_of_valid_date"])
+            if payload.get("as_of_valid_date")
+            else None
+        )
+
+        rewritten, sess_eids, sess_doc_nos, inherited_date = await resolve_session_coreference(
+            query=raw_query,
+            session_id=payload.get("session_id"),
+            has_explicit_company=bool(initial_mentions or payload.get("seed_entity_ids")),
+            has_explicit_date=bool(explicit_as_of or parsed_dates),
+            ctx=ctx,
+            cache=self._cache,
+            settings=self._settings,
+        )
+
+        mentions = _extract_company_mentions(rewritten) or initial_mentions
+        cert_hmacs = [
+            compute_cert_no_hmac(m.group(1), self._settings.cert_hmac_key)
+            for m in _CERT_IN_QUERY_RE.finditer(rewritten)
+        ]
+        doc_nos = list(dict.fromkeys([*_DOC_NO_RE.findall(rewritten), *sess_doc_nos]))
+        seed_eids = list(dict.fromkeys([*(payload.get("seed_entity_ids") or []), *sess_eids]))
+        rel_hints = _extract_rel_hints(rewritten)
+
+        eff_as_of = explicit_as_of or inherited_date
+        if eff_as_of is None and len(parsed_dates) == 1 and any(
+            k in rewritten for k in ("截至", "当时", "历史", "曾任", "原")
+        ):
+            eff_as_of = parsed_dates[0]
+
+        # Classify query_mode & build up to 4 sub_queries (SPEC-008 §5.2)
+        sub_queries: list[SubQuerySpec] = []
+        global_intent = False
+
+        if eff_as_of is not None:
+            q_mode = QueryMode.HISTORICAL_SNAPSHOT.value
+            sub_queries.append(
+                SubQuerySpec(
+                    sub_id="sq_1",
+                    text=rewritten,
+                    rel_filter=rel_hints,
+                    as_of_valid_date=eff_as_of,
+                )
+            )
+        elif len(parsed_dates) >= 2 or (
+            len(parsed_dates) == 1 and any(k in rewritten for k in ("当前", "目前", "变化", "对比"))
+        ):
+            q_mode = QueryMode.CROSS_PERIOD_COMPARE.value
+            hist_d = parsed_dates[0]
+            sub_queries.append(
+                SubQuerySpec(
+                    sub_id="sq_1",
+                    text=rewritten,
+                    rel_filter=rel_hints,
+                    as_of_valid_date=hist_d,
+                )
+            )
+            sub_queries.append(
+                SubQuerySpec(
+                    sub_id="sq_2",
+                    text=rewritten,
+                    rel_filter=rel_hints,
+                    as_of_valid_date=None,
+                )
+            )
+        elif len(mentions) >= 2 or len([c for c in re.split(r"[，,；;？?]", rewritten) if c.strip()]) >= 2 and len(rel_hints) >= 2:
+            q_mode = QueryMode.COMPOSITE_MULTI_ENTITY.value
+            clauses = [c.strip() for c in re.split(r"[，,；;？?]", rewritten) if c.strip()][:4]
+            for idx, cl in enumerate(clauses, start=1):
+                sub_queries.append(
+                    SubQuerySpec(
+                        sub_id=f"sq_{idx}",
+                        text=cl,
+                        rel_filter=_extract_rel_hints(cl) or rel_hints,
+                        as_of_valid_date=None,
+                    )
+                )
+        elif not mentions and not seed_eids and any(cue in rewritten for cue in _GLOBAL_SUMMARY_CUES):
+            q_mode = QueryMode.GLOBAL_TOPIC_INDUCTION.value
+            global_intent = True
+            sub_queries.append(SubQuerySpec(sub_id="sq_1", text=rewritten, rel_filter=rel_hints))
+        else:
+            q_mode = QueryMode.SINGLE_HOP_FACT.value
+            sub_queries.append(SubQuerySpec(sub_id="sq_1", text=rewritten, rel_filter=rel_hints))
+
+        return QueryPlan(
+            trace_id=ctx.trace_id,
+            endpoint=ctx.endpoint,
+            query_mode=q_mode,
+            rewritten_query=rewritten,
+            extracted_cert_nos_hmac=cert_hmacs,
+            extracted_doc_nos=doc_nos,
+            extracted_entity_mentions=mentions,
+            seed_entity_ids=seed_eids,
+            rel_type_hints=rel_hints,
+            doc_categories=payload.get("doc_categories"),
+            historical_enabled=eff_as_of is not None,
+            as_of_valid_date=eff_as_of,
+            as_of_ingested_at=datetime.now(UTC) if eff_as_of else None,
+            global_summary_intent=global_intent,
+            sub_queries=sub_queries,
+            security_predicate=predicate,
+            use_primary_fallback=use_primary,
+        )
+
+    async def build_doc_hybrid_plan(
+        self, ctx: ReadRequestContext, payload: dict[str, Any]
+    ) -> QueryPlan:
+        check_remaining_budget_or_503(ctx, self._settings)
+        predicate = build_security_predicate(ctx)
+        use_primary = await bind_watermarks_and_replica(ctx, None, self._relational, self._cache)
+        q_text = payload["query"].strip()
+        inc_comm = bool(payload.get("include_topic_communities", True))
+        is_inductive = inc_comm and any(cue in q_text for cue in _GLOBAL_SUMMARY_CUES)
+        mode = (
+            QueryMode.GLOBAL_TOPIC_INDUCTION.value
+            if is_inductive
+            else QueryMode.DOC_HYBRID.value
+        )
+        return QueryPlan(
+            trace_id=ctx.trace_id,
+            endpoint=ctx.endpoint,
+            query_mode=mode,
+            rewritten_query=q_text,
+            extracted_doc_nos=_DOC_NO_RE.findall(q_text),
+            extracted_entity_mentions=_extract_company_mentions(q_text),
+            doc_categories=payload.get("doc_categories"),
+            filter_org_codes=payload.get("filter_org_codes"),
+            doc_ids=payload.get("doc_ids"),
+            global_summary_intent=inc_comm,
+            security_predicate=predicate,
+            use_primary_fallback=use_primary,
+        )
+
+    async def resolve_entities_direct(
+        self, ctx: ReadRequestContext, items: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Execute `/v1/query/entities:resolve` directly against primary DB with PROVISIONAL isolation guard."""
+        check_remaining_budget_or_503(ctx, self._settings)
+        await bind_watermarks_and_replica(ctx, None, self._relational, self._cache)
+        predicate = build_security_predicate(ctx)
+        results: list[dict[str, Any]] = []
+
+        for item in items:
+            mkey: str = item["mention_key"]
+            etype: str | None = item.get("entity_type")
+            raw_name: str | None = item.get("name")
+            raw_cert: str | None = item.get("cert_no")
+            co_orgs: list[str] = list(item.get("co_occurring_org_entity_ids") or [])
+
+            if not raw_name and not raw_cert:
+                raise KanonError(
+                    code=ErrorCode.INVALID_ARGUMENT,
+                    message=f"Item {mkey!r} must provide at least one of name or cert_no",
+                )
+
+            resolved_ent: EntityRecord | None = None
+            redirected_from: str | None = None
+            match_type = "UNRESOLVED"
+
+            # 1. Exact certificate HMAC lookup
+            if raw_cert:
+                chmac = compute_cert_no_hmac(raw_cert, self._settings.cert_hmac_key)
+                search_types = [etype] if etype else [EntityType.COMPANY.value, EntityType.PERSON.value]
+                async with self._relational.transaction() as tx:
+                    for st in search_types:
+                        found = await tx.find_entity_by_cert_hmac(st, chmac)
+                        if found is not None:
+                            resolved_ent, redirected_from = await self._relational.resolve_entity_chain(
+                                found.entity_id
+                            )
+                            match_type = "EXACT_CERT"
+                            break
+
+            # 2. Name / Alias / Co-occurring Org 1~2 hop disambiguation
+            if resolved_ent is None and raw_name:
+                norm_n = normalize_entity_name(raw_name)
+                search_types = [etype] if etype else [EntityType.COMPANY.value, EntityType.PERSON.value]
+                cands: list[EntityRecord] = []
+                async with self._relational.transaction() as tx:
+                    for st in search_types:
+                        cands.extend(await tx.find_entities_by_name_or_alias(st, norm_n))
+
+                if cands:
+                    person_cands = [c for c in cands if c.entity_type == EntityType.PERSON.value]
+                    if person_cands and co_orgs:
+                        matched_ids = await self._relational.find_active_1_to_2_hop_org_matches(
+                            [p.entity_id for p in person_cands], co_orgs
+                        )
+                        if len(matched_ids) == 1:
+                            resolved_ent = next(
+                                p for p in person_cands if p.entity_id == matched_ids[0]
+                            )
+                            match_type = "CO_ORG_DISAMBIGUATED"
+
+                    if resolved_ent is None and len(cands) == 1 and (
+                        cands[0].entity_type != EntityType.PERSON.value or not co_orgs
+                    ):
+                        resolved_ent = cands[0]
+                        match_type = (
+                            "EXACT_NAME"
+                            if resolved_ent.canonical_name == norm_n
+                            else "ALIAS_MATCH"
+                        )
+                elif etype in (None, EntityType.COMPANY.value):
+                    # Trigram / abbreviated company match fallback when unambiguous (>= 0.70)
+                    lex_hits = await self._relational.search_entities_lexical(
+                        norm_n, entity_type=EntityType.COMPANY.value, limit=2
+                    )
+                    if len(lex_hits) == 1 and lex_hits[0][1] >= 0.70:
+                        resolved_ent = lex_hits[0][0]
+                        match_type = "ALIAS_MATCH"
+
+            # SPEC-008 §5.2.2: PROVISIONAL strict-isolation visibility guard
+            if resolved_ent is not None and resolved_ent.entity_status == EntityStatus.PROVISIONAL.value:
+                visible = await self._relational.has_visible_fact_for_entity(
+                    resolved_ent.entity_id, predicate
+                )
+                if not visible:
+                    resolved_ent = None
+                    redirected_from = None
+                    match_type = "UNRESOLVED"
+
+            results.append(
+                {
+                    "mention_key": mkey,
+                    "match_type": match_type,
+                    "redirected_from_id": redirected_from,
+                    "canonical_entity": (
+                        {
+                            "entity_id": resolved_ent.entity_id,
+                            "entity_type": resolved_ent.entity_type,
+                            "canonical_name": resolved_ent.canonical_name,
+                            "cert_no_masked": resolved_ent.cert_no_masked,
+                            "risk_status": resolved_ent.risk_status,
+                            "entity_status": resolved_ent.entity_status,
+                        }
+                        if resolved_ent is not None
+                        else None
+                    ),
+                }
+            )
+        return results

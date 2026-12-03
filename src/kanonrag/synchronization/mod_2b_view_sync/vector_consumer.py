@@ -1,0 +1,317 @@
+"""MOD-2B-2 Dual-Vector Consumer (`cg-vector-v1`) & Deterministic Semantic Templates (SPEC-006 §4.1~4.2)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from kanonrag.adapters.model_spi.client import ModelSPIClient
+from kanonrag.core.codecs.ids import jcs_canonicalize
+from kanonrag.core.codecs.lsn import decode_lsn_hex
+from kanonrag.core.config.settings import KanonSettings
+from kanonrag.core.domain.enums import CdcEventType
+from kanonrag.core.domain.models import (
+    CdcEventEnvelope,
+    ChunkEmbeddingRecord,
+    GraphEmbeddingRecord,
+)
+from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
+from kanonrag.synchronization.mod_2c_reconciler.watermark import WatermarkController
+
+CONSUMER_GROUP_VECTOR = "cg-vector-v1"
+
+
+def format_entity_semantic_text(
+    entity_type: str,
+    canonical_name: str,
+    normalized_aliases: list[str],
+    risk_status: str,
+) -> str:
+    """Build deterministic ENTITY semantic_text per SPEC-006 §4.1."""
+    public_aliases = sorted(
+        a for a in normalized_aliases if not a.startswith(("DOC_ID:", "CHUNK_ID:"))
+    )
+    return f"[{entity_type}] 标准名: {canonical_name} | 别名: {'、'.join(public_aliases)} | 风险状态: {risk_status}"
+
+
+def format_fact_semantic_text(
+    rel_type: str,
+    rel_sub_type: str,
+    subj_canonical_name: str,
+    obj_canonical_name: str,
+    rel_props: dict[str, Any],
+    valid_from: str,
+    valid_to: str | None,
+) -> str:
+    """Build deterministic FACT semantic_text per SPEC-006 §4.1."""
+    sub_suffix = f"/{rel_sub_type}" if rel_sub_type else ""
+    end_str = valid_to or "长期有效"
+    return (
+        f"[{rel_type}{sub_suffix}] 起点: {subj_canonical_name} -> 终点: {obj_canonical_name} "
+        f"| 属性: {jcs_canonicalize(rel_props)} | 生效期: {valid_from}至{end_str}"
+    )
+
+
+class DualVectorConsumer:
+    """Maintains Table 7 `kb_chunk_embeddings` & Table 8 `kb_graph_embeddings`, advances `doc_lsn`."""
+
+    def __init__(
+        self,
+        settings: KanonSettings,
+        bus: EventBusPort,
+        relational: RelationalStorePort,
+        spi_client: ModelSPIClient,
+        watermarks: WatermarkController,
+    ) -> None:
+        self._settings = settings
+        self._bus = bus
+        self._relational = relational
+        self._spi = spi_client
+        self._watermarks = watermarks
+        self.write_model_ids: list[str] = [settings.active_embedding_model_id]
+
+    def register_write_model(self, model_id: str) -> None:
+        if model_id not in self.write_model_ids:
+            self.write_model_ids.append(model_id)
+
+    def unregister_write_model(self, model_id: str) -> None:
+        if model_id in self.write_model_ids:
+            self.write_model_ids.remove(model_id)
+
+    async def process_batch_for_models(
+        self, envelopes: list[CdcEventEnvelope], target_models: list[str]
+    ) -> None:
+        if not envelopes or not target_models:
+            return
+
+        # Flatten RECONCILE_REPAIR wrappers first
+        flat: list[CdcEventEnvelope] = []
+        for env in envelopes:
+            if env.event_type == CdcEventType.RECONCILE_REPAIR.value:
+                inner_t = env.payload["inner_event_type"]
+                inner_p = env.payload["inner_payload"]
+                flat.append(
+                    CdcEventEnvelope(
+                        event_id=env.event_id,
+                        event_type=inner_t,
+                        routing_key=env.routing_key,
+                        ver_tli=env.ver_tli,
+                        ver_lsn=env.ver_lsn,
+                        ver_seq=env.ver_seq,
+                        lsn_hex=env.lsn_hex,
+                        force_idempotent_overwrite=env.force_idempotent_overwrite,
+                        emitted_at_ms=env.emitted_at_ms,
+                        payload=inner_p,
+                        partition_id=env.partition_id,
+                    )
+                )
+            else:
+                flat.append(env)
+
+        pending_embed: list[tuple[str, CdcEventEnvelope, str]] = []  # (kind, env, text)
+
+        for env in flat:
+            comp = decode_lsn_hex(env.lsn_hex)
+            ev_t = env.event_type
+            p = env.payload
+            force = env.force_idempotent_overwrite
+
+            if ev_t in (CdcEventType.HEARTBEAT.value, CdcEventType.DOC_UPSERT.value):
+                continue
+
+            # Fast path 1: Deactivation events skip `/spi/v1/embeddings`
+            if ev_t == CdcEventType.CHUNK_DEACTIVATE.value:
+                await self._relational.update_chunk_embedding_scalars(
+                    target_models,
+                    p["chunk_id"],
+                    is_active=False,
+                    doc_category=None,
+                    org_code=None,
+                    visibility_tier=None,
+                    acl_roles=None,
+                    ver_tli=comp.ver_tli,
+                    ver_lsn=comp.pg_lsn,
+                    ver_seq=comp.ver_seq,
+                    force_overwrite=force,
+                )
+                continue
+
+            if ev_t == CdcEventType.FACT_ARCHIVE.value:
+                await self._relational.update_graph_embedding_scalars(
+                    target_models,
+                    "FACT",
+                    p["fact_id"],
+                    is_active=False,
+                    visibility_tier=p.get("effective_visibility_tier"),
+                    owner_org_codes=p.get("owner_org_codes"),
+                    acl_roles=p.get("effective_acl_roles"),
+                    ver_tli=comp.ver_tli,
+                    ver_lsn=comp.pg_lsn,
+                    ver_seq=comp.ver_seq,
+                    force_overwrite=force,
+                )
+                continue
+
+            if ev_t == CdcEventType.ENTITY_UPSERT.value and p.get("entity_status") == "MERGED":
+                await self._relational.update_graph_embedding_scalars(
+                    target_models,
+                    "ENTITY",
+                    p["entity_id"],
+                    is_active=False,
+                    visibility_tier=None,
+                    owner_org_codes=None,
+                    acl_roles=None,
+                    ver_tli=comp.ver_tli,
+                    ver_lsn=comp.pg_lsn,
+                    ver_seq=comp.ver_seq,
+                    force_overwrite=force,
+                )
+                continue
+
+            # Fast path 2: Scalar-only permission updates skip `/spi/v1/embeddings` if row exists
+            if p.get("scalar_only_change", False):
+                if ev_t == CdcEventType.CHUNK_UPSERT.value:
+                    updated = await self._relational.update_chunk_embedding_scalars(
+                        target_models,
+                        p["chunk_id"],
+                        is_active=bool(p.get("is_active", True)),
+                        doc_category=p["doc_category"],
+                        org_code=p["org_code"],
+                        visibility_tier=p["visibility_tier"],
+                        acl_roles=list(p.get("acl_roles") or []),
+                        ver_tli=comp.ver_tli,
+                        ver_lsn=comp.pg_lsn,
+                        ver_seq=comp.ver_seq,
+                        force_overwrite=force,
+                    )
+                    if updated >= len(target_models):
+                        continue
+                elif ev_t == CdcEventType.FACT_UPSERT.value:
+                    updated = await self._relational.update_graph_embedding_scalars(
+                        target_models,
+                        "FACT",
+                        p["fact_id"],
+                        is_active=True,
+                        visibility_tier=p["effective_visibility_tier"],
+                        owner_org_codes=list(p.get("owner_org_codes") or []),
+                        acl_roles=list(p.get("effective_acl_roles") or []),
+                        ver_tli=comp.ver_tli,
+                        ver_lsn=comp.pg_lsn,
+                        ver_seq=comp.ver_seq,
+                        force_overwrite=force,
+                    )
+                    if updated >= len(target_models):
+                        continue
+
+            # Standard path: queue for micro-batched passage embedding
+            if ev_t == CdcEventType.CHUNK_UPSERT.value:
+                pending_embed.append(("CHUNK", env, p["contextualized_text"]))
+            elif ev_t == CdcEventType.ENTITY_UPSERT.value:
+                sem = format_entity_semantic_text(
+                    p["entity_type"],
+                    p["canonical_name"],
+                    list(p.get("normalized_aliases") or []),
+                    p.get("risk_status", "正常"),
+                )
+                pending_embed.append(("ENTITY", env, sem))
+            elif ev_t == CdcEventType.FACT_UPSERT.value:
+                sem = format_fact_semantic_text(
+                    p["rel_type"],
+                    p.get("rel_sub_type") or "",
+                    p.get("subj_canonical_name") or p["subj_entity_id"],
+                    p.get("obj_canonical_name") or p["obj_entity_id"],
+                    p.get("rel_props") or {},
+                    str(p["valid_from"]),
+                    p.get("valid_to"),
+                )
+                pending_embed.append(("FACT", env, sem))
+
+        if not pending_embed:
+            return
+
+        texts = [item[2] for item in pending_embed]
+        now = datetime.now(UTC)
+
+        for model_id in target_models:
+            vecs = await self._spi.embed_passages_offline(texts, model_id=model_id)
+            for (kind, env, sem_text), vec in zip(pending_embed, vecs, strict=True):
+                comp = decode_lsn_hex(env.lsn_hex)
+                p = env.payload
+                if kind == "CHUNK":
+                    await self._relational.upsert_chunk_embeddings(
+                        [
+                            ChunkEmbeddingRecord(
+                                model_id=model_id,
+                                chunk_id=p["chunk_id"],
+                                embedding=vec,
+                                doc_category=p["doc_category"],
+                                org_code=p["org_code"],
+                                visibility_tier=p["visibility_tier"],
+                                acl_roles=list(p.get("acl_roles") or []),
+                                is_active=bool(p.get("is_active", True)),
+                                ver_tli=comp.ver_tli,
+                                ver_lsn=comp.pg_lsn,
+                                ver_seq=comp.ver_seq,
+                                updated_at=now,
+                            )
+                        ],
+                        force_overwrite=env.force_idempotent_overwrite,
+                    )
+                elif kind == "ENTITY":
+                    await self._relational.upsert_graph_embeddings(
+                        [
+                            GraphEmbeddingRecord(
+                                model_id=model_id,
+                                target_type="ENTITY",
+                                target_id=p["entity_id"],
+                                semantic_text=sem_text,
+                                embedding=vec,
+                                type_filter_code=p["entity_type"],
+                                visibility_tier=p.get("visibility_tier", "PUBLIC_FULL"),
+                                owner_org_codes=list(p.get("owner_org_codes") or []),
+                                acl_roles=list(p.get("acl_roles") or []),
+                                is_active=p.get("entity_status") != "MERGED",
+                                ver_tli=comp.ver_tli,
+                                ver_lsn=comp.pg_lsn,
+                                ver_seq=comp.ver_seq,
+                                updated_at=now,
+                            )
+                        ],
+                        force_overwrite=env.force_idempotent_overwrite,
+                    )
+                elif kind == "FACT":
+                    await self._relational.upsert_graph_embeddings(
+                        [
+                            GraphEmbeddingRecord(
+                                model_id=model_id,
+                                target_type="FACT",
+                                target_id=p["fact_id"],
+                                semantic_text=sem_text,
+                                embedding=vec,
+                                type_filter_code=p["rel_type"],
+                                visibility_tier=p["effective_visibility_tier"],
+                                owner_org_codes=list(p.get("owner_org_codes") or []),
+                                acl_roles=list(p.get("effective_acl_roles") or []),
+                                is_active=(p.get("valid_to") is None)
+                                and (not p.get("is_masked", False)),
+                                ver_tli=comp.ver_tli,
+                                ver_lsn=comp.pg_lsn,
+                                ver_seq=comp.ver_seq,
+                                updated_at=now,
+                            )
+                        ],
+                        force_overwrite=env.force_idempotent_overwrite,
+                    )
+
+    async def poll_all_partitions_once(self, max_per_partition: int = 200) -> int:
+        processed = 0
+        for pid in range(self._settings.sync_cdc_partitions):
+            batch = await self._bus.poll_cdc_partition(
+                CONSUMER_GROUP_VECTOR, pid, max_records=max_per_partition
+            )
+            if not batch:
+                continue
+            await self.process_batch_for_models(batch, list(self.write_model_ids))
+            processed += len(batch)
+            await self._watermarks.report_partition_lsn("doc", pid, batch[-1].lsn_hex)
+        return processed

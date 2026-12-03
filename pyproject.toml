@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kanonrag"
+version = "0.1.0"
+description = "Enterprise bi-temporal knowledge graph and hybrid document retrieval engine"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "RickyW0529" }
+]
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "httpx[http2]>=0.27.2",
+    "asyncpg>=0.30.0",
+    "numpy>=1.26.4",
+    "scipy>=1.14.0",
+    "igraph>=0.11.6",
+    "leidenalg>=0.10.2",
+    "cryptography>=43.0.0",
+    "jsonschema>=4.23.0",
+    "neo4j>=5.25.0",
+    "redis>=5.2.0",
+    "aiokafka>=0.11.0",
+    "zstandard>=0.23.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+kanonrag = "kanonrag.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kanonrag"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+ignore = ["BLE001", "SIM117"]

@@ -1,0 +1,815 @@
+"""Three online data governance transactions + review approval (SPEC-003 §5)."""
+
+from __future__ import annotations
+
+import time
+from datetime import date, datetime, timedelta
+from typing import Any
+
+from kanonrag.core.codecs.ids import compute_bucket_id, make_entity_id
+from kanonrag.core.domain.enums import (
+    CdcEventType,
+    EntityStatus,
+    EntityType,
+    ExclusivityMode,
+    MergeActionType,
+    RelationType,
+    ReviewStatus,
+    VisibilityTier,
+)
+from kanonrag.core.domain.errors import ErrorCode, KanonError
+from kanonrag.core.domain.models import (
+    CdcEventEnvelope,
+    ChunkRecord,
+    EntityRecord,
+    FactRecord,
+    OntologySchemaRule,
+)
+from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+    CandidateFactInput,
+    TxOpCounter,
+    aggregate_fact_visibility,
+    apply_bitemporal_facts_in_tx,
+    build_entity_cdc_envelope,
+    build_fact_cdc_envelope,
+    derive_entity_visibility,
+    intervals_overlap,
+)
+from kanonrag.storage.ports.interfaces import RelationalTxPort
+
+
+def build_chunk_cdc_envelope(
+    tx: RelationalTxPort,
+    op_counter: TxOpCounter,
+    chunk: ChunkRecord,
+    *,
+    deactivate: bool = False,
+    scalar_only_change: bool = False,
+) -> CdcEventEnvelope:
+    seq = op_counter.next_seq()
+    tli, lsn_str, _, lsn_hex = tx.allocate_lsn(seq)
+    chunk.ver_tli, chunk.ver_lsn, chunk.ver_seq = tli, lsn_str, seq
+    ev_type = (
+        CdcEventType.CHUNK_DEACTIVATE.value if deactivate else CdcEventType.CHUNK_UPSERT.value
+    )
+    return CdcEventEnvelope(
+        event_id=f"evt_{lsn_hex}",
+        event_type=ev_type,
+        routing_key=chunk.doc_id,
+        ver_tli=tli,
+        ver_lsn=lsn_str,
+        ver_seq=seq,
+        lsn_hex=lsn_hex,
+        force_idempotent_overwrite=False,
+        emitted_at_ms=int(time.time() * 1000),
+        payload={
+            "chunk_id": chunk.chunk_id,
+            "doc_id": chunk.doc_id,
+            "chunk_type": chunk.chunk_type,
+            "section_path": chunk.section_path,
+            "contextualized_text": chunk.contextualized_text,
+            "tsv_tokens": list(chunk.tsv_tokens),
+            "doc_category": chunk.doc_category,
+            "org_code": chunk.org_code,
+            "visibility_tier": chunk.visibility_tier,
+            "acl_roles": list(chunk.acl_roles),
+            "is_active": chunk.is_active,
+            "bucket_id": compute_bucket_id(chunk.chunk_id),
+            "scalar_only_change": scalar_only_change,
+        },
+    )
+
+
+async def execute_supersede_in_tx(
+    tx: RelationalTxPort,
+    op_counter: TxOpCounter,
+    *,
+    old_doc_id: str,
+    new_doc_id: str | None,
+    effective_end_date: date,
+    ontology_rules: dict[str, OntologySchemaRule],
+    tx_now: datetime,
+) -> dict[str, int]:
+    old_doc = await tx.get_document(old_doc_id)
+    if old_doc is None:
+        raise KanonError(
+            code=ErrorCode.RESOURCE_NOT_FOUND,
+            message=f"old_doc_id {old_doc_id!r} does not exist",
+        )
+    if effective_end_date <= old_doc.valid_from:
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message=f"effective_end_date ({effective_end_date}) must be > old_doc.valid_from ({old_doc.valid_from})",
+        )
+
+    new_doc = None
+    if new_doc_id is not None:
+        new_doc = await tx.get_document(new_doc_id)
+        if new_doc is None:
+            raise KanonError(
+                code=ErrorCode.RESOURCE_NOT_FOUND,
+                message=f"new_doc_id {new_doc_id!r} does not exist",
+            )
+
+    # 1. Close old document
+    old_doc.valid_to = effective_end_date
+    old_doc.invalidated_at = tx_now
+    await tx.upsert_document(old_doc)
+    seq_doc = op_counter.next_seq()
+    tli, lsn_str, _, lsn_hex = tx.allocate_lsn(seq_doc)
+    await tx.emit_cdc_event(
+        CdcEventEnvelope(
+            event_id=f"evt_{lsn_hex}",
+            event_type=CdcEventType.DOC_UPSERT.value,
+            routing_key=old_doc.doc_id,
+            ver_tli=tli,
+            ver_lsn=lsn_str,
+            ver_seq=seq_doc,
+            lsn_hex=lsn_hex,
+            force_idempotent_overwrite=False,
+            emitted_at_ms=int(time.time() * 1000),
+            payload={"doc_id": old_doc.doc_id, "valid_to": effective_end_date.isoformat()},
+        )
+    )
+
+    # 2. Deactivate active chunks under old_doc
+    active_chunks = await tx.list_chunks_by_doc(old_doc_id, active_only=True)
+    dead_chunk_ids: list[str] = []
+    for chk in active_chunks:
+        chk.is_active = False
+        chk.valid_to = effective_end_date
+        env_chk = build_chunk_cdc_envelope(tx, op_counter, chk, deactivate=True)
+        await tx.upsert_chunk(chk)
+        await tx.emit_cdc_event(env_chk)
+        dead_chunk_ids.append(chk.chunk_id)
+
+    # 3. Create SUPERSEDES fact if new_doc_id is supplied
+    if new_doc is not None:
+        old_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=old_doc.doc_id)
+        new_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=new_doc.doc_id)
+        for doc_obj, eid in ((old_doc, old_ent_id), (new_doc, new_ent_id)):
+            existing_ent = await tx.get_entity(eid)
+            if existing_ent is None:
+                aliases = [f"DOC_ID:{doc_obj.doc_id}"]
+                if doc_obj.doc_no:
+                    aliases.append(doc_obj.doc_no)
+                ent = EntityRecord(
+                    entity_id=eid,
+                    entity_type=EntityType.POLICY_DOC.value,
+                    canonical_name=doc_obj.doc_title,
+                    normalized_aliases=aliases,
+                    cert_no_hmac=None,
+                    cert_no_cipher=None,
+                    cert_no_masked=None,
+                    risk_status="正常",
+                    entity_status=EntityStatus.VERIFIED.value,
+                    merged_into_id=None,
+                    ver_tli=1,
+                    ver_lsn="0/1",
+                    ver_seq=1,
+                    created_at=tx_now,
+                    updated_at=tx_now,
+                )
+                env_ent = build_entity_cdc_envelope(
+                    tx,
+                    op_counter,
+                    ent,
+                    (doc_obj.visibility_tier, [doc_obj.org_code], list(doc_obj.acl_roles)),
+                )
+                await tx.upsert_entity(ent)
+                await tx.emit_cdc_event(env_ent)
+
+        locked_docs = await tx.lock_entities_ascending([old_ent_id, new_ent_id])
+        await apply_bitemporal_facts_in_tx(
+            tx,
+            op_counter,
+            [
+                CandidateFactInput(
+                    subj_entity_id=new_ent_id,
+                    obj_entity_id=old_ent_id,
+                    rel_type=RelationType.SUPERSEDES.value,
+                    source_channel="STRUCTURED_SYNC",
+                    authority_rank=80,
+                    valid_from=effective_end_date,
+                    valid_to=None,
+                    base_visibility_tier=new_doc.visibility_tier,
+                    base_owner_org_codes=[new_doc.org_code],
+                    base_acl_roles=list(new_doc.acl_roles),
+                )
+            ],
+            locked_docs,
+            ontology_rules,
+            tx_now,
+        )
+
+    # 4. Recompute or close facts referencing dead chunks
+    closed_orphan_cnt = 0
+    recomputed_vis_cnt = 0
+    dead_set = set(dead_chunk_ids)
+    affected_facts = await tx.list_active_facts_referencing_chunks(dead_chunk_ids)
+    if affected_facts:
+        eids = sorted({f.subj_entity_id for f in affected_facts} | {f.obj_entity_id for f in affected_facts})
+        locked_ents = await tx.lock_entities_ascending(eids)
+        for f in affected_facts:
+            surviving_cids = [cid for cid in f.source_chunk_ids if cid not in dead_set]
+            surviving_map = await tx.get_chunks_by_ids(surviving_cids)
+            active_surviving = [c for c in surviving_map.values() if c.is_active]
+            has_structured = f.source_channel == "STRUCTURED_SYNC" and bool(f.base_visibility_tier)
+            s_ent = locked_ents.get(f.subj_entity_id)
+            o_ent = locked_ents.get(f.obj_entity_id)
+            sname = s_ent.canonical_name if s_ent else f.subj_entity_id
+            oname = o_ent.canonical_name if o_ent else f.obj_entity_id
+
+            if not active_surviving and not has_structured:
+                f.valid_to = max(f.valid_from + timedelta(days=1), effective_end_date)
+                f.invalidated_at = tx_now
+                env_f = build_fact_cdc_envelope(tx, op_counter, f, sname, oname)
+                await tx.upsert_fact(f)
+                await tx.emit_cdc_event(env_f)
+                closed_orphan_cnt += 1
+            else:
+                eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
+                    source_channel=f.source_channel,
+                    base_tier=f.base_visibility_tier,
+                    base_orgs=f.base_owner_org_codes,
+                    base_roles=f.base_acl_roles,
+                    active_chunks=active_surviving,
+                )
+                f.effective_visibility_tier = eff_tier
+                f.owner_org_codes = eff_orgs
+                f.effective_acl_roles = eff_roles
+                env_f = build_fact_cdc_envelope(
+                    tx, op_counter, f, sname, oname, scalar_only_change=True
+                )
+                await tx.upsert_fact(f)
+                await tx.emit_cdc_event(env_f)
+                recomputed_vis_cnt += 1
+
+    return {
+        "deactivated_chunk_count": len(dead_chunk_ids),
+        "closed_orphan_fact_count": closed_orphan_cnt,
+        "recomputed_visibility_fact_count": recomputed_vis_cnt,
+    }
+
+
+async def execute_mask_edges_in_tx(
+    tx: RelationalTxPort,
+    op_counter: TxOpCounter,
+    *,
+    fact_ids: list[str],
+    is_masked: bool,
+    tx_now: datetime,
+) -> list[str]:
+    facts: list[FactRecord] = []
+    entity_ids: set[str] = set()
+    for fid in fact_ids:
+        f = await tx.get_fact(fid)
+        if f is None:
+            raise KanonError(
+                code=ErrorCode.RESOURCE_NOT_FOUND,
+                message=f"Fact {fid!r} not found",
+            )
+        facts.append(f)
+        entity_ids.add(f.subj_entity_id)
+        entity_ids.add(f.obj_entity_id)
+
+    locked_ents = await tx.lock_entities_ascending(list(entity_ids))
+    updated_ids: list[str] = []
+
+    for f in facts:
+        sname = locked_ents[f.subj_entity_id].canonical_name
+        oname = locked_ents[f.obj_entity_id].canonical_name
+        if is_masked:
+            f.is_masked = True
+            if f.invalidated_at is None:
+                f.invalidated_at = tx_now
+            env = build_fact_cdc_envelope(tx, op_counter, f, sname, oname)
+            await tx.upsert_fact(f)
+            await tx.emit_cdc_event(env)
+            updated_ids.append(f.fact_id)
+        else:
+            if f.exclusivity_mode in (
+                ExclusivityMode.TARGET_EXCLUSIVE.value,
+                ExclusivityMode.SYMMETRIC_EXCLUSIVE.value,
+            ):
+                peers = await tx.list_exclusive_scope_facts(
+                    f.exclusivity_mode,
+                    f.subj_entity_id,
+                    f.obj_entity_id,
+                    f.rel_type,
+                    f.rel_sub_type,
+                )
+                for peer in peers:
+                    if peer.fact_id != f.fact_id and intervals_overlap(
+                        f.valid_from, f.valid_to, peer.valid_from, peer.valid_to
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                            message=f"Unmasking {f.fact_id} conflicts with active exclusive fact {peer.fact_id}",
+                            details={"conflicting_fact_id": peer.fact_id},
+                        )
+            f.is_masked = False
+            if f.valid_to is None:
+                f.invalidated_at = None
+            env = build_fact_cdc_envelope(tx, op_counter, f, sname, oname)
+            await tx.upsert_fact(f)
+            await tx.emit_cdc_event(env)
+            updated_ids.append(f.fact_id)
+
+    return updated_ids
+
+
+async def execute_entity_merge_or_split_in_tx(
+    tx: RelationalTxPort,
+    op_counter: TxOpCounter,
+    *,
+    action_type: str,
+    source_entity_id: str,
+    target_entity_id: str | None,
+    parent_merge_id: int | None,
+    operator_id: str,
+    reason: str,
+    tx_now: datetime,
+) -> dict[str, Any]:
+    if action_type == MergeActionType.MERGE.value:
+        if not target_entity_id:
+            raise KanonError(
+                code=ErrorCode.INVALID_ARGUMENT,
+                message="target_entity_id is required when action_type == 'MERGE'",
+            )
+        if source_entity_id == target_entity_id:
+            raise KanonError(
+                code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                message="Cannot merge an entity into itself",
+            )
+
+        s_pre = await tx.get_entity(source_entity_id)
+        t_pre = await tx.get_entity(target_entity_id)
+        if s_pre is None or t_pre is None:
+            raise KanonError(
+                code=ErrorCode.RESOURCE_NOT_FOUND,
+                message="source_entity_id or target_entity_id not found",
+            )
+        if s_pre.entity_type != t_pre.entity_type:
+            raise KanonError(
+                code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                message=f"Cross-type entity merge forbidden: {s_pre.entity_type} vs {t_pre.entity_type}",
+            )
+        if s_pre.entity_status == "MERGED" or t_pre.entity_status == "MERGED":
+            raise KanonError(
+                code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                message="Source and target entities must both be non-MERGED",
+            )
+
+        downstream = await tx.find_downstream_merged_entities(source_entity_id)
+        s_facts = await tx.list_facts_for_entity(source_entity_id)
+        t_facts = await tx.list_facts_for_entity(target_entity_id)
+
+        lock_set = (
+            {source_entity_id, target_entity_id}
+            | {d.entity_id for d in downstream}
+            | {f.subj_entity_id for f in s_facts}
+            | {f.obj_entity_id for f in s_facts}
+            | {f.subj_entity_id for f in t_facts}
+            | {f.obj_entity_id for f in t_facts}
+        )
+        locked = await tx.lock_entities_ascending(list(lock_set))
+        src = locked[source_entity_id]
+        tgt = locked[target_entity_id]
+
+        prev_status = src.entity_status
+        affected_tokens: list[str] = []
+
+        # 1. Mark source MERGED -> target
+        src.entity_status = EntityStatus.MERGED.value
+        src.merged_into_id = tgt.entity_id
+        src.updated_at = tx_now
+        env_s = build_entity_cdc_envelope(
+            tx, op_counter, src, (VisibilityTier.PUBLIC_FULL.value, [], [])
+        )
+        await tx.upsert_entity(src)
+        await tx.emit_cdc_event(env_s)
+
+        # 2. Path compression for downstream entities merged into S
+        for d in downstream:
+            d_locked = locked[d.entity_id]
+            d_locked.merged_into_id = tgt.entity_id
+            d_locked.updated_at = tx_now
+            env_d = build_entity_cdc_envelope(
+                tx, op_counter, d_locked, (VisibilityTier.PUBLIC_FULL.value, [], [])
+            )
+            await tx.upsert_entity(d_locked)
+            await tx.emit_cdc_event(env_d)
+            affected_tokens.append(f"REDIRECT:{d_locked.entity_id}")
+
+        # 3. Differential alias union onto target
+        existing_tgt_names = {tgt.canonical_name} | set(tgt.normalized_aliases)
+        cand_names = [src.canonical_name, *src.normalized_aliases]
+        for nm in cand_names:
+            if nm and nm not in existing_tgt_names:
+                tgt.normalized_aliases.append(nm)
+                existing_tgt_names.add(nm)
+                affected_tokens.append(f"ALIAS:{nm}")
+        tgt.updated_at = tx_now
+        env_t = build_entity_cdc_envelope(
+            tx, op_counter, tgt, derive_entity_visibility(tgt, t_facts)
+        )
+        await tx.upsert_entity(tgt)
+        await tx.emit_cdc_event(env_t)
+
+        # 4. Rewrite endpoints of facts referencing source
+        rewritten_fact_cnt = 0
+        for f in s_facts:
+            old_ep = (f.subj_entity_id, f.obj_entity_id)
+            new_subj = tgt.entity_id if f.subj_entity_id == src.entity_id else f.subj_entity_id
+            new_obj = tgt.entity_id if f.obj_entity_id == src.entity_id else f.obj_entity_id
+
+            # Self-loop check
+            if new_subj == new_obj:
+                if not f.is_masked:
+                    f.is_masked = True
+                    f.invalidated_at = tx_now
+                    affected_tokens.append(f"SELF_MASKED:{f.fact_id}")
+                    env_f = build_fact_cdc_envelope(
+                        tx,
+                        op_counter,
+                        f,
+                        locked[f.subj_entity_id].canonical_name,
+                        locked[f.obj_entity_id].canonical_name,
+                    )
+                    await tx.upsert_fact(f)
+                    await tx.emit_cdc_event(env_f)
+                    rewritten_fact_cnt += 1
+                continue
+
+            norm_subj, norm_obj = new_subj, new_obj
+            if f.exclusivity_mode == ExclusivityMode.SYMMETRIC_EXCLUSIVE.value and norm_subj > norm_obj:
+                norm_subj, norm_obj = norm_obj, norm_subj
+
+            # Exclusivity conflict check against target's active/historical unmasked scope facts
+            if not f.is_masked and f.exclusivity_mode in (
+                ExclusivityMode.TARGET_EXCLUSIVE.value,
+                ExclusivityMode.SYMMETRIC_EXCLUSIVE.value,
+            ):
+                t_scope = await tx.list_exclusive_scope_facts(
+                    f.exclusivity_mode, norm_subj, norm_obj, f.rel_type, f.rel_sub_type
+                )
+                conflicts = [
+                    ft
+                    for ft in t_scope
+                    if ft.fact_id != f.fact_id
+                    and intervals_overlap(f.valid_from, f.valid_to, ft.valid_from, ft.valid_to)
+                ]
+                if conflicts:
+                    if any(f.authority_rank <= ft.authority_rank for ft in conflicts):
+                        f.is_masked = True
+                        f.invalidated_at = tx_now
+                        affected_tokens.append(f"SELF_MASKED:{f.fact_id}")
+                        env_f = build_fact_cdc_envelope(
+                            tx,
+                            op_counter,
+                            f,
+                            locked[f.subj_entity_id].canonical_name,
+                            locked[f.obj_entity_id].canonical_name,
+                        )
+                        await tx.upsert_fact(f)
+                        await tx.emit_cdc_event(env_f)
+                        rewritten_fact_cnt += 1
+                        continue
+                    for ft in conflicts:
+                        ft.is_masked = True
+                        ft.invalidated_at = tx_now
+                        affected_tokens.append(f"TARGET_MASKED:{ft.fact_id}")
+                        env_ft = build_fact_cdc_envelope(
+                            tx,
+                            op_counter,
+                            ft,
+                            locked[ft.subj_entity_id].canonical_name,
+                            locked[ft.obj_entity_id].canonical_name,
+                        )
+                        await tx.upsert_fact(ft)
+                        await tx.emit_cdc_event(env_ft)
+
+            # Normal endpoint migration
+            if f.subj_entity_id == src.entity_id:
+                if (
+                    f.exclusivity_mode == ExclusivityMode.SYMMETRIC_EXCLUSIVE.value
+                    and tgt.entity_id > f.obj_entity_id
+                ):
+                    f.subj_entity_id, f.obj_entity_id = f.obj_entity_id, tgt.entity_id
+                    affected_tokens.append(f"SWAP_SUBJ:{f.fact_id}")
+                else:
+                    f.subj_entity_id = tgt.entity_id
+                    affected_tokens.append(f"SUBJ:{f.fact_id}")
+            elif f.obj_entity_id == src.entity_id:
+                if (
+                    f.exclusivity_mode == ExclusivityMode.SYMMETRIC_EXCLUSIVE.value
+                    and f.subj_entity_id > tgt.entity_id
+                ):
+                    f.subj_entity_id, f.obj_entity_id = tgt.entity_id, f.subj_entity_id
+                    affected_tokens.append(f"SWAP_OBJ:{f.fact_id}")
+                else:
+                    f.obj_entity_id = tgt.entity_id
+                    affected_tokens.append(f"OBJ:{f.fact_id}")
+
+            env_mig = build_fact_cdc_envelope(
+                tx,
+                op_counter,
+                f,
+                locked[f.subj_entity_id].canonical_name,
+                locked[f.obj_entity_id].canonical_name,
+                old_endpoints=old_ep,
+            )
+            await tx.upsert_fact(f)
+            await tx.emit_cdc_event(env_mig)
+            rewritten_fact_cnt += 1
+
+        _, commit_lsn_str, _, _ = tx.allocate_lsn(max(1, op_counter.seq))
+        lineage = await tx.insert_merge_lineage(
+            action_type=MergeActionType.MERGE.value,
+            source_entity_id=src.entity_id,
+            target_entity_id=tgt.entity_id,
+            affected_fact_ids=affected_tokens,
+            prev_entity_status=prev_status,
+            parent_merge_id=None,
+            operator_id=operator_id,
+            reason=reason,
+            commit_lsn=commit_lsn_str,
+        )
+        return {
+            "lineage_id": lineage.lineage_id,
+            "affected_fact_count": rewritten_fact_cnt,
+            "compressed_redirect_count": len(downstream),
+        }
+
+    # Branch B: Reversible SPLIT (SPEC-003 §5.3.B)
+    if action_type == MergeActionType.SPLIT.value:
+        if parent_merge_id is None:
+            raise KanonError(
+                code=ErrorCode.INVALID_ARGUMENT,
+                message="parent_merge_id is required when action_type == 'SPLIT'",
+            )
+        merge_rec = await tx.get_merge_lineage(parent_merge_id)
+        if merge_rec is None:
+            raise KanonError(
+                code=ErrorCode.RESOURCE_NOT_FOUND,
+                message=f"parent_merge_id {parent_merge_id} not found",
+            )
+        if (
+            merge_rec.action_type != MergeActionType.MERGE.value
+            or merge_rec.source_entity_id != source_entity_id
+            or await tx.has_split_for_merge(parent_merge_id)
+        ):
+            raise KanonError(
+                code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                message="Invalid or already-split parent_merge_id for source_entity_id",
+            )
+
+        s_ent = await tx.get_entity(merge_rec.source_entity_id)
+        t_ent = await tx.get_entity(merge_rec.target_entity_id)
+        if s_ent is None or t_ent is None:
+            raise KanonError(
+                code=ErrorCode.RESOURCE_NOT_FOUND,
+                message="Merged source or target entity missing",
+            )
+
+        # LIFO chain constraint check: target must not have been subsequently merged into a third node C
+        if t_ent.entity_status == EntityStatus.MERGED.value:
+            blocking = await tx.find_latest_merge_for_source(t_ent.entity_id)
+            raise KanonError(
+                code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                message=(
+                    f"Target entity {t_ent.entity_id} was subsequently merged; "
+                    f"split the downstream merge first (LIFO order)."
+                ),
+                details={
+                    "blocking_merge_lineage_id": blocking.lineage_id if blocking else None
+                },
+            )
+        if s_ent.entity_status != EntityStatus.MERGED.value or s_ent.merged_into_id != t_ent.entity_id:
+            raise KanonError(
+                code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                message="Source entity is not currently merged into the recorded target entity",
+            )
+
+        redirect_ids = [
+            tok.split(":", 1)[1]
+            for tok in merge_rec.affected_fact_ids
+            if tok.startswith("REDIRECT:")
+        ]
+        added_aliases = {
+            tok.split(":", 1)[1]
+            for tok in merge_rec.affected_fact_ids
+            if tok.startswith("ALIAS:")
+        }
+        fact_tokens = [
+            tok
+            for tok in merge_rec.affected_fact_ids
+            if not tok.startswith(("REDIRECT:", "ALIAS:"))
+        ]
+        involved_fids = [tok.split(":", 1)[1] for tok in fact_tokens]
+
+        involved_facts: dict[str, FactRecord] = {}
+        extra_eids: set[str] = {s_ent.entity_id, t_ent.entity_id, *redirect_ids}
+        for fid in involved_fids:
+            f = await tx.get_fact(fid)
+            if f:
+                involved_facts[fid] = f
+                extra_eids.add(f.subj_entity_id)
+                extra_eids.add(f.obj_entity_id)
+
+        locked = await tx.lock_entities_ascending(list(extra_eids))
+        src = locked[s_ent.entity_id]
+        tgt = locked[t_ent.entity_id]
+
+        # Restore source entity & downstream redirects & target aliases
+        src.entity_status = merge_rec.prev_entity_status
+        src.merged_into_id = None
+        src.updated_at = tx_now
+        env_s = build_entity_cdc_envelope(
+            tx, op_counter, src, (VisibilityTier.PUBLIC_FULL.value, [], [])
+        )
+        await tx.upsert_entity(src)
+        await tx.emit_cdc_event(env_s)
+
+        for did in redirect_ids:
+            if did in locked:
+                d_ent = locked[did]
+                d_ent.merged_into_id = src.entity_id
+                d_ent.updated_at = tx_now
+                env_d = build_entity_cdc_envelope(
+                    tx, op_counter, d_ent, (VisibilityTier.PUBLIC_FULL.value, [], [])
+                )
+                await tx.upsert_entity(d_ent)
+                await tx.emit_cdc_event(env_d)
+
+        if added_aliases:
+            tgt.normalized_aliases = [a for a in tgt.normalized_aliases if a not in added_aliases]
+            tgt.updated_at = tx_now
+            env_t = build_entity_cdc_envelope(
+                tx, op_counter, tgt, (VisibilityTier.PUBLIC_FULL.value, [], [])
+            )
+            await tx.upsert_entity(tgt)
+            await tx.emit_cdc_event(env_t)
+
+        # Phase A: Revert endpoint migrations first to free exclusive slots on T
+        endpoint_tokens = [
+            tok for tok in fact_tokens if tok.startswith(("SUBJ:", "OBJ:", "SWAP_SUBJ:", "SWAP_OBJ:"))
+        ]
+        mask_tokens = [
+            tok for tok in fact_tokens if tok.startswith(("SELF_MASKED:", "TARGET_MASKED:"))
+        ]
+        reverted_cnt = 0
+
+        for tok in endpoint_tokens:
+            prefix, fid = tok.split(":", 1)
+            f = involved_facts.get(fid)
+            if f is None:
+                continue
+            old_ep = (f.subj_entity_id, f.obj_entity_id)
+            if prefix == "SUBJ":
+                f.subj_entity_id = src.entity_id
+            elif prefix == "OBJ":
+                f.obj_entity_id = src.entity_id
+            elif prefix == "SWAP_SUBJ":
+                # During MERGE: (S, other) became (other, T) because T > other; restore (S, other)
+                other = f.subj_entity_id if f.obj_entity_id == tgt.entity_id else f.obj_entity_id
+                s_cand, o_cand = src.entity_id, other
+                if s_cand > o_cand:
+                    s_cand, o_cand = o_cand, s_cand
+                f.subj_entity_id, f.obj_entity_id = s_cand, o_cand
+            elif prefix == "SWAP_OBJ":
+                other = f.obj_entity_id if f.subj_entity_id == tgt.entity_id else f.subj_entity_id
+                s_cand, o_cand = other, src.entity_id
+                if s_cand > o_cand:
+                    s_cand, o_cand = o_cand, s_cand
+                f.subj_entity_id, f.obj_entity_id = s_cand, o_cand
+
+            env_f = build_fact_cdc_envelope(
+                tx,
+                op_counter,
+                f,
+                locked[f.subj_entity_id].canonical_name,
+                locked[f.obj_entity_id].canonical_name,
+                old_endpoints=old_ep,
+            )
+            await tx.upsert_fact(f)
+            await tx.emit_cdc_event(env_f)
+            reverted_cnt += 1
+
+        # Phase B: Unmask SELF_MASKED and TARGET_MASKED facts if no exclusivity overlap exists
+        for tok in mask_tokens:
+            _, fid = tok.split(":", 1)
+            f = involved_facts.get(fid)
+            if f is None:
+                continue
+            can_unmask = True
+            if f.exclusivity_mode in (
+                ExclusivityMode.TARGET_EXCLUSIVE.value,
+                ExclusivityMode.SYMMETRIC_EXCLUSIVE.value,
+            ):
+                peers = await tx.list_exclusive_scope_facts(
+                    f.exclusivity_mode,
+                    f.subj_entity_id,
+                    f.obj_entity_id,
+                    f.rel_type,
+                    f.rel_sub_type,
+                )
+                if any(
+                    p.fact_id != f.fact_id
+                    and intervals_overlap(f.valid_from, f.valid_to, p.valid_from, p.valid_to)
+                    for p in peers
+                ):
+                    can_unmask = False
+            if can_unmask:
+                f.is_masked = False
+                if f.valid_to is None:
+                    f.invalidated_at = None
+                env_f = build_fact_cdc_envelope(
+                    tx,
+                    op_counter,
+                    f,
+                    locked[f.subj_entity_id].canonical_name,
+                    locked[f.obj_entity_id].canonical_name,
+                )
+                await tx.upsert_fact(f)
+                await tx.emit_cdc_event(env_f)
+                reverted_cnt += 1
+
+        _, commit_lsn_str, _, _ = tx.allocate_lsn(max(1, op_counter.seq))
+        split_lineage = await tx.insert_merge_lineage(
+            action_type=MergeActionType.SPLIT.value,
+            source_entity_id=src.entity_id,
+            target_entity_id=tgt.entity_id,
+            affected_fact_ids=list(merge_rec.affected_fact_ids),
+            prev_entity_status=merge_rec.prev_entity_status,
+            parent_merge_id=parent_merge_id,
+            operator_id=operator_id,
+            reason=reason,
+            commit_lsn=commit_lsn_str,
+        )
+        return {
+            "lineage_id": split_lineage.lineage_id,
+            "affected_fact_count": reverted_cnt,
+            "compressed_redirect_count": len(redirect_ids),
+        }
+
+    raise KanonError(
+        code=ErrorCode.INVALID_ARGUMENT,
+        message=f"Unsupported action_type: {action_type!r}",
+    )
+
+
+async def execute_review_decision_in_tx(
+    tx: RelationalTxPort,
+    op_counter: TxOpCounter,
+    *,
+    review_id: int,
+    approve: bool,
+    ontology_rules: dict[str, OntologySchemaRule],
+    tx_now: datetime,
+) -> ReviewStatus:
+    item = await tx.get_review_item(review_id)
+    if item is None:
+        raise KanonError(
+            code=ErrorCode.RESOURCE_NOT_FOUND, message=f"review_id {review_id} not found"
+        )
+    if not approve:
+        await tx.update_review_status(review_id, ReviewStatus.REJECTED.value)
+        return ReviewStatus.REJECTED
+
+    cand = item.candidate_json
+    subj_id = cand["subj_entity_id"]
+    obj_id = cand["obj_entity_id"]
+    locked = await tx.lock_entities_ascending([subj_id, obj_id])
+    rank = int(cand.get("authority_rank", 80))
+    if item.trigger_reason == "AUTHORITY_RANK_SUPPRESSED":
+        rank = 100
+    vf = date.fromisoformat(cand["valid_from"])
+    vt = date.fromisoformat(cand["valid_to"]) if cand.get("valid_to") else None
+    await apply_bitemporal_facts_in_tx(
+        tx,
+        op_counter,
+        [
+            CandidateFactInput(
+                subj_entity_id=subj_id,
+                obj_entity_id=obj_id,
+                rel_type=cand["rel_type"],
+                rel_sub_type=cand.get("rel_sub_type", ""),
+                external_biz_key=cand.get("external_biz_key", ""),
+                rel_props=cand.get("rel_props") or {},
+                source_channel="REVIEW_APPROVED",
+                authority_rank=rank,
+                source_chunk_ids=[item.chunk_id] if item.chunk_id else [],
+                confidence=float(item.nli_score or 0.90),
+                valid_from=vf,
+                valid_to=vt,
+                source_doc_id=item.doc_id,
+            )
+        ],
+        locked,
+        ontology_rules,
+        tx_now,
+    )
+    await tx.update_review_status(review_id, ReviewStatus.APPROVED.value)
+    return ReviewStatus.APPROVED

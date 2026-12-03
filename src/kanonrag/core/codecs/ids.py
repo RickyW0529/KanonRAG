@@ -1,0 +1,182 @@
+"""Deterministic primary keys, RFC 8785 JCS SHA-256, 256-bucket MD5 & Murmur2 routing (SPEC-000 §3.2)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import time
+from datetime import date
+from typing import Any
+
+
+def uuid7_hex(now_ms: int | None = None) -> str:
+    """Generate RFC 9562 UUIDv7 as a 32-character lowercase hex string."""
+    ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    ts_ms &= (1 << 48) - 1
+    rand_bytes = os.urandom(10)
+    rand_a = int.from_bytes(rand_bytes[:2], "big") & 0x0FFF
+    rand_b = int.from_bytes(rand_bytes[2:], "big") & ((1 << 62) - 1)
+
+    hi_64 = (ts_ms << 16) | (0x7 << 12) | rand_a
+    lo_64 = (0b10 << 62) | rand_b
+    return f"{hi_64:016x}{lo_64:016x}"
+
+
+def make_trace_id() -> str:
+    return f"trc_{uuid7_hex()}"
+
+
+def make_entity_id(
+    entity_type: str,
+    *,
+    cert_no_hmac: str | None = None,
+    doc_id: str | None = None,
+    section_path: str | None = None,
+) -> str:
+    """Compute deterministic entity_id (or UUIDv7 provisional ID) per SPEC-000 §3.2."""
+    if entity_type in ("Company", "Person"):
+        if cert_no_hmac:
+            raw = f"{entity_type}|{cert_no_hmac}".encode()
+            return "ent_" + hashlib.sha256(raw).hexdigest()[:32]
+        return "ent_prov_" + uuid7_hex()
+    if entity_type == "PolicyDoc":
+        if not doc_id:
+            raise ValueError("doc_id is required for PolicyDoc entity_id")
+        raw = f"PolicyDoc|{doc_id}".encode()
+        return "ent_doc_" + hashlib.sha256(raw).hexdigest()[:32]
+    if entity_type == "Clause":
+        if not doc_id or section_path is None:
+            raise ValueError("doc_id and section_path are required for Clause entity_id")
+        raw = f"Clause|{doc_id}|{section_path}".encode()
+        return "ent_cls_" + hashlib.sha256(raw).hexdigest()[:32]
+    raise ValueError(f"Unsupported entity_type: {entity_type!r}")
+
+
+def make_fact_id(
+    subj_entity_id: str,
+    rel_type: str,
+    rel_sub_type: str,
+    obj_entity_id: str,
+    external_biz_key: str,
+    valid_from: date | str,
+    exclusivity_mode: str = "NONE",
+) -> str:
+    """Compute 44-char deterministic fact_id with SYMMETRIC_EXCLUSIVE endpoint canonicalization."""
+    s_id, o_id = subj_entity_id, obj_entity_id
+    if exclusivity_mode == "SYMMETRIC_EXCLUSIVE" and s_id > o_id:
+        s_id, o_id = o_id, s_id
+    vf = valid_from.isoformat() if isinstance(valid_from, date) else str(valid_from)
+    raw = f"{s_id}|{rel_type}|{rel_sub_type or ''}|{o_id}|{external_biz_key or ''}|{vf}"
+    return "fct_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40]
+
+
+def make_chunk_id(
+    doc_id: str,
+    chunk_type: str,
+    section_path: str,
+    chunk_seq_no: int,
+) -> str:
+    """Compute 40-char deterministic chunk_id per SPEC-000 §3.2."""
+    raw = f"{doc_id}|{chunk_type}|{section_path}|{chunk_seq_no}"
+    return "chk_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:36]
+
+
+def make_community_id(
+    doc_category: str,
+    community_level: int,
+    core_entity_ids: list[str] | tuple[str, ...],
+) -> str:
+    """Compute deterministic community_id per SPEC-000 §3.2."""
+    joined = ",".join(sorted(set(core_entity_ids)))
+    digest = hashlib.sha256(joined.encode("utf-8")).hexdigest()[:24]
+    return f"comm_{doc_category.lower()}_l{community_level}_{digest}"
+
+
+def _jcs_format_value(val: Any) -> str:
+    if val is None:
+        return "null"
+    if val is True:
+        return "true"
+    if val is False:
+        return "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError("RFC 8785 JCS forbids NaN or Infinity")
+        if val == 0.0:
+            return "0"
+        if val.is_integer() and abs(val) < 1e21:
+            return str(int(val))
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, str):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, (list, tuple)):
+        return "[" + ",".join(_jcs_format_value(item) for item in val) + "]"
+    if isinstance(val, dict):
+        # Sort keys by Unicode code point order per SPEC-000 §3.2
+        sorted_items = sorted(val.items(), key=lambda kv: [ord(ch) for ch in str(kv[0])])
+        parts = [f"{json.dumps(str(k), ensure_ascii=False)}:{_jcs_format_value(v)}" for k, v in sorted_items]
+        return "{" + ",".join(parts) + "}"
+    raise TypeError(f"Unsupported type for RFC 8785 JCS serialization: {type(val)!r}")
+
+
+def jcs_canonicalize(obj: Any) -> str:
+    """Serialize JSON value according to RFC 8785 (JSON Canonicalization Scheme)."""
+    return _jcs_format_value(obj)
+
+
+def compute_request_sha256(payload_obj: Any) -> str:
+    """Compute 64-char lowercase SHA-256 digest of RFC 8785 canonical JSON."""
+    canonical = jcs_canonicalize(payload_obj)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_bucket_id(pk: str) -> int:
+    """Compute deterministic 256-bucket index: first unsigned byte of MD5(utf8(pk))."""
+    return hashlib.md5(pk.encode("utf-8")).digest()[0]
+
+
+def murmur2_unsigned(data: bytes, seed: int = 0x9747B28C) -> int:
+    """Kafka-compatible 32-bit Murmur2 positive hash (Utils.toPositive(Utils.murmur2(bytes)))."""
+    m = 0x5BD1E995
+    r = 24
+    length = len(data)
+    h = (seed ^ length) & 0xFFFFFFFF
+
+    length4 = length // 4
+    for i in range(length4):
+        i4 = i * 4
+        k = (
+            (data[i4] & 0xFF)
+            | ((data[i4 + 1] & 0xFF) << 8)
+            | ((data[i4 + 2] & 0xFF) << 16)
+            | ((data[i4 + 3] & 0xFF) << 24)
+        )
+        k = (k * m) & 0xFFFFFFFF
+        k ^= k >> r
+        k = (k * m) & 0xFFFFFFFF
+        h = (h * m) & 0xFFFFFFFF
+        h ^= k
+
+    rem = length % 4
+    tail_idx = length4 * 4
+    if rem == 3:
+        h ^= (data[tail_idx + 2] & 0xFF) << 16
+    if rem >= 2:
+        h ^= (data[tail_idx + 1] & 0xFF) << 8
+    if rem >= 1:
+        h ^= data[tail_idx] & 0xFF
+        h = (h * m) & 0xFFFFFFFF
+
+    h ^= h >> 13
+    h = (h * m) & 0xFFFFFFFF
+    h ^= h >> 15
+    return h & 0x7FFFFFFF
+
+
+def compute_cdc_partition(routing_key: str, num_partitions: int = 64) -> int:
+    """Map routing_key to fixed partition [0 .. num_partitions - 1] per SPEC-005 §3.2."""
+    return murmur2_unsigned(routing_key.encode("utf-8")) % num_partitions
