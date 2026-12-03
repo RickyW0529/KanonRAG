@@ -225,6 +225,19 @@ class KanonRuntime:
         if run_leiden:
             for cat in ("POLICY", "REPORT", "AUDIT", "EXTERNAL"):
                 await self.community_builder.recompute_leiden_for_category(cat)
+        elif self.settings.runtime_mode == "standalone" and len(parsed_docs) > 0:
+            doc_map = await self.storage.relational.get_documents_map(
+                [doc_id for doc_id, _ in parsed_docs]
+            )
+            categories = list(
+                dict.fromkeys(
+                    doc_map[doc_id].doc_category
+                    for doc_id, _ in parsed_docs
+                    if doc_id in doc_map
+                )
+            )
+            for cat in categories:
+                await self.community_builder.recompute_leiden_for_category(cat)
         await self.retrieval.audit.flush_audit_batch(max_items=500)
         await self.retrieval.audit.replay_spillover_to_db(max_items=500)
         g_lsn, d_lsn = await self.storage.cache.get_dual_watermarks()

@@ -58,18 +58,39 @@ class ChannelBLexicalRecall:
                 doc_categories=plan.doc_categories,
                 limit=5,
             )
-            bundle.matched_communities = comms
-            rep_ids = [cid for c in comms for cid in c.rep_chunk_ids[:5]]
-            if rep_ids:
-                rep_map = await self._relational.get_chunks_map(list(dict.fromkeys(rep_ids)))
-                for cid, rchk in rep_map.items():
-                    if rchk.is_active and plan.security_predicate.allow_chunk(
-                        rchk.visibility_tier, rchk.org_code, rchk.acl_roles
+            all_comm_cids = list(
+                dict.fromkeys(
+                    cid
+                    for c in comms
+                    for cid in [*c.rep_chunk_ids[:5], *c.member_chunk_ids]
+                )
+            )
+            comm_chunk_map = (
+                await self._relational.get_chunks_map(all_comm_cids) if all_comm_cids else {}
+            )
+            visible_comms = []
+            for c in comms:
+                auth_cids: list[str] = []
+                for cid in dict.fromkeys([*c.rep_chunk_ids[:5], *c.member_chunk_ids]):
+                    rchk = comm_chunk_map.get(cid)
+                    if (
+                        rchk is not None
+                        and rchk.is_active
+                        and plan.security_predicate.allow_chunk(
+                            rchk.visibility_tier, rchk.org_code, rchk.acl_roles
+                        )
                     ):
                         if plan.doc_ids and rchk.doc_id not in plan.doc_ids:
                             continue
+                        if plan.filter_org_codes and rchk.org_code not in plan.filter_org_codes:
+                            continue
+                        auth_cids.append(cid)
+                if auth_cids:
+                    visible_comms.append(c)
+                    for cid in auth_cids[:5]:
                         bundle.community_rep_chunk_ids.add(cid)
-                        bundle.chunks_by_id.setdefault(cid, rchk)
+                        bundle.chunks_by_id.setdefault(cid, comm_chunk_map[cid])
+            bundle.matched_communities = visible_comms
 
         parent_ids = [
             c.parent_chunk_id

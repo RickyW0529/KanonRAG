@@ -148,7 +148,16 @@ class Mod1ATransactionService:
                     await tx.upsert_document(existing)
 
                     chunks = await tx.list_chunks_by_doc(doc_id, active_only=False)
-                    active_cids: list[str] = []
+                    active_cids = [chk.chunk_id for chk in chunks if chk.is_active]
+                    rel_facts = await tx.list_active_facts_referencing_chunks(active_cids)
+                    locked: dict[str, EntityRecord] = {}
+                    if rel_facts:
+                        eids = sorted(
+                            {f.subj_entity_id for f in rel_facts}
+                            | {f.obj_entity_id for f in rel_facts}
+                        )
+                        locked = await tx.lock_entities_ascending(eids)
+
                     for chk in chunks:
                         chk.doc_category = existing.doc_category
                         chk.org_code = existing.org_code
@@ -162,17 +171,10 @@ class Mod1ATransactionService:
                             )
                             await tx.upsert_chunk(chk)
                             await tx.emit_cdc_event(env_c)
-                            active_cids.append(chk.chunk_id)
                         else:
                             await tx.upsert_chunk(chk)
 
-                    rel_facts = await tx.list_active_facts_referencing_chunks(active_cids)
                     if rel_facts:
-                        eids = sorted(
-                            {f.subj_entity_id for f in rel_facts}
-                            | {f.obj_entity_id for f in rel_facts}
-                        )
-                        locked = await tx.lock_entities_ascending(eids)
                         for f in rel_facts:
                             cmap = await tx.get_chunks_by_ids(f.source_chunk_ids)
                             eff_t, eff_o, eff_r = aggregate_fact_visibility(
@@ -195,6 +197,25 @@ class Mod1ATransactionService:
                             )
                             await tx.upsert_fact(f)
                             await tx.emit_cdc_event(env_f)
+
+                        doc_vis_upd = (
+                            existing.visibility_tier,
+                            [existing.org_code],
+                            list(existing.acl_roles),
+                        )
+                        for eid, ent_locked in sorted(locked.items()):
+                            if ent_locked.entity_status == EntityStatus.PROVISIONAL.value:
+                                efacts = await tx.list_facts_for_entity(eid)
+                                env_e = build_entity_cdc_envelope(
+                                    tx,
+                                    op_counter,
+                                    ent_locked,
+                                    derive_entity_visibility(
+                                        ent_locked, efacts, doc_visibility=doc_vis_upd
+                                    ),
+                                )
+                                await tx.upsert_entity(ent_locked)
+                                await tx.emit_cdc_event(env_e)
 
                     _, _, _, commit_lsn = tx.allocate_lsn(max(1, op_counter.seq))
                     resp = {
@@ -641,67 +662,23 @@ class Mod1ATransactionService:
             if batch.min_page_ocr is not None:
                 doc.ocr_confidence = batch.min_page_ocr
 
-            # 1. If chunks provided (Stage 2 CHUNK_SAVE), deactivate superseded chunks on re-upload (SPEC-003 §2.2.3)
+            # Pre-scan stale chunks & orphan facts, prepare entities, and lock all involved
+            # entities in ascending order BEFORE allocating LSNs or emitting any CDC events.
+            dead_chunks: list[ChunkRecord] = []
+            dead_cids: list[str] = []
+            orphan_candidates: list[Any] = []
             if batch.chunks:
                 new_cids = {c.chunk_id for c in batch.chunks}
                 old_active = await tx.list_chunks_by_doc(batch.doc_id, active_only=True)
-                dead_cids: list[str] = []
-                for old_c in old_active:
-                    if old_c.chunk_id not in new_cids:
-                        old_c.is_active = False
-                        env_dead = build_chunk_cdc_envelope(
-                            tx, op_counter, old_c, deactivate=True
-                        )
-                        await tx.upsert_chunk(old_c)
-                        await tx.emit_cdc_event(env_dead)
-                        dead_cids.append(old_c.chunk_id)
-
-                for c in batch.chunks:
-                    env_c = build_chunk_cdc_envelope(tx, op_counter, c)
-                    await tx.upsert_chunk(c)
-                    await tx.emit_cdc_event(env_c)
-
+                dead_chunks = [old_c for old_c in old_active if old_c.chunk_id not in new_cids]
+                dead_cids = [old_c.chunk_id for old_c in dead_chunks]
                 if dead_cids:
                     orphan_candidates = await tx.list_active_facts_referencing_chunks(dead_cids)
-                    if orphan_candidates:
-                        oeids = sorted(
-                            {f.subj_entity_id for f in orphan_candidates}
-                            | {f.obj_entity_id for f in orphan_candidates}
-                        )
-                        olocked = await tx.lock_entities_ascending(oeids)
-                        dead_set = set(dead_cids)
-                        for f in orphan_candidates:
-                            surv = [cid for cid in f.source_chunk_ids if cid not in dead_set]
-                            smap = await tx.get_chunks_by_ids(surv)
-                            act_s = [ch for ch in smap.values() if ch.is_active]
-                            has_st = f.source_channel == "STRUCTURED_SYNC"
-                            if not act_s and not has_st:
-                                f.valid_to = max(f.valid_from + timedelta(days=1), tx_now.date())
-                                f.invalidated_at = tx_now
-                            else:
-                                et, eo, er = aggregate_fact_visibility(
-                                    source_channel=f.source_channel,
-                                    base_tier=f.base_visibility_tier,
-                                    base_orgs=f.base_owner_org_codes,
-                                    base_roles=f.base_acl_roles,
-                                    active_chunks=act_s,
-                                )
-                                f.effective_visibility_tier = et
-                                f.owner_org_codes = eo
-                                f.effective_acl_roles = er
-                            env_f = build_fact_cdc_envelope(
-                                tx,
-                                op_counter,
-                                f,
-                                olocked[f.subj_entity_id].canonical_name,
-                                olocked[f.obj_entity_id].canonical_name,
-                            )
-                            await tx.upsert_fact(f)
-                            await tx.emit_cdc_event(env_f)
 
-            # 2. If entities & facts provided (Stage 5 ENTITY_DISAMBIG), lock ascending & segment
             doc_vis = (doc.visibility_tier, [doc.org_code], list(doc.acl_roles))
-            involved_eids: set[str] = set()
+            involved_eids: set[str] = {
+                f.subj_entity_id for f in orphan_candidates
+            } | {f.obj_entity_id for f in orphan_candidates}
             for ent in batch.entities:
                 existing_e = await tx.get_entity(ent.entity_id)
                 if existing_e is None:
@@ -720,8 +697,53 @@ class Mod1ATransactionService:
                 involved_eids.add(cf.subj_entity_id)
                 involved_eids.add(cf.obj_entity_id)
 
-            locked_ents = await tx.lock_entities_ascending(list(involved_eids))
+            locked_ents = await tx.lock_entities_ascending(sorted(involved_eids))
 
+            # 1. If chunks provided (Stage 2 CHUNK_SAVE), deactivate superseded chunks on re-upload (SPEC-003 §2.2.3)
+            if batch.chunks:
+                for old_c in dead_chunks:
+                    old_c.is_active = False
+                    env_dead = build_chunk_cdc_envelope(tx, op_counter, old_c, deactivate=True)
+                    await tx.upsert_chunk(old_c)
+                    await tx.emit_cdc_event(env_dead)
+
+                for c in batch.chunks:
+                    env_c = build_chunk_cdc_envelope(tx, op_counter, c)
+                    await tx.upsert_chunk(c)
+                    await tx.emit_cdc_event(env_c)
+
+                if orphan_candidates:
+                    dead_set = set(dead_cids)
+                    for f in orphan_candidates:
+                        surv = [cid for cid in f.source_chunk_ids if cid not in dead_set]
+                        smap = await tx.get_chunks_by_ids(surv)
+                        act_s = [ch for ch in smap.values() if ch.is_active]
+                        has_st = f.source_channel == "STRUCTURED_SYNC"
+                        if not act_s and not has_st:
+                            f.valid_to = max(f.valid_from + timedelta(days=1), tx_now.date())
+                            f.invalidated_at = tx_now
+                        else:
+                            et, eo, er = aggregate_fact_visibility(
+                                source_channel=f.source_channel,
+                                base_tier=f.base_visibility_tier,
+                                base_orgs=f.base_owner_org_codes,
+                                base_roles=f.base_acl_roles,
+                                active_chunks=act_s,
+                            )
+                            f.effective_visibility_tier = et
+                            f.owner_org_codes = eo
+                            f.effective_acl_roles = er
+                        env_f = build_fact_cdc_envelope(
+                            tx,
+                            op_counter,
+                            f,
+                            locked_ents[f.subj_entity_id].canonical_name,
+                            locked_ents[f.obj_entity_id].canonical_name,
+                        )
+                        await tx.upsert_fact(f)
+                        await tx.emit_cdc_event(env_f)
+
+            # 2. If entities & facts provided (Stage 5 ENTITY_DISAMBIG), segment & emit CDC
             if batch.facts:
                 await apply_bitemporal_facts_in_tx(
                     tx, op_counter, batch.facts, locked_ents, ontology_rules, tx_now

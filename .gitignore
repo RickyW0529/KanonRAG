@@ -35,6 +35,3 @@ Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
-
-# Local Agent Goal State
-.Codex-goal*.md

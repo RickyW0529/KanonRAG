@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
@@ -20,10 +21,11 @@ from kanonrag.adapters.doc_parser.layout_merger import (
 )
 from kanonrag.app import KanonRuntime, create_app
 from kanonrag.core.codecs.ids import compute_bucket_id, jcs_canonicalize
-from kanonrag.core.codecs.lsn import encode_lsn_hex
+from kanonrag.core.codecs.lsn import decode_lsn_hex, encode_lsn_hex
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import CdcEventType, EntityType, VisibilityTier
 from kanonrag.core.domain.models import (
+    DEFAULT_ONTOLOGY_RULES,
     CdcEventEnvelope,
     ChunkEmbeddingRecord,
     ChunkRecord,
@@ -31,13 +33,21 @@ from kanonrag.core.domain.models import (
     DocumentRecord,
     GraphEmbeddingRecord,
     SecurityFilterPredicate,
+    WriteRequestContext,
 )
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import TxOpCounter
 from kanonrag.ingestion.mod_1a_tx_writer.governance import execute_review_decision_in_tx
+from kanonrag.ingestion.mod_1a_tx_writer.service import (
+    InternalIngestionCommitBatch,
+    Mod1ATransactionService,
+)
 from kanonrag.ingestion.mod_1b_doc_pipeline.disambiguator import disambiguate_document_candidates
 from kanonrag.ingestion.mod_1b_doc_pipeline.verifier import verify_exact_evidence_in_chunk
 from kanonrag.storage.kafka_s3.production_bus import MinioHttpObjectStore
-from kanonrag.storage.memory.standalone_stores import GraphEdgeView
+from kanonrag.storage.memory.standalone_stores import (
+    GraphEdgeView,
+    create_standalone_storage_bundle,
+)
 from kanonrag.storage.neo4j.graph_store import Neo4jGraphStore
 from kanonrag.storage.ports.interfaces import FORCE_PRIMARY_READ_VAR
 from kanonrag.storage.postgres.partition_manager import PostgresPartitionManager
@@ -1131,3 +1141,721 @@ async def test_production_postgres_neo4j_redis_cdc_and_minio_drivers_with_fakes(
         _stop_soon(),
     )
     await rt.close()
+
+
+@pytest.mark.asyncio
+async def test_submit_document_metadata_update_and_supersede_single_post_lock_scn_anchor() -> None:
+    """Verify outbox SCN / LSN anchor is acquired AFTER FOR UPDATE entity locks and BEFORE any CDC event."""
+    now = datetime.now(UTC)
+    doc_sha = "d" * 64
+
+    class _StatefulOutboxPgConn:
+        def __init__(self) -> None:
+            self.scn_seq = 100
+            self.ops_log: list[str] = []
+            self.outbox_rows: list[tuple[int, int, str, str]] = []
+            self.docs: dict[str, dict[str, Any]] = {
+                "doc_meta_1": {
+                    "doc_id": "doc_meta_1",
+                    "doc_title": "原始尽调报告",
+                    "masked_doc_title": "脱敏标题A",
+                    "doc_no": None,
+                    "doc_category": "REPORT",
+                    "provenance_type": "REPORT_ORIGINAL",
+                    "visibility_tier": "PUBLIC_FULL",
+                    "org_code": "ORG_A",
+                    "acl_roles": ["ROLE_PUBLIC"],
+                    "ocr_confidence": 0.99,
+                    "ingest_status": "INDEXED",
+                    "publish_date": date(2026, 1, 10),
+                    "valid_from": date(2026, 1, 10),
+                    "valid_to": None,
+                    "content_uri": "mem://meta1",
+                    "content_sha256": doc_sha,
+                    "ingested_at": now,
+                    "invalidated_at": None,
+                },
+                "doc_meta_2": {
+                    "doc_id": "doc_meta_2",
+                    "doc_title": "新版尽调报告",
+                    "masked_doc_title": "脱敏标题B",
+                    "doc_no": "报发〔2026〕2号",
+                    "doc_category": "REPORT",
+                    "provenance_type": "REPORT_ORIGINAL",
+                    "visibility_tier": "STRICT_ISOLATED",
+                    "org_code": "ORG_SEC",
+                    "acl_roles": ["ROLE_SEC"],
+                    "ocr_confidence": 0.99,
+                    "ingest_status": "INDEXED",
+                    "publish_date": date(2026, 6, 1),
+                    "valid_from": date(2026, 6, 1),
+                    "valid_to": None,
+                    "content_uri": "mem://meta2",
+                    "content_sha256": "e" * 64,
+                    "ingested_at": now,
+                    "invalidated_at": None,
+                },
+            }
+            self.chunks: dict[str, dict[str, Any]] = {
+                "chk_meta_active": {
+                    "chunk_id": "chk_meta_active",
+                    "doc_id": "doc_meta_1",
+                    "parent_chunk_id": None,
+                    "prev_chunk_id": None,
+                    "chunk_type": "CLAUSE_BODY",
+                    "page_no": 1,
+                    "section_path": "担保条款",
+                    "raw_text": "甲公司为乙公司提供担保。",
+                    "contextualized_text": "甲公司为乙公司提供担保。",
+                    "table_coord_meta": None,
+                    "tsv_tokens": "'担保':1",
+                    "doc_category": "REPORT",
+                    "org_code": "ORG_A",
+                    "visibility_tier": "PUBLIC_FULL",
+                    "acl_roles": ["ROLE_PUBLIC"],
+                    "is_active": True,
+                    "valid_from": date(2026, 1, 10),
+                    "valid_to": None,
+                    "ver_tli": 1,
+                    "ver_lsn": "0/1",
+                    "ver_seq": 1,
+                },
+                "chk_meta_inactive": {
+                    "chunk_id": "chk_meta_inactive",
+                    "doc_id": "doc_meta_1",
+                    "parent_chunk_id": None,
+                    "prev_chunk_id": None,
+                    "chunk_type": "CLAUSE_BODY",
+                    "page_no": 2,
+                    "section_path": "旧附录",
+                    "raw_text": "历史失效切片",
+                    "contextualized_text": "历史失效切片",
+                    "table_coord_meta": None,
+                    "tsv_tokens": "'历史':1",
+                    "doc_category": "REPORT",
+                    "org_code": "ORG_A",
+                    "visibility_tier": "PUBLIC_FULL",
+                    "acl_roles": ["ROLE_PUBLIC"],
+                    "is_active": False,
+                    "valid_from": date(2026, 1, 10),
+                    "valid_to": None,
+                    "ver_tli": 1,
+                    "ver_lsn": "0/1",
+                    "ver_seq": 2,
+                },
+            }
+            self.entities: dict[str, dict[str, Any]] = {
+                "ent_meta_subj": {
+                    "entity_id": "ent_meta_subj",
+                    "entity_type": "Company",
+                    "canonical_name": "锚定甲公司",
+                    "normalized_aliases": [],
+                    "cert_no_hmac": "1" * 64,
+                    "cert_no_cipher": b"\x01" * 32,
+                    "cert_no_masked": "913100********0001",
+                    "risk_status": "正常",
+                    "entity_status": "VERIFIED",
+                    "merged_into_id": None,
+                    "ver_tli": 1,
+                    "ver_lsn": "0/1",
+                    "ver_seq": 1,
+                    "created_at": now,
+                    "updated_at": now,
+                },
+                "ent_meta_obj": {
+                    "entity_id": "ent_meta_obj",
+                    "entity_type": "Company",
+                    "canonical_name": "锚定临时乙公司",
+                    "normalized_aliases": [],
+                    "cert_no_hmac": None,
+                    "cert_no_cipher": None,
+                    "cert_no_masked": None,
+                    "risk_status": "正常",
+                    "entity_status": "PROVISIONAL",
+                    "merged_into_id": None,
+                    "ver_tli": 1,
+                    "ver_lsn": "0/1",
+                    "ver_seq": 1,
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            }
+            self.facts: dict[str, dict[str, Any]] = {
+                "fct_meta_1": {
+                    "fact_id": "fct_meta_1",
+                    "subj_entity_id": "ent_meta_subj",
+                    "obj_entity_id": "ent_meta_obj",
+                    "rel_type": "GUARANTEES",
+                    "rel_sub_type": "一般保证",
+                    "external_biz_key": "META-G1",
+                    "exclusivity_mode": "NONE",
+                    "rel_props": "{}",
+                    "source_channel": "DOC_EXTRACT",
+                    "authority_rank": 50,
+                    "source_chunk_ids": ["chk_meta_active"],
+                    "verbatim_quote": "甲公司为乙公司提供担保",
+                    "table_cell_ref": None,
+                    "confidence": 0.95,
+                    "report_publish_date": date(2026, 1, 10),
+                    "valid_from": date(2026, 1, 10),
+                    "valid_to": None,
+                    "is_masked": False,
+                    "effective_visibility_tier": "PUBLIC_FULL",
+                    "owner_org_codes": ["ORG_A"],
+                    "effective_acl_roles": ["ROLE_PUBLIC"],
+                    "ver_tli": 1,
+                    "ver_lsn": "0/1",
+                    "ver_seq": 1,
+                    "ingested_at": now,
+                    "invalidated_at": None,
+                }
+            }
+
+        @asynccontextmanager
+        async def transaction(self, **_kwargs: Any):
+            yield
+
+        async def execute(self, sql: str, *args: Any) -> str:
+            if "INSERT INTO kb_outbox_events" in sql:
+                scn, seq, rkey, etype, _payload = args
+                self.ops_log.append(f"OUTBOX_EMIT:{scn}:{seq}:{etype}")
+                self.outbox_rows.append((int(scn), int(seq), str(rkey), str(etype)))
+            elif "INSERT INTO kb_documents" in sql:
+                did = args[0]
+                self.docs[did] = {
+                    "doc_id": did,
+                    "doc_title": args[1],
+                    "masked_doc_title": args[2],
+                    "doc_no": args[3],
+                    "doc_category": args[4],
+                    "provenance_type": args[5],
+                    "visibility_tier": args[6],
+                    "org_code": args[7],
+                    "acl_roles": list(args[8] or []),
+                    "ocr_confidence": float(args[9]),
+                    "ingest_status": args[10],
+                    "publish_date": args[11],
+                    "valid_from": args[12],
+                    "valid_to": args[13],
+                    "content_uri": args[14],
+                    "content_sha256": args[15],
+                    "ingested_at": args[16],
+                    "invalidated_at": args[17],
+                }
+            elif "INSERT INTO kb_chunks" in sql:
+                cid = args[0]
+                self.chunks[cid] = {
+                    "chunk_id": cid,
+                    "doc_id": args[1],
+                    "parent_chunk_id": args[2],
+                    "prev_chunk_id": args[3],
+                    "chunk_type": args[4],
+                    "page_no": int(args[5]),
+                    "section_path": args[6],
+                    "raw_text": args[7],
+                    "contextualized_text": args[8],
+                    "table_coord_meta": args[9],
+                    "tsv_tokens": "'担保':1",
+                    "doc_category": args[11],
+                    "org_code": args[12],
+                    "visibility_tier": args[13],
+                    "acl_roles": list(args[14] or []),
+                    "is_active": bool(args[15]),
+                    "valid_from": args[16],
+                    "valid_to": args[17],
+                    "ver_tli": int(args[18]),
+                    "ver_lsn": str(args[19]),
+                    "ver_seq": int(args[20]),
+                }
+            elif "INSERT INTO kb_entities" in sql:
+                eid = args[0]
+                self.entities[eid] = {
+                    "entity_id": eid,
+                    "entity_type": args[1],
+                    "canonical_name": args[2],
+                    "normalized_aliases": list(args[3] or []),
+                    "cert_no_hmac": args[4],
+                    "cert_no_cipher": args[5],
+                    "cert_no_masked": args[6],
+                    "risk_status": args[7],
+                    "entity_status": args[8],
+                    "merged_into_id": args[9],
+                    "ver_tli": int(args[10]),
+                    "ver_lsn": str(args[11]),
+                    "ver_seq": int(args[12]),
+                    "created_at": args[13],
+                    "updated_at": args[14],
+                }
+            elif "INSERT INTO kb_canonical_facts" in sql:
+                fid = args[0]
+                self.facts[fid] = {
+                    "fact_id": fid,
+                    "subj_entity_id": args[1],
+                    "obj_entity_id": args[2],
+                    "rel_type": args[3],
+                    "rel_sub_type": args[4],
+                    "external_biz_key": args[5],
+                    "exclusivity_mode": args[6],
+                    "rel_props": args[7],
+                    "source_channel": args[8],
+                    "authority_rank": int(args[9]),
+                    "source_chunk_ids": list(args[10] or []),
+                    "verbatim_quote": args[11],
+                    "table_cell_ref": args[12],
+                    "confidence": float(args[13]),
+                    "report_publish_date": args[14],
+                    "valid_from": args[15],
+                    "valid_to": args[16],
+                    "is_masked": bool(args[17]),
+                    "effective_visibility_tier": args[18],
+                    "owner_org_codes": list(args[19] or []),
+                    "effective_acl_roles": list(args[20] or []),
+                    "ver_tli": int(args[21]),
+                    "ver_lsn": str(args[22]),
+                    "ver_seq": int(args[23]),
+                    "ingested_at": args[24],
+                    "invalidated_at": args[25],
+                }
+            return "OK"
+
+        async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+            if "nextval('seq_kb_outbox_scn')" in sql:
+                self.scn_seq += 1
+                self.ops_log.append(f"NEXTVAL_SCN:{self.scn_seq}")
+                return {"scn": self.scn_seq}
+            if "FROM kb_idempotency_keys" in sql and "SELECT" in sql:
+                return None
+            if "INSERT INTO kb_idempotency_keys" in sql:
+                return {
+                    "created_date": date.today(),
+                    "idempotency_key": args[0],
+                    "request_sha256": args[1],
+                    "lock_status": "IN_PROGRESS",
+                    "locked_until": args[2],
+                    "http_status": None,
+                    "response_json": None,
+                    "created_at": args[3],
+                }
+            if "FROM kb_documents WHERE doc_id" in sql:
+                return self.docs.get(args[0])
+            if "FROM kb_entities WHERE entity_id = $1" in sql:
+                return self.entities.get(args[0])
+            if "FROM kb_canonical_facts" in sql and "LIMIT 1" in sql:
+                fid = args[0]
+                return self.facts.get(fid)
+            return None
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            if "FROM kb_ontology_schemas" in sql:
+                return [
+                    {
+                        "ontology_version": r.ontology_version,
+                        "rel_type": r.rel_type,
+                        "allowed_subj_types": list(r.allowed_subj_types),
+                        "allowed_obj_types": list(r.allowed_obj_types),
+                        "exclusivity_policy": r.exclusivity_policy,
+                        "ppr_edge_weight": r.ppr_edge_weight,
+                        "extract_json_schema": json.dumps(r.extract_json_schema),
+                        "nli_hypothesis_tpl": r.nli_hypothesis_tpl,
+                        "is_active": r.is_active,
+                    }
+                    for r in DEFAULT_ONTOLOGY_RULES
+                ]
+            if "FROM kb_entities" in sql and "FOR UPDATE" in sql:
+                ids = sorted(args[0])
+                self.ops_log.append(f"LOCK_ENTITIES:{','.join(ids)}")
+                return [self.entities[eid] for eid in ids if eid in self.entities]
+            if "FROM kb_chunks WHERE doc_id = $1" in sql:
+                active_only = "is_active = TRUE" in sql
+                return [
+                    c
+                    for c in self.chunks.values()
+                    if c["doc_id"] == args[0] and (not active_only or c["is_active"])
+                ]
+            if "FROM kb_chunks WHERE chunk_id = ANY" in sql:
+                return [self.chunks[cid] for cid in args[0] if cid in self.chunks]
+            if "FROM kb_canonical_facts" in sql and "source_chunk_ids &&" in sql:
+                cset = set(args[0])
+                return [
+                    f
+                    for f in self.facts.values()
+                    if f["valid_to"] is None and bool(cset.intersection(f["source_chunk_ids"]))
+                ]
+            if "FROM kb_canonical_facts" in sql and "subj_entity_id = $1 OR obj_entity_id = $1" in sql:
+                eid = args[0]
+                return [
+                    f
+                    for f in self.facts.values()
+                    if f["subj_entity_id"] == eid or f["obj_entity_id"] == eid
+                ]
+            return []
+
+    class _StatefulOutboxPool:
+        def __init__(self, conn: _StatefulOutboxPgConn) -> None:
+            self.conn = conn
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield self.conn
+
+    conn = _StatefulOutboxPgConn()
+    pool = _StatefulOutboxPool(conn)
+    cfg = KanonSettings(runtime_mode="production", cdc_capture_mode="outbox")
+    pg_store = PostgresRelationalStore(pool, cdc_mode="outbox")  # type: ignore[arg-type]
+    mem_bundle = create_standalone_storage_bundle()
+    mod_1a = Mod1ATransactionService(cfg, pg_store, mem_bundle.cache, mem_bundle.bus)
+
+    # 1. Metadata-only update on already INDEXED document with identical SHA-256
+    upd_payload = {
+        "doc_id": "doc_meta_1",
+        "doc_title": "升级密级后的尽调报告",
+        "masked_doc_title": "绝密报告脱敏名",
+        "doc_no": None,
+        "doc_category": "AUDIT",
+        "provenance_type": "REPORT_ORIGINAL",
+        "visibility_tier": "STRICT_ISOLATED",
+        "org_code": "ORG_SEC",
+        "acl_roles": ["ROLE_SEC"],
+        "publish_date": "2026-01-10",
+        "valid_from": "2026-01-10",
+        "valid_to": None,
+        "content_uri": "mem://meta1",
+        "content_sha256": doc_sha,
+    }
+    ctx_upd = WriteRequestContext(
+        trace_id="trc_meta_upd",
+        endpoint="/v1/ingestion/documents",
+        caller_id="ingestor",
+        org_code="ORG_SEC",
+        access_roles=["ROLE_SEC"],
+        idempotency_key="idem-meta-upd-1",
+        request_sha256=hashlib.sha256(json.dumps(upd_payload, sort_keys=True).encode()).hexdigest(),
+        recv_epoch_ms=1000,
+        deadline_epoch_ms=9999999999999,
+    )
+    code, resp = await mod_1a.submit_document(ctx_upd, upd_payload)
+    assert code == 200
+    assert resp["ingest_status"] == "INDEXED"
+
+    # LOCK_ENTITIES + post-lock NEXTVAL_SCN must precede every OUTBOX_EMIT, and all events share ONE commit_scn!
+    lock_idx = next(i for i, op in enumerate(conn.ops_log) if op.startswith("LOCK_ENTITIES:"))
+    first_emit_idx = next(i for i, op in enumerate(conn.ops_log) if op.startswith("OUTBOX_EMIT:"))
+    assert lock_idx < first_emit_idx
+    assert len({scn for scn, _, _, _ in conn.outbox_rows}) == 1
+    post_lock_scn = conn.outbox_rows[0][0]
+    assert [seq for _, seq, _, _ in conn.outbox_rows] == [1, 2, 3]
+    assert [etype for _, _, _, etype in conn.outbox_rows] == [
+        "CHUNK_UPSERT",
+        "FACT_UPSERT",
+        "ENTITY_UPSERT",
+    ]
+    comp_commit = decode_lsn_hex(resp["commit_lsn"])
+    assert comp_commit.ver_lsn_int == post_lock_scn and comp_commit.ver_seq == 3
+    assert conn.chunks["chk_meta_inactive"]["visibility_tier"] == "STRICT_ISOLATED"
+
+    # 2. Governance supersede in outbox mode: single ascending lock pass + single commit_scn across all CDC events
+    conn.ops_log.clear()
+    conn.outbox_rows.clear()
+    sup_payload = {
+        "old_doc_id": "doc_meta_1",
+        "new_doc_id": "doc_meta_2",
+        "effective_end_date": "2026-06-01",
+        "operator_id": "gov_1",
+        "reason": "制度换版",
+    }
+    ctx_sup = WriteRequestContext(
+        trace_id="trc_sup_anchor",
+        endpoint="/v1/governance/versions:supersede",
+        caller_id="gov",
+        org_code="ORG_SEC",
+        access_roles=["ROLE_KG_GOVERNOR"],
+        idempotency_key="idem-sup-anchor-1",
+        request_sha256=hashlib.sha256(json.dumps(sup_payload, sort_keys=True).encode()).hexdigest(),
+        recv_epoch_ms=1000,
+        deadline_epoch_ms=9999999999999,
+    )
+    s_code, s_resp = await mod_1a.supersede_document_version(ctx_sup, sup_payload)
+    assert s_code == 200
+    lock_ops = [op for op in conn.ops_log if op.startswith("LOCK_ENTITIES:")]
+    assert len(lock_ops) == 1
+    assert conn.ops_log.index(lock_ops[0]) < next(
+        i for i, op in enumerate(conn.ops_log) if op.startswith("OUTBOX_EMIT:")
+    )
+    assert len({scn for scn, _, _, _ in conn.outbox_rows}) == 1
+    assert decode_lsn_hex(s_resp["commit_lsn"]).ver_lsn_int == conn.outbox_rows[0][0]
+
+    # 3. Re-upload chunk replacement in commit_internal_ingestion_batch: single post-lock commit_scn
+    conn.docs["doc_meta_2"]["valid_to"] = None
+    conn.chunks["chk_rep_old"] = {
+        **conn.chunks["chk_meta_active"],
+        "chunk_id": "chk_rep_old",
+        "doc_id": "doc_meta_2",
+        "is_active": True,
+    }
+    conn.facts["fct_rep_old"] = {
+        **conn.facts["fct_meta_1"],
+        "fact_id": "fct_rep_old",
+        "source_chunk_ids": ["chk_rep_old"],
+        "valid_to": None,
+        "invalidated_at": None,
+    }
+    conn.ops_log.clear()
+    conn.outbox_rows.clear()
+    new_chunk = ChunkRecord(
+        chunk_id="chk_rep_new",
+        doc_id="doc_meta_2",
+        parent_chunk_id=None,
+        prev_chunk_id=None,
+        chunk_type="CLAUSE_BODY",
+        page_no=1,
+        section_path="新章节",
+        raw_text="新正文",
+        contextualized_text="新正文",
+        table_coord_meta=None,
+        tsv_tokens=["新正文"],
+        doc_category="REPORT",
+        org_code="ORG_SEC",
+        visibility_tier="STRICT_ISOLATED",
+        acl_roles=["ROLE_SEC"],
+        is_active=True,
+        valid_from=date(2026, 6, 1),
+        valid_to=None,
+        ver_tli=1,
+        ver_lsn="0/1",
+        ver_seq=1,
+    )
+    c_lsn = await mod_1a.commit_internal_ingestion_batch(
+        InternalIngestionCommitBatch(doc_id="doc_meta_2", chunks=[new_chunk])
+    )
+    assert len({scn for scn, _, _, _ in conn.outbox_rows}) == 1
+    assert decode_lsn_hex(c_lsn).ver_lsn_int == conn.outbox_rows[0][0]
+
+
+@pytest.mark.asyncio
+async def test_standalone_http_submit_document_auto_builds_leiden_communities_and_enforces_visibility() -> None:
+    """Verify standalone HTTP document submission populates kb_topic_communities without manual sync_once(run_leiden=True)."""
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    app = create_app(runtime=rt)
+
+    leiden_calls: list[str] = []
+    orig_recompute = rt.community_builder.recompute_leiden_for_category
+
+    async def _spy_recompute(doc_category: str, lsn_hex: str | None = None):
+        leiden_calls.append(doc_category)
+        return await orig_recompute(doc_category, lsn_hex=lsn_hex)
+
+    rt.community_builder.recompute_leiden_for_category = _spy_recompute  # type: ignore[method-assign]
+
+    org_a_headers = {
+        "X-Caller-Id": "caller-a",
+        "X-Org-Code": "ORG_A",
+        "X-Access-Roles": "ROLE_ANALYST,ROLE_AUDIT_SEC",
+    }
+    org_b_headers = {
+        "X-Caller-Id": "caller-b",
+        "X-Org-Code": "ORG_B",
+        "X-Access-Roles": "ROLE_ANALYST",
+    }
+
+    pol_bytes = (
+        "第一章 供应链保理授信规范\n\n"
+        "第一条 核心企业应收账款池融资应当核验中登网质押登记编号与贸易背景发票。\n\n"
+        "第二条 跨区域保理额度审批须执行双人穿透核查。\n"
+    ).encode()
+    pol_sha = hashlib.sha256(pol_bytes).hexdigest()
+    pol_uri = await rt.storage.objects.put_object("kb-raw-docs", "raw/pol_auto.md", pol_bytes)
+
+    aud_bytes = (
+        "# 专项绝密稽核底稿\n\n"
+        "## 一、违规资金回流核查\n\n"
+        "截至2026年8月，暗影壳贸易有限公司为天穹控股有限公司提供连带责任保证担保9000万元，2026年2月1日生效。\n"
+    ).encode()
+    aud_sha = hashlib.sha256(aud_bytes).hexdigest()
+    aud_uri = await rt.storage.objects.put_object("kb-raw-docs", "raw/aud_auto.md", aud_bytes)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://standalone"
+    ) as client:
+        # 1. Structured batch write has parsed_docs == [] -> Leiden NOT triggered unnecessarily
+        r_batch = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers={**org_a_headers, "Idempotency-Key": "idem-auto-leiden-b1"},
+            json={
+                "batch_source": "AUTO_TEST",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [
+                    {"entity_id": "ent_auto_1", "entity_type": "Company", "canonical_name": "保理甲方有限公司"},
+                    {"entity_id": "ent_auto_2", "entity_type": "Company", "canonical_name": "保理乙方有限公司"},
+                ],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_auto_1",
+                        "obj_entity_id": "ent_auto_2",
+                        "rel_type": "GUARANTEES",
+                        "valid_from": "2026-01-01",
+                    }
+                ],
+            },
+        )
+        assert r_batch.status_code == 200
+        assert leiden_calls == []
+
+        # 2. Submit PUBLIC_FULL POLICY document via HTTP -> Leiden auto-runs for "POLICY"
+        r_pol = await client.post(
+            "/v1/ingestion/documents",
+            headers={**org_a_headers, "Idempotency-Key": "idem-auto-leiden-d1"},
+            json={
+                "doc_id": "doc_pol_auto_01",
+                "doc_title": "供应链保理授信审查管理办法",
+                "masked_doc_title": "保理制度",
+                "doc_no": "保发〔2026〕8号",
+                "doc_category": "POLICY",
+                "provenance_type": "POLICY_ORIGINAL",
+                "visibility_tier": "PUBLIC_FULL",
+                "org_code": "ORG_A",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-03-01",
+                "valid_from": "2026-03-01",
+                "content_uri": pol_uri,
+                "content_sha256": pol_sha,
+            },
+        )
+        assert r_pol.status_code == 202
+        assert leiden_calls == ["POLICY"]
+        pol_comms = await rt.storage.relational.list_active_communities(doc_category="POLICY")
+        assert any(c.community_level == 1 for c in pol_comms)
+        assert any(c.community_level == 2 for c in pol_comms)
+
+        # 3. Immediately query `/v1/query/documents:hybrid` without manual sync_once -> matched_communities populated!
+        r_hyb_pol = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=org_b_headers,
+            json={
+                "query": "供应链保理应收账款质押登记核验",
+                "doc_categories": ["POLICY"],
+                "include_topic_communities": True,
+            },
+        )
+        assert r_hyb_pol.status_code == 200
+        assert len(r_hyb_pol.json()["matched_communities"]) >= 1
+        assert len(r_hyb_pol.json()["chunks"]) >= 1
+
+        # 4. Submit STRICT_ISOLATED AUDIT document -> Leiden auto-runs for "AUDIT", but unauthorized ORG_B cannot see its community!
+        r_aud = await client.post(
+            "/v1/ingestion/documents",
+            headers={**org_a_headers, "Idempotency-Key": "idem-auto-leiden-d2"},
+            json={
+                "doc_id": "doc_aud_auto_01",
+                "doc_title": "专项绝密稽核底稿",
+                "masked_doc_title": "稽核归档",
+                "doc_no": None,
+                "doc_category": "AUDIT",
+                "provenance_type": "AUDIT_ARCHIVE",
+                "visibility_tier": "STRICT_ISOLATED",
+                "org_code": "ORG_A",
+                "acl_roles": ["ROLE_AUDIT_SEC"],
+                "publish_date": "2026-08-01",
+                "valid_from": "2026-08-01",
+                "content_uri": aud_uri,
+                "content_sha256": aud_sha,
+            },
+        )
+        assert r_aud.status_code == 202
+        assert leiden_calls == ["POLICY", "AUDIT"]
+
+        r_hyb_unauth = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=org_b_headers,
+            json={
+                "query": "暗影壳贸易有限公司违规资金回流核查",
+                "include_topic_communities": True,
+            },
+        )
+        assert r_hyb_unauth.status_code == 200
+        assert r_hyb_unauth.json()["matched_communities"] == []
+        assert all(c["doc_id"] != "doc_aud_auto_01" for c in r_hyb_unauth.json()["chunks"])
+
+        r_hyb_unauth_aud = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=org_b_headers,
+            json={
+                "query": "暗影壳贸易有限公司违规资金回流核查",
+                "doc_categories": ["AUDIT"],
+                "include_topic_communities": True,
+            },
+        )
+        assert r_hyb_unauth_aud.status_code == 200
+        assert r_hyb_unauth_aud.json()["matched_communities"] == []
+        assert r_hyb_unauth_aud.json()["chunks"] == []
+
+        r_hyb_auth = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=org_a_headers,
+            json={
+                "query": "暗影壳贸易有限公司违规资金回流核查",
+                "doc_categories": ["AUDIT"],
+                "include_topic_communities": True,
+            },
+        )
+        assert r_hyb_auth.status_code == 200
+        assert len(r_hyb_auth.json()["matched_communities"]) >= 1
+        assert len(r_hyb_auth.json()["chunks"]) >= 1
+
+        # 5. Metadata-only re-submit of doc_pol_auto_01 upgrading visibility to STRICT_ISOLATED locks & updates all views cleanly
+        r_pol_meta = await client.post(
+            "/v1/ingestion/documents",
+            headers={**org_a_headers, "Idempotency-Key": "idem-auto-leiden-d1-meta"},
+            json={
+                "doc_id": "doc_pol_auto_01",
+                "doc_title": "供应链保理授信审查管理办法（内控绝密版）",
+                "masked_doc_title": "保理内控制度",
+                "doc_no": "保发〔2026〕8号",
+                "doc_category": "POLICY",
+                "provenance_type": "POLICY_ORIGINAL",
+                "visibility_tier": "STRICT_ISOLATED",
+                "org_code": "ORG_A",
+                "acl_roles": ["ROLE_AUDIT_SEC"],
+                "publish_date": "2026-03-01",
+                "valid_from": "2026-03-01",
+                "content_uri": pol_uri,
+                "content_sha256": pol_sha,
+            },
+        )
+        assert r_pol_meta.status_code == 200
+        assert r_pol_meta.json()["ingest_status"] == "INDEXED"
+
+        r_hyb_after_lockdown = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=org_b_headers,
+            json={
+                "query": "供应链保理应收账款质押登记核验",
+                "doc_categories": ["POLICY"],
+                "include_topic_communities": True,
+            },
+        )
+        assert r_hyb_after_lockdown.status_code == 200
+        assert r_hyb_after_lockdown.json()["matched_communities"] == []
+        assert r_hyb_after_lockdown.json()["chunks"] == []
+
+
+def test_repository_hygiene_apache2_license_and_dockerfile_packaging() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+
+    license_text = (repo_root / "LICENSE").read_text(encoding="utf-8")
+    assert "Apache License" in license_text
+    assert "Version 2.0, January 2004" in license_text
+    assert "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" in license_text
+    assert "END OF TERMS AND CONDITIONS" in license_text
+    assert len(license_text.splitlines()) >= 200
+
+    dockerfile_text = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM python:3.11-slim-bookworm AS builder" in dockerfile_text
+    assert "FROM python:3.11-slim-bookworm AS runtime" in dockerfile_text
+    assert "uv sync --frozen" in dockerfile_text
+    assert "USER kanon" in dockerfile_text
+    assert "EXPOSE 8000" in dockerfile_text
+
+    gitignore_text = (repo_root / ".gitignore").read_text(encoding="utf-8")
+    assert ".Codex-goal" not in gitignore_text
+    assert not (repo_root / ".Codex-goal.md").exists()

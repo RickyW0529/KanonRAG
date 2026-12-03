@@ -80,6 +80,28 @@ uv run kanonrag serve --mode production --gateway-role write --host 0.0.0.0 --po
 uv run kanonrag worker --mode production
 ```
 
+### 3.3 构建容器镜像与容器化运行
+
+仓库根目录提供了基于 Python 3.11 与 `uv` 的多阶段 [Dockerfile](../Dockerfile)，以只读虚拟环境与非 `root` 用户（`kanon`）打包生产运行时镜像：
+
+```bash
+# 构建应用镜像
+docker build -t kanonrag:0.1.0 .
+
+# 单机零依赖模式容器验证
+docker run --rm -p 8000:8000 kanonrag:0.1.0
+
+# 生产模式下分别启动只读网关、写入网关与后台同步 Worker
+docker run -d --name kanonrag-gw-read --env-file .env -p 8001:8001 \
+  kanonrag:0.1.0 kanonrag serve --mode production --gateway-role read --host 0.0.0.0 --port 8001
+
+docker run -d --name kanonrag-gw-write --env-file .env -p 8002:8002 \
+  kanonrag:0.1.0 kanonrag serve --mode production --gateway-role write --host 0.0.0.0 --port 8002
+
+docker run -d --name kanonrag-worker --env-file .env \
+  kanonrag:0.1.0 kanonrag worker --mode production
+```
+
 ---
 
 ## 4. 国产信创环境等效映射

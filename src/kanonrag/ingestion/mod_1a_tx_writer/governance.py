@@ -24,6 +24,7 @@ from kanonrag.core.domain.errors import ErrorCode, KanonError
 from kanonrag.core.domain.models import (
     CdcEventEnvelope,
     ChunkRecord,
+    DocumentRecord,
     EntityRecord,
     FactRecord,
     OntologySchemaRule,
@@ -129,39 +130,15 @@ async def execute_supersede_in_tx(
                 message=f"new_doc_id {new_doc_id!r} does not exist",
             )
 
-    # 1. Close old document
-    old_doc.valid_to = effective_end_date
-    old_doc.invalidated_at = tx_now
-    await tx.upsert_document(old_doc)
-    seq_doc = op_counter.next_seq()
-    tli, lsn_str, _, lsn_hex = tx.allocate_lsn(seq_doc)
-    await tx.emit_cdc_event(
-        CdcEventEnvelope(
-            event_id=f"evt_{lsn_hex}",
-            event_type=CdcEventType.DOC_UPSERT.value,
-            routing_key=old_doc.doc_id,
-            ver_tli=tli,
-            ver_lsn=lsn_str,
-            ver_seq=seq_doc,
-            lsn_hex=lsn_hex,
-            force_idempotent_overwrite=False,
-            emitted_at_ms=int(time.time() * 1000),
-            payload={"doc_id": old_doc.doc_id, "valid_to": effective_end_date.isoformat()},
-        )
-    )
-
-    # 2. Deactivate active chunks under old_doc
+    # Pre-scan chunks & affected facts and lock all involved entities in ascending order
+    # BEFORE allocating LSNs or emitting any CDC events (single post-lock SCN/LSN anchor).
     active_chunks = await tx.list_chunks_by_doc(old_doc_id, active_only=True)
-    dead_chunk_ids: list[str] = []
-    for chk in active_chunks:
-        chk.is_active = False
-        chk.valid_to = effective_end_date
-        env_chk = build_chunk_cdc_envelope(tx, op_counter, chk, deactivate=True)
-        await tx.upsert_chunk(chk)
-        await tx.emit_cdc_event(env_chk)
-        dead_chunk_ids.append(chk.chunk_id)
+    dead_chunk_ids = [chk.chunk_id for chk in active_chunks]
+    affected_facts = await tx.list_active_facts_referencing_chunks(dead_chunk_ids)
 
-    # 3. Create SUPERSEDES fact if new_doc_id is supplied
+    old_ent_id: str | None = None
+    new_ent_id: str | None = None
+    created_doc_ents: list[tuple[str, DocumentRecord]] = []
     if new_doc is not None:
         old_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=old_doc.doc_id)
         new_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=new_doc.doc_id)
@@ -188,16 +165,58 @@ async def execute_supersede_in_tx(
                     created_at=tx_now,
                     updated_at=tx_now,
                 )
-                env_ent = build_entity_cdc_envelope(
-                    tx,
-                    op_counter,
-                    ent,
-                    (doc_obj.visibility_tier, [doc_obj.org_code], list(doc_obj.acl_roles)),
-                )
                 await tx.upsert_entity(ent)
-                await tx.emit_cdc_event(env_ent)
+                created_doc_ents.append((eid, doc_obj))
 
-        locked_docs = await tx.lock_entities_ascending([old_ent_id, new_ent_id])
+    lock_eids: set[str] = {
+        f.subj_entity_id for f in affected_facts
+    } | {f.obj_entity_id for f in affected_facts}
+    if old_ent_id is not None and new_ent_id is not None:
+        lock_eids.update((old_ent_id, new_ent_id))
+    locked_ents = await tx.lock_entities_ascending(sorted(lock_eids))
+
+    # 1. Close old document
+    old_doc.valid_to = effective_end_date
+    old_doc.invalidated_at = tx_now
+    await tx.upsert_document(old_doc)
+    seq_doc = op_counter.next_seq()
+    tli, lsn_str, _, lsn_hex = tx.allocate_lsn(seq_doc)
+    await tx.emit_cdc_event(
+        CdcEventEnvelope(
+            event_id=f"evt_{lsn_hex}",
+            event_type=CdcEventType.DOC_UPSERT.value,
+            routing_key=old_doc.doc_id,
+            ver_tli=tli,
+            ver_lsn=lsn_str,
+            ver_seq=seq_doc,
+            lsn_hex=lsn_hex,
+            force_idempotent_overwrite=False,
+            emitted_at_ms=int(time.time() * 1000),
+            payload={"doc_id": old_doc.doc_id, "valid_to": effective_end_date.isoformat()},
+        )
+    )
+
+    # 2. Deactivate active chunks under old_doc
+    for chk in active_chunks:
+        chk.is_active = False
+        chk.valid_to = effective_end_date
+        env_chk = build_chunk_cdc_envelope(tx, op_counter, chk, deactivate=True)
+        await tx.upsert_chunk(chk)
+        await tx.emit_cdc_event(env_chk)
+
+    # 3. Create SUPERSEDES fact if new_doc_id is supplied
+    if new_doc is not None and old_ent_id is not None and new_ent_id is not None:
+        for eid, doc_obj in created_doc_ents:
+            ent_locked = locked_ents[eid]
+            env_ent = build_entity_cdc_envelope(
+                tx,
+                op_counter,
+                ent_locked,
+                (doc_obj.visibility_tier, [doc_obj.org_code], list(doc_obj.acl_roles)),
+            )
+            await tx.upsert_entity(ent_locked)
+            await tx.emit_cdc_event(env_ent)
+
         await apply_bitemporal_facts_in_tx(
             tx,
             op_counter,
@@ -215,7 +234,7 @@ async def execute_supersede_in_tx(
                     base_acl_roles=list(new_doc.acl_roles),
                 )
             ],
-            locked_docs,
+            locked_ents,
             ontology_rules,
             tx_now,
         )
@@ -224,10 +243,7 @@ async def execute_supersede_in_tx(
     closed_orphan_cnt = 0
     recomputed_vis_cnt = 0
     dead_set = set(dead_chunk_ids)
-    affected_facts = await tx.list_active_facts_referencing_chunks(dead_chunk_ids)
     if affected_facts:
-        eids = sorted({f.subj_entity_id for f in affected_facts} | {f.obj_entity_id for f in affected_facts})
-        locked_ents = await tx.lock_entities_ascending(eids)
         for f in affected_facts:
             surviving_cids = [cid for cid in f.source_chunk_ids if cid not in dead_set]
             surviving_map = await tx.get_chunks_by_ids(surviving_cids)

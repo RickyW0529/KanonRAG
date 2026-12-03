@@ -1759,9 +1759,10 @@ class PostgresRelationalStore:
         for c in all_active:
             if doc_categories and c.doc_category not in doc_categories:
                 continue
-            overlap = len(kw_set.intersection(c.keyword_tags)) + 2 * len(
-                ent_set.intersection(c.core_entity_ids)
+            kw_hits = sum(
+                1 for kw in kw_set if kw in c.keyword_tags or kw in c.community_label
             )
+            overlap = kw_hits + 2 * len(ent_set.intersection(c.core_entity_ids))
             if overlap > 0:
                 scored.append((overlap, c))
         scored.sort(key=lambda x: x[0], reverse=True)
