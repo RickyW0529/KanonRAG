@@ -12,16 +12,19 @@ import unicodedata
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 _INTERNAL_STRIP_RE = re.compile(r"[\s\u3000\-—–－]+")
+_CERT_SEP_ONLY_RE = re.compile(r"^[\s\u3000\-—–－]{1,3}$")
+_HYPHEN_ONLY_RE = re.compile(r"^[\-—–－]+$")
+_ALNUM_RUN_RE = re.compile(r"[0-9A-Za-z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]+")
 # Exact normalized 18-char Unified Social Credit Code or PRC Resident ID
 _EXACT_18_CERT_RE = re.compile(
     r"^([0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10}|\d{17}[\dX])$"
 )
-# Matches 18 ASCII or full-width alphanumeric chars optionally separated by spaces/hyphens
-_SENSITIVE_CERT_CANDIDATE_RE = re.compile(
-    r"(?<![0-9A-Za-z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a])"
-    r"(?:[0-9A-Za-z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a][\s\u3000\-—–－]{0,3}){17}"
-    r"[0-9A-Za-z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]"
-    r"(?![0-9A-Za-z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a])"
+_STRICT_PRC_ID_18_RE = re.compile(
+    r"^\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dX]$"
+)
+# GB 32100-2015: pos 1 dept code in [159ANY], pos 2 org category code is strictly digit [1-9]
+_STRICT_USCC_18_RE = re.compile(
+    r"^[159ANY][1-9]\d{6}[0-9A-HJ-NPQRTUWXY]{10}$"
 )
 
 
@@ -75,19 +78,90 @@ def mask_cert_no(cert_no: str) -> str:
     return "****"
 
 
+def _cert_candidate_quality(norm: str, ws_seps: int) -> int:
+    """Return >0 quality score when `norm` is a valid 18-char cert; higher prefers canonical ID/USCC."""
+    if len(norm) != 18 or not _EXACT_18_CERT_RE.match(norm):
+        return 0
+    if _STRICT_PRC_ID_18_RE.match(norm):
+        return 32 - min(ws_seps, 9)
+    if _STRICT_USCC_18_RE.match(norm):
+        return 30 - min(ws_seps, 9)
+    return 10 - min(ws_seps, 9)
+
+
 def scrub_sensitive_text(text: str) -> str:
     """Mask 18-char ID card / Unified Social Credit Code substrings (including spaces/hyphens/full-width)."""
-    def _replace_if_cert(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        try:
-            norm = normalize_cert_no(raw)
-        except ValueError:
-            return raw
-        if len(norm) == 18 and _EXACT_18_CERT_RE.match(norm):
-            return mask_cert_no(norm)
-        return raw
+    if not text:
+        return text
+    runs: list[tuple[int, int, str]] = [
+        (m.start(), m.end(), unicodedata.normalize("NFKC", m.group(0)).upper())
+        for m in _ALNUM_RUN_RE.finditer(text)
+    ]
+    if not runs:
+        return text
 
-    return _SENSITIVE_CERT_CANDIDATE_RE.sub(_replace_if_cert, text)
+    n = len(runs)
+
+    def _window_from(start_idx: int) -> tuple[int, str, int] | None:
+        # Do not start mid-hyphenated-token (e.g. second piece of `2026-12-04`)
+        if start_idx > 0:
+            prev_sep = text[runs[start_idx - 1][1] : runs[start_idx][0]]
+            if _HYPHEN_ONLY_RE.match(prev_sep):
+                return None
+        acc = ""
+        ws_count = 0
+        for j in range(start_idx, n):
+            if j > start_idx:
+                sep = text[runs[j - 1][1] : runs[j][0]]
+                if not _CERT_SEP_ONLY_RE.match(sep):
+                    return None
+                if any(ch.isspace() or ch == "\u3000" for ch in sep):
+                    ws_count += 1
+            acc += runs[j][2]
+            if len(acc) >= 18:
+                if len(acc) != 18:
+                    return None
+                # Do not slice mid-hyphenated-token (e.g. `1101011990` before `-0307-123X`)
+                if j + 1 < n:
+                    next_sep = text[runs[j][1] : runs[j + 1][0]]
+                    if _HYPHEN_ONLY_RE.match(next_sep):
+                        return None
+                qual = _cert_candidate_quality(acc, ws_count)
+                return (j, acc, qual) if qual > 0 else None
+        return None
+
+    out_parts: list[str] = []
+    cursor_char = 0
+    i = 0
+    while i < n:
+        cand = _window_from(i)
+        if cand is None:
+            i += 1
+            continue
+        end_j, norm_cert, qual = cand
+        # If this window crossed whitespace/runs, check whether an overlapping later run
+        # forms a higher-quality canonical PRC ID / USCC (preventing preceding 8-digit dates from stealing prefix)
+        prefer_later = False
+        for k in range(i + 1, end_j + 1):
+            later = _window_from(k)
+            if later is not None and later[0] > end_j and later[2] > qual:
+                prefer_later = True
+                break
+        if prefer_later:
+            i += 1
+            continue
+
+        span_start = runs[i][0]
+        span_end = runs[end_j][1]
+        out_parts.append(text[cursor_char:span_start])
+        out_parts.append(mask_cert_no(norm_cert))
+        cursor_char = span_end
+        i = end_j + 1
+
+    if cursor_char == 0:
+        return text
+    out_parts.append(text[cursor_char:])
+    return "".join(out_parts)
 
 
 def sign_governance_override_token(

@@ -200,16 +200,19 @@ class VisibilityMaskingGuard:
                         tref_out = sev.get("table_cell_ref")
                         resolved_from_allowed = True
 
-                if not resolved_from_allowed and len(allowed_cids) == len(f.source_chunk_ids):
-                    if not f.source_chunk_ids:
-                        if not f.base_visibility_tier or predicate.auth_fact_full_detail(
+                if (
+                    not resolved_from_allowed
+                    and not ev_map
+                    and len(allowed_cids) == len(f.source_chunk_ids)
+                    and (
+                        not f.base_visibility_tier
+                        or predicate.auth_fact_full_detail(
                             f.base_visibility_tier, f.base_owner_org_codes, f.base_acl_roles
-                        ):
-                            quote_out = f.verbatim_quote
-                            tref_out = f.table_cell_ref
-                    else:
-                        quote_out = f.verbatim_quote
-                        tref_out = f.table_cell_ref
+                        )
+                    )
+                ):
+                    quote_out = f.verbatim_quote
+                    tref_out = f.table_cell_ref
 
                 entry: dict[str, Any] = {
                     "fact_id": f.fact_id,

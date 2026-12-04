@@ -208,6 +208,12 @@ class Mod1ATransactionService:
                             c_ent.canonical_name = new_cname
                             c_ent.updated_at = tx_now
 
+                    extra_dict_terms: list[str] | None = None
+                    if title_or_no_changed:
+                        dict_fn = getattr(self._relational, "list_company_dictionary_terms", None)
+                        if callable(dict_fn):
+                            extra_dict_terms = await dict_fn()
+
                     for chk in chunks:
                         chk.doc_category = existing.doc_category
                         chk.org_code = existing.org_code
@@ -233,7 +239,9 @@ class Mod1ATransactionService:
                                 col_hdrs,
                                 chk.raw_text,
                             )
-                            chk.tsv_tokens = tokenize_for_tsv(chk.contextualized_text)
+                            chk.tsv_tokens = tokenize_for_tsv(
+                                chk.contextualized_text, extra_dict_terms=extra_dict_terms
+                            )
                         if chk.is_active:
                             env_c = build_chunk_cdc_envelope(
                                 tx,

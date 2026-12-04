@@ -17,6 +17,7 @@ from aiokafka import (
     ConsumerRebalanceListener,
     TopicPartition,
 )
+from aiokafka.errors import CommitFailedError, IllegalStateError
 
 from kanonrag.core.codecs.ids import parse_and_validate_s3_uri
 from kanonrag.core.domain.models import CdcEventEnvelope
@@ -29,14 +30,19 @@ _ALLOWED_S3_BUCKETS = ("kb-raw-docs", "kb-step-journal")
 class _CdcRebalanceListener(ConsumerRebalanceListener):
     def __init__(
         self,
+        group: str,
         domain: str,
         callback: Callable[[str, list[int]], Awaitable[None]] | None,
+        on_revoked: Callable[[str, list[int]], None] | None = None,
     ) -> None:
+        self._group = group
         self._domain = domain
         self._callback = callback
+        self._on_revoked = on_revoked
 
     async def on_partitions_revoked(self, revoked: set[TopicPartition]) -> None:
-        return None
+        if self._on_revoked is not None and revoked:
+            self._on_revoked(self._group, sorted(tp.partition for tp in revoked))
 
     async def on_partitions_assigned(self, assigned: set[TopicPartition]) -> None:
         if self._callback is not None and assigned:
@@ -60,9 +66,15 @@ class KafkaEventBus:
         self._producer: AIOKafkaProducer | None = None
         self._cdc_group_consumers: dict[str, AIOKafkaConsumer] = {}
         self._last_polled_offsets: dict[tuple[str, int], int] = {}
+        self._prefetched_msgs: dict[tuple[str, int], list[Any]] = {}
         self._min_lsn_filters: dict[str, str] = {}
         self._doc_consumer: AIOKafkaConsumer | None = None
         self._doc_pending_offsets: dict[TopicPartition, int] = {}
+
+    def _clear_revoked_partition_state(self, group: str, pids: list[int]) -> None:
+        for pid in pids:
+            self._last_polled_offsets.pop((group, pid), None)
+            self._prefetched_msgs.pop((group, pid), None)
 
     def attach_rebalance_callback(
         self, callback: Callable[[str, list[int]], Awaitable[None]]
@@ -100,19 +112,27 @@ class KafkaEventBus:
 
     async def _get_group_consumer(self, group: str) -> AIOKafkaConsumer:
         if group not in self._cdc_group_consumers:
+            is_catchup = "catchup" in group
             consumer = AIOKafkaConsumer(
                 bootstrap_servers=self._bootstrap,
-                group_id=group,
+                group_id=None if is_catchup else group,
                 enable_auto_commit=False,
                 auto_offset_reset="earliest",
             )
             await consumer.start()
-            domain = "graph" if "graph" in group else "doc"
-            listener = _CdcRebalanceListener(
-                domain,
-                None if "catchup" in group else self._rebalance_callback,
-            )
-            consumer.subscribe([CDC_TOPIC], listener=listener)
+            if is_catchup and hasattr(consumer, "assign"):
+                consumer.assign(
+                    [TopicPartition(CDC_TOPIC, p) for p in range(self._num_partitions)]
+                )
+            else:
+                domain = "graph" if "graph" in group else "doc"
+                listener = _CdcRebalanceListener(
+                    group,
+                    domain,
+                    None if is_catchup else self._rebalance_callback,
+                    on_revoked=self._clear_revoked_partition_state,
+                )
+                consumer.subscribe([CDC_TOPIC], listener=listener)
             self._cdc_group_consumers[group] = consumer
         return self._cdc_group_consumers[group]
 
@@ -122,10 +142,28 @@ class KafkaEventBus:
         consumer = await self._get_group_consumer(consumer_group)
         tp = TopicPartition(CDC_TOPIC, partition_id)
         assigned = consumer.assignment()
-        if assigned and tp not in assigned:
+        if not assigned:
+            # Drive initial consumer-group join/rebalance once without dropping prefetched messages
+            boot_map = await consumer.getmany(timeout_ms=10, max_records=max_records)
+            for boot_tp, boot_msgs in boot_map.items():
+                if boot_msgs:
+                    self._prefetched_msgs.setdefault(
+                        (consumer_group, boot_tp.partition), []
+                    ).extend(boot_msgs)
+            assigned = consumer.assignment()
+        if assigned is not None and tp not in assigned:
             return []
-        records_map = await consumer.getmany(tp, timeout_ms=25, max_records=max_records)
-        msgs = records_map.get(tp, [])
+
+        buffered = self._prefetched_msgs.get((consumer_group, partition_id))
+        if buffered:
+            msgs = buffered[:max_records]
+            if len(buffered) <= max_records:
+                self._prefetched_msgs.pop((consumer_group, partition_id), None)
+            else:
+                self._prefetched_msgs[(consumer_group, partition_id)] = buffered[max_records:]
+        else:
+            records_map = await consumer.getmany(tp, timeout_ms=25, max_records=max_records)
+            msgs = records_map.get(tp, [])
         if not msgs:
             return []
         self._last_polled_offsets[(consumer_group, partition_id)] = int(msgs[-1].offset) + 1
@@ -154,12 +192,19 @@ class KafkaEventBus:
 
     async def ack_cdc_partition(self, consumer_group: str, partition_id: int) -> None:
         next_offset = self._last_polled_offsets.pop((consumer_group, partition_id), None)
-        if next_offset is None:
+        if next_offset is None or "catchup" in consumer_group:
             return
         consumer = self._cdc_group_consumers.get(consumer_group)
         if consumer is not None:
             tp = TopicPartition(CDC_TOPIC, partition_id)
-            await consumer.commit({tp: next_offset})
+            assigned = consumer.assignment()
+            if assigned is not None and tp not in assigned:
+                return
+            try:
+                await consumer.commit({tp: next_offset})
+            except (CommitFailedError, IllegalStateError):
+                # Partition ownership transferred during rebalance; new owner fenced via WatermarkController epoch
+                return
 
     async def reset_consumer_group_to_lsn(
         self,

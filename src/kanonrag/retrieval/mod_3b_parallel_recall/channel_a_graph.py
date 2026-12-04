@@ -9,6 +9,7 @@ from kanonrag.core.domain.enums import EntityStatus, EntityType
 from kanonrag.core.domain.models import (
     CandidateEntitySeed,
     EntityRecord,
+    FactRecord,
     QueryPlan,
     RawRecallBundle,
     SecurityFilterPredicate,
@@ -94,20 +95,19 @@ class ChannelAGraphRecall:
                     bundle.entities[safe_ent.entity_id] = safe_ent
 
         for chmac in plan.extracted_cert_nos_hmac:
-            async with self._relational.transaction() as tx:
-                for etype in (EntityType.COMPANY.value, EntityType.PERSON.value):
-                    found = await tx.find_entity_by_cert_hmac(etype, chmac)
-                    if found:
-                        ent, _ = await self._relational.resolve_entity_chain(found.entity_id)
-                        if ent and await self.is_entity_visible(ent, plan.security_predicate):
-                            safe_ent = await self.sanitize_entity_for_caller(
-                                ent, plan.security_predicate
+            for etype in (EntityType.COMPANY.value, EntityType.PERSON.value):
+                found = await self._relational.find_entity_by_cert_hmac_ro(etype, chmac)
+                if found:
+                    ent, _ = await self._relational.resolve_entity_chain(found.entity_id)
+                    if ent and await self.is_entity_visible(ent, plan.security_predicate):
+                        safe_ent = await self.sanitize_entity_for_caller(
+                            ent, plan.security_predicate
+                        )
+                        if safe_ent is not None:
+                            bundle.seed_candidates[safe_ent.entity_id] = CandidateEntitySeed(
+                                entity=safe_ent, source="EXACT", score=1.0
                             )
-                            if safe_ent is not None:
-                                bundle.seed_candidates[safe_ent.entity_id] = CandidateEntitySeed(
-                                    entity=safe_ent, source="EXACT", score=1.0
-                                )
-                                bundle.entities[safe_ent.entity_id] = safe_ent
+                            bundle.entities[safe_ent.entity_id] = safe_ent
 
         for mention in plan.extracted_entity_mentions:
             m_name = mention.get("name") or ""
@@ -187,7 +187,8 @@ class ChannelAGraphRecall:
         )
         if fact_vec_hits:
             fmap = await self._relational.get_facts_by_ids([fid for fid, _ in fact_vec_hits])
-            endpoint_max_vsim: dict[str, float] = {}
+            cand_fact_items: list[tuple[str, FactRecord, float]] = []
+            cand_ep_ids: set[str] = set()
             for fid, vsim in fact_vec_hits:
                 if vsim < 0.60:
                     continue
@@ -198,25 +199,41 @@ class ChannelAGraphRecall:
                     f.effective_visibility_tier, f.owner_org_codes, f.effective_acl_roles
                 ):
                     continue
-                bundle.facts[fid] = f
-                bundle.fact_vector_scores[fid] = vsim
-                endpoint_max_vsim[f.subj_entity_id] = max(
-                    endpoint_max_vsim.get(f.subj_entity_id, 0.0), vsim
-                )
-                endpoint_max_vsim[f.obj_entity_id] = max(
-                    endpoint_max_vsim.get(f.obj_entity_id, 0.0), vsim
-                )
-            if endpoint_max_vsim:
+                cand_fact_items.append((fid, f, vsim))
+                cand_ep_ids.add(f.subj_entity_id)
+                cand_ep_ids.add(f.obj_entity_id)
+
+            if cand_fact_items:
                 ep_map = await self._relational.get_entities_by_ids(
-                    list(endpoint_max_vsim.keys()), use_primary=plan.use_primary_fallback
+                    list(cand_ep_ids), use_primary=plan.use_primary_fallback
                 )
-                for eid, ep_vsim in endpoint_max_vsim.items():
-                    ent = ep_map.get(eid)
-                    if ent is None or not await self.is_entity_visible(
-                        ent, plan.security_predicate
-                    ):
+                safe_ep_cache: dict[str, EntityRecord | None] = {}
+                for eid, ent in ep_map.items():
+                    if not await self.is_entity_visible(ent, plan.security_predicate):
+                        safe_ep_cache[eid] = None
+                    else:
+                        # Block secret-title probing via Table-8 FACT semantic_text on unauthorized CROSS_ORG_CLUE PolicyDoc/Clause (#2)
+                        safe_ep_cache[eid] = await self.sanitize_entity_for_caller(
+                            ent, plan.security_predicate, disallow_secret_probe=True
+                        )
+
+                endpoint_max_vsim: dict[str, float] = {}
+                for fid, f, vsim in cand_fact_items:
+                    s_safe = safe_ep_cache.get(f.subj_entity_id)
+                    o_safe = safe_ep_cache.get(f.obj_entity_id)
+                    if s_safe is None or o_safe is None:
                         continue
-                    safe_ent = await self.sanitize_entity_for_caller(ent, plan.security_predicate)
+                    bundle.facts[fid] = f
+                    bundle.fact_vector_scores[fid] = vsim
+                    endpoint_max_vsim[f.subj_entity_id] = max(
+                        endpoint_max_vsim.get(f.subj_entity_id, 0.0), vsim
+                    )
+                    endpoint_max_vsim[f.obj_entity_id] = max(
+                        endpoint_max_vsim.get(f.obj_entity_id, 0.0), vsim
+                    )
+
+                for eid, ep_vsim in endpoint_max_vsim.items():
+                    safe_ent = safe_ep_cache.get(eid)
                     if safe_ent is None:
                         continue
                     bundle.entities.setdefault(eid, safe_ent)

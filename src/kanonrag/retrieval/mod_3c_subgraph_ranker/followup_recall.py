@@ -172,8 +172,7 @@ class Mod3CSubgraphRanker:
                     cand_doc_nos.append(dn)
 
         for dn in cand_doc_nos[:3]:
-            async with self._relational.transaction() as tx:
-                matched_docs = await tx.find_documents_by_no_or_title(dn)
+            matched_docs = await self._relational.find_documents_by_no_or_title_ro(dn)
             auth_docs = [
                 d
                 for d in matched_docs

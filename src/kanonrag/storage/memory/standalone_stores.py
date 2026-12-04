@@ -847,6 +847,46 @@ class InMemoryRelationalStore:
         scored.sort(key=lambda x: x[1], reverse=True)
         return scored[:limit]
 
+    async def find_entity_by_cert_hmac_ro(
+        self, entity_type: str, cert_no_hmac: str
+    ) -> EntityRecord | None:
+        matches = [
+            copy.deepcopy(e)
+            for e in self.entities.values()
+            if e.entity_type == entity_type and e.cert_no_hmac == cert_no_hmac
+        ]
+        if not matches:
+            return None
+        matches.sort(key=lambda e: e.entity_status != "MERGED", reverse=True)
+        return matches[0]
+
+    async def find_entities_by_name_or_alias_ro(
+        self, entity_type: str, norm_name: str
+    ) -> list[EntityRecord]:
+        return [
+            copy.deepcopy(e)
+            for e in self.entities.values()
+            if e.entity_type == entity_type
+            and e.entity_status != "MERGED"
+            and (e.canonical_name == norm_name or norm_name in e.normalized_aliases)
+        ]
+
+    async def list_chunks_by_doc_ro(
+        self, doc_id: str, active_only: bool = True
+    ) -> list[ChunkRecord]:
+        return [
+            copy.deepcopy(c)
+            for c in self.chunks.values()
+            if c.doc_id == doc_id and (not active_only or c.is_active)
+        ]
+
+    async def find_documents_by_no_or_title_ro(self, token: str) -> list[DocumentRecord]:
+        return [
+            copy.deepcopy(d)
+            for d in self.documents.values()
+            if d.doc_no == token or d.doc_title == token
+        ]
+
     async def resolve_entity_chain(
         self, entity_id: str, max_hops: int = 8
     ) -> tuple[EntityRecord | None, str | None]:

@@ -96,6 +96,21 @@ def _merge_chunk_evidence_maps(
     return merged
 
 
+def _resolve_existing_base_triplet(fact: FactRecord) -> tuple[str, list[str], list[str]]:
+    """Return existing structured baseline triplet without falsy-empty-list fallback."""
+    if fact.base_visibility_tier is not None:
+        return (
+            fact.base_visibility_tier,
+            list(fact.base_owner_org_codes),
+            list(fact.base_acl_roles),
+        )
+    return (
+        fact.effective_visibility_tier,
+        list(fact.owner_org_codes),
+        list(fact.effective_acl_roles),
+    )
+
+
 def aggregate_fact_visibility(
     *,
     source_channel: str,
@@ -435,13 +450,14 @@ async def apply_bitemporal_facts_in_tx(
                             existing.has_structured_support
                             or existing.source_channel == "STRUCTURED_SYNC"
                         )
+                        eb_tier, eb_orgs, eb_roles = _resolve_existing_base_triplet(existing)
                         merged_cids = sorted(set(existing.source_chunk_ids) | set(cand.source_chunk_ids))
                         all_chks = await tx.get_chunks_by_ids(merged_cids)
                         eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
                             source_channel="STRUCTURED_SYNC" if has_struct else existing.source_channel,
-                            base_tier=existing.base_visibility_tier or existing.effective_visibility_tier,
-                            base_orgs=existing.base_owner_org_codes or existing.owner_org_codes,
-                            base_roles=existing.base_acl_roles or existing.effective_acl_roles,
+                            base_tier=eb_tier,
+                            base_orgs=eb_orgs,
+                            base_roles=eb_roles,
                             active_chunks=[c for c in all_chks.values() if c.is_active],
                             has_structured_support=has_struct,
                         )
@@ -512,29 +528,21 @@ async def apply_bitemporal_facts_in_tx(
                     )
                     has_struct = cand_is_struct or prev_is_struct
                     if cand_is_struct and prev_is_struct:
-                        prev_b_tier = (
-                            existing.base_visibility_tier or existing.effective_visibility_tier
+                        prev_b_tier, prev_b_orgs, prev_b_roles = _resolve_existing_base_triplet(
+                            existing
                         )
                         b_tier: str | None = max(
                             (prev_b_tier, cand.base_visibility_tier),
                             key=lambda t: VISIBILITY_RANK.get(t, 1),
                         )
-                        b_orgs = sorted(
-                            set(existing.base_owner_org_codes or existing.owner_org_codes)
-                            | set(cand.base_owner_org_codes)
-                        )
-                        b_roles = sorted(
-                            set(existing.base_acl_roles or existing.effective_acl_roles)
-                            | set(cand.base_acl_roles)
-                        )
+                        b_orgs = sorted(set(prev_b_orgs) | set(cand.base_owner_org_codes))
+                        b_roles = sorted(set(prev_b_roles) | set(cand.base_acl_roles))
                     elif cand_is_struct:
                         b_tier = cand.base_visibility_tier
                         b_orgs = list(cand.base_owner_org_codes)
                         b_roles = list(cand.base_acl_roles)
                     elif prev_is_struct:
-                        b_tier = existing.base_visibility_tier or existing.effective_visibility_tier
-                        b_orgs = list(existing.base_owner_org_codes or existing.owner_org_codes)
-                        b_roles = list(existing.base_acl_roles or existing.effective_acl_roles)
+                        b_tier, b_orgs, b_roles = _resolve_existing_base_triplet(existing)
                     else:
                         b_tier = None
                         b_orgs = []
@@ -542,9 +550,9 @@ async def apply_bitemporal_facts_in_tx(
                     eff_channel = "STRUCTURED_SYNC" if has_struct else cand.source_channel
                     eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
                         source_channel=eff_channel,
-                        base_tier=b_tier or cand.base_visibility_tier,
-                        base_orgs=b_orgs or cand.base_owner_org_codes,
-                        base_roles=b_roles or cand.base_acl_roles,
+                        base_tier=b_tier if b_tier is not None else cand.base_visibility_tier,
+                        base_orgs=b_orgs if b_tier is not None else cand.base_owner_org_codes,
+                        base_roles=b_roles if b_tier is not None else cand.base_acl_roles,
                         active_chunks=[c for c in all_chks.values() if c.is_active],
                         has_structured_support=has_struct,
                     )
@@ -668,15 +676,16 @@ async def apply_bitemporal_facts_in_tx(
                 existing_ex.has_structured_support
                 or existing_ex.source_channel == "STRUCTURED_SYNC"
             )
+            exb_tier, exb_orgs, exb_roles = _resolve_existing_base_triplet(existing_ex)
             merged_cids_ex = sorted(
                 set(existing_ex.source_chunk_ids) | set(cand.source_chunk_ids)
             )
             all_chks_ex = await tx.get_chunks_by_ids(merged_cids_ex)
             eff_tier_ex, eff_orgs_ex, eff_roles_ex = aggregate_fact_visibility(
                 source_channel="STRUCTURED_SYNC" if has_struct_ex else existing_ex.source_channel,
-                base_tier=existing_ex.base_visibility_tier or existing_ex.effective_visibility_tier,
-                base_orgs=existing_ex.base_owner_org_codes or existing_ex.owner_org_codes,
-                base_roles=existing_ex.base_acl_roles or existing_ex.effective_acl_roles,
+                base_tier=exb_tier,
+                base_orgs=exb_orgs,
+                base_roles=exb_roles,
                 active_chunks=[c for c in all_chks_ex.values() if c.is_active],
                 has_structured_support=has_struct_ex,
             )
@@ -849,29 +858,21 @@ async def apply_bitemporal_facts_in_tx(
         )
         has_struct = cand_is_struct or prev_is_struct
         if cand_is_struct and prev_is_struct and prev_same is not None:
-            prev_b_tier_n = (
-                prev_same.base_visibility_tier or prev_same.effective_visibility_tier
+            prev_b_tier_n, prev_b_orgs_n, prev_b_roles_n = _resolve_existing_base_triplet(
+                prev_same
             )
             b_tier_n: str | None = max(
                 (prev_b_tier_n, cand.base_visibility_tier),
                 key=lambda t: VISIBILITY_RANK.get(t, 1),
             )
-            b_orgs_n = sorted(
-                set(prev_same.base_owner_org_codes or prev_same.owner_org_codes)
-                | set(cand.base_owner_org_codes)
-            )
-            b_roles_n = sorted(
-                set(prev_same.base_acl_roles or prev_same.effective_acl_roles)
-                | set(cand.base_acl_roles)
-            )
+            b_orgs_n = sorted(set(prev_b_orgs_n) | set(cand.base_owner_org_codes))
+            b_roles_n = sorted(set(prev_b_roles_n) | set(cand.base_acl_roles))
         elif cand_is_struct:
             b_tier_n = cand.base_visibility_tier
             b_orgs_n = list(cand.base_owner_org_codes)
             b_roles_n = list(cand.base_acl_roles)
         elif prev_is_struct and prev_same is not None:
-            b_tier_n = prev_same.base_visibility_tier or prev_same.effective_visibility_tier
-            b_orgs_n = list(prev_same.base_owner_org_codes or prev_same.owner_org_codes)
-            b_roles_n = list(prev_same.base_acl_roles or prev_same.effective_acl_roles)
+            b_tier_n, b_orgs_n, b_roles_n = _resolve_existing_base_triplet(prev_same)
         else:
             b_tier_n = None
             b_orgs_n = []
@@ -879,9 +880,9 @@ async def apply_bitemporal_facts_in_tx(
         eff_channel_n = "STRUCTURED_SYNC" if has_struct else cand.source_channel
         eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
             source_channel=eff_channel_n,
-            base_tier=b_tier_n or cand.base_visibility_tier,
-            base_orgs=b_orgs_n or cand.base_owner_org_codes,
-            base_roles=b_roles_n or cand.base_acl_roles,
+            base_tier=b_tier_n if b_tier_n is not None else cand.base_visibility_tier,
+            base_orgs=b_orgs_n if b_tier_n is not None else cand.base_owner_org_codes,
+            base_roles=b_roles_n if b_tier_n is not None else cand.base_acl_roles,
             active_chunks=[c for c in all_chks.values() if c.is_active],
             has_structured_support=has_struct,
         )

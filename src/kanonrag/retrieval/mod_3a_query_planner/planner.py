@@ -293,28 +293,28 @@ class Mod3AQueryPlanner:
             redirected_from: str | None = None
             match_type = "UNRESOLVED"
 
-            # 1. Exact certificate HMAC lookup
+            # 1. Exact certificate HMAC lookup (via replica-aware read pool)
             if raw_cert:
                 chmac = compute_cert_no_hmac(raw_cert, self._settings.cert_hmac_key)
                 search_types = [etype] if etype else [EntityType.COMPANY.value, EntityType.PERSON.value]
-                async with self._relational.transaction() as tx:
-                    for st in search_types:
-                        found = await tx.find_entity_by_cert_hmac(st, chmac)
-                        if found is not None:
-                            resolved_ent, redirected_from = await self._relational.resolve_entity_chain(
-                                found.entity_id
-                            )
-                            match_type = "EXACT_CERT"
-                            break
+                for st in search_types:
+                    found = await self._relational.find_entity_by_cert_hmac_ro(st, chmac)
+                    if found is not None:
+                        resolved_ent, redirected_from = await self._relational.resolve_entity_chain(
+                            found.entity_id
+                        )
+                        match_type = "EXACT_CERT"
+                        break
 
             # 2. Name / Alias / Co-occurring Org 1~2 hop disambiguation
             norm_n = normalize_entity_name(raw_name) if raw_name else ""
             if resolved_ent is None and raw_name:
                 search_types = [etype] if etype else [EntityType.COMPANY.value, EntityType.PERSON.value]
                 cands: list[EntityRecord] = []
-                async with self._relational.transaction() as tx:
-                    for st in search_types:
-                        cands.extend(await tx.find_entities_by_name_or_alias(st, norm_n))
+                for st in search_types:
+                    cands.extend(
+                        await self._relational.find_entities_by_name_or_alias_ro(st, norm_n)
+                    )
 
                 if cands:
                     person_cands = [c for c in cands if c.entity_type == EntityType.PERSON.value]

@@ -188,23 +188,27 @@ async def expand_chunks_and_references(
                                 if al.startswith("DOC_ID:") and al.split(":", 1)[1]
                             ]
                             if doc_ids:
-                                async with relational.transaction() as tx:
-                                    for did in doc_ids[:2]:
-                                        d_chunks = await tx.list_chunks_by_doc(
-                                            did, active_only=True
-                                        )
-                                        for dchk in d_chunks:
-                                            if (
-                                                dchk.chunk_type != "DIRECTORY_NODE"
-                                                and dchk.chunk_id != src_c.chunk_id
-                                                and dchk.chunk_id not in target_cids
-                                            ):
-                                                target_cids.append(dchk.chunk_id)
-                                                bundle.chunks_by_id.setdefault(
-                                                    dchk.chunk_id, dchk
-                                                )
-                                                if len(target_cids) >= 3:
-                                                    break
+                                for did in doc_ids[:2]:
+                                    d_chunks = await relational.list_chunks_by_doc_ro(
+                                        did, active_only=True
+                                    )
+                                    for dchk in d_chunks:
+                                        if (
+                                            dchk.chunk_type != "DIRECTORY_NODE"
+                                            and dchk.chunk_id != src_c.chunk_id
+                                            and dchk.chunk_id not in target_cids
+                                            and plan.security_predicate.allow_chunk(
+                                                dchk.visibility_tier,
+                                                dchk.org_code,
+                                                dchk.acl_roles,
+                                            )
+                                        ):
+                                            target_cids.append(dchk.chunk_id)
+                                            bundle.chunks_by_id.setdefault(
+                                                dchk.chunk_id, dchk
+                                            )
+                                            if len(target_cids) >= 3:
+                                                break
                 for tcid in target_cids:
                     cand_ref_specs.append((src_rrf, src_c.chunk_id, tcid, rf.rel_type))
 

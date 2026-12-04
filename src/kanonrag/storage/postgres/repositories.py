@@ -1614,8 +1614,57 @@ class PostgresRelationalStore:
             )
         return [(_row_to_entity(r), float(r["lex_score"])) for r in rows]
 
+    async def find_entity_by_cert_hmac_ro(
+        self, entity_type: str, cert_no_hmac: str
+    ) -> EntityRecord | None:
+        async with self._read_pool().acquire() as conn:
+            r = await conn.fetchrow(
+                """
+                SELECT * FROM kb_entities
+                WHERE entity_type = $1 AND cert_no_hmac = $2
+                ORDER BY (entity_status <> 'MERGED') DESC
+                LIMIT 1
+                """,
+                entity_type,
+                cert_no_hmac,
+            )
+        return _row_to_entity(r) if r else None
+
+    async def find_entities_by_name_or_alias_ro(
+        self, entity_type: str, norm_name: str
+    ) -> list[EntityRecord]:
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT * FROM kb_entities
+                WHERE entity_type = $1
+                  AND entity_status <> 'MERGED'
+                  AND (canonical_name = $2 OR normalized_aliases @> ARRAY[$2]::text[])
+                """,
+                entity_type,
+                norm_name,
+            )
+        return [_row_to_entity(r) for r in rows]
+
+    async def list_chunks_by_doc_ro(
+        self, doc_id: str, active_only: bool = True
+    ) -> list[ChunkRecord]:
+        sql = "SELECT * FROM kb_chunks WHERE doc_id = $1"
+        if active_only:
+            sql += " AND is_active = TRUE"
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(sql, doc_id)
+        return [_row_to_chunk(r) for r in rows]
+
+    async def find_documents_by_no_or_title_ro(self, token: str) -> list[DocumentRecord]:
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT * FROM kb_documents WHERE doc_no = $1 OR doc_title = $1", token
+            )
+        return [_row_to_doc(r) for r in rows]
+
     async def resolve_entity_chain(
-        self, entity_id: str, max_hops: int = 8
+        self, entity_id: str, max_hops: int = 8, *, use_primary: bool = False
     ) -> tuple[EntityRecord | None, str | None]:
         cur_id = entity_id
         redirected_from: str | None = None
@@ -1627,7 +1676,7 @@ class PostgresRelationalStore:
                     message=f"Cycle detected in entity merge chain at {cur_id}",
                 )
             seen.add(cur_id)
-            m = await self.get_entities_by_ids([cur_id], use_primary=True)
+            m = await self.get_entities_by_ids([cur_id], use_primary=use_primary)
             ent = m.get(cur_id)
             if ent is None:
                 return None, redirected_from
@@ -2128,7 +2177,7 @@ class PostgresRelationalStore:
     async def list_snapshot_for_leiden(
         self, doc_category: str
     ) -> tuple[list[ChunkRecord], list[EntityRecord], list[FactRecord]]:
-        async with self._primary.acquire() as conn:
+        async with self._read_pool().acquire() as conn:
             async with conn.transaction(isolation="repeatable_read", readonly=True):
                 c_rows = await conn.fetch(
                     "SELECT * FROM kb_chunks WHERE is_active = TRUE AND doc_category = $1",

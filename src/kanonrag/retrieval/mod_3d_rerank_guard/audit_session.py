@@ -10,7 +10,14 @@ import os
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -59,13 +66,28 @@ class AuditAndSessionPostProcessor:
         self._spill_lock = threading.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
+    @contextmanager
+    def _locked_spill_file(self, path: Path) -> Iterator[None]:
+        """Synchronize spillover JSONL access across both intra-process threads and OS worker processes."""
+        with self._spill_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if fcntl is None:
+                yield
+                return
+            lock_path = path.with_name(path.name + ".lock")
+            with lock_path.open("a+b") as lfp:
+                fcntl.flock(lfp.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lfp.fileno(), fcntl.LOCK_UN)
+
     def _spillover_to_disk(self, record: AuditLogRecord) -> None:
         path = Path(self._settings.audit_spillover_path)
         row = asdict(record)
         row["created_at"] = record.created_at.isoformat()
         line = json.dumps(row, ensure_ascii=False) + "\n"
-        with self._spill_lock:
-            path.parent.mkdir(parents=True, exist_ok=True)
+        with self._locked_spill_file(path):
             with path.open("a", encoding="utf-8") as fp:
                 fp.write(line)
 
@@ -193,7 +215,7 @@ class AuditAndSessionPostProcessor:
     async def replay_spillover_to_db(self, max_items: int = 500) -> int:
         """Replay local JSONL audit spillover records without losing concurrent appends (SPEC-011 §4.2.3)."""
         path = Path(self._settings.audit_spillover_path)
-        with self._spill_lock:
+        with self._locked_spill_file(path):
             if not path.exists():
                 return 0
             raw_bytes = path.read_bytes()
@@ -243,14 +265,14 @@ class AuditAndSessionPostProcessor:
             )
         await self._relational.insert_audit_logs(records)
 
-        # Under `_spill_lock`, trim ONLY the exact prefix `consumed_bytes` so any lines appended
-        # concurrently while `insert_audit_logs` awaited DB I/O are preserved intact!
-        with self._spill_lock:
+        # Under cross-process `_locked_spill_file`, trim ONLY the exact prefix `consumed_bytes` so any lines
+        # appended concurrently while `insert_audit_logs` awaited DB I/O are preserved intact!
+        with self._locked_spill_file(path):
             if path.exists():
                 cur_bytes = path.read_bytes()
                 tail_bytes = cur_bytes[consumed_bytes:]
                 if tail_bytes.strip():
-                    tmp_path = path.with_suffix(path.suffix + ".tmp")
+                    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
                     tmp_path.write_bytes(tail_bytes)
                     os.replace(tmp_path, path)
                 else:

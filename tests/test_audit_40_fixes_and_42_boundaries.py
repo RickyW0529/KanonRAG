@@ -246,6 +246,100 @@ async def test_b01_coevidence_public_upgrade_masks_unauthorized_chunk_quote_and_
         assert "机密底稿原文" in (vf_a["verbatim_quote"] or "")
         assert vf_a["table_cell_ref"] == {"cell": "p1_t0_r1_c2"}
 
+        # 5. Reverse co-evidence: STRICT_ISOLATED structured quote/cell co-evidenced by PUBLIC_FULL doc without quote
+        # must NEVER fall back to leaking the STRICT_ISOLATED structured quote to ORG_B!
+        pub_md = "第一章 公开披露\n\n第一条 华海制造向远航物流提供补充担保。\n".encode()
+        pub_uri = await rt.storage.objects.put_object("kb-raw-docs", "raw/b01_pub.md", pub_md)
+        await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="b01-sec-struct-quote"),
+            json={
+                "batch_source": "CORE_DW",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_comp_huahai",
+                        "obj_entity_id": "ent_comp_yuanhang",
+                        "rel_type": "GUARANTEES",
+                        "external_biz_key": "G-B01-REV",
+                        "rel_props": {"amount": 2000},
+                        "verbatim_quote": "ORG_A机密台账内部风控批注：关注类隐性代持",
+                        "table_cell_ref": {"secret_sheet": "S1"},
+                        "valid_from": "2026-02-01",
+                        "effective_visibility_tier": "STRICT_ISOLATED",
+                        "owner_org_codes": ["ORG_A"],
+                        "effective_acl_roles": ["ROLE_SECRET_AUDIT"],
+                    }
+                ],
+            },
+        )
+        await client.post(
+            "/v1/ingestion/documents",
+            headers=_headers("ORG_B", idem="b01-pub-doc"),
+            json={
+                "doc_id": "doc_b01_pub",
+                "doc_title": "公开担保披露",
+                "masked_doc_title": "披露",
+                "doc_category": "REPORT",
+                "provenance_type": "REPORT_ORIGINAL",
+                "visibility_tier": "PUBLIC_FULL",
+                "org_code": "ORG_B",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-02-01",
+                "valid_from": "2026-02-01",
+                "content_uri": pub_uri,
+                "content_sha256": hashlib.sha256(pub_md).hexdigest(),
+            },
+        )
+        async with rt.storage.relational.transaction() as tx:
+            pub_cid = next(
+                c.chunk_id
+                for c in await tx.list_chunks_by_doc("doc_b01_pub", active_only=True)
+                if c.chunk_type != "DIRECTORY_NODE"
+            )
+        await rt.mod_1a.commit_internal_ingestion_batch(
+            InternalIngestionCommitBatch(
+                doc_id="doc_b01_pub",
+                facts=[
+                    CandidateFactInput(
+                        subj_entity_id="ent_comp_huahai",
+                        obj_entity_id="ent_comp_yuanhang",
+                        rel_type="GUARANTEES",
+                        rel_sub_type="",
+                        external_biz_key="G-B01-REV",
+                        rel_props={"amount": 2000},
+                        source_channel="DOC_EXTRACT",
+                        source_chunk_ids=[pub_cid],
+                        verbatim_quote=None,
+                        table_cell_ref=None,
+                        authority_rank=60,
+                        confidence=0.90,
+                        valid_from=date(2026, 2, 1),
+                        base_visibility_tier="PUBLIC_FULL",
+                        base_owner_org_codes=["ORG_B"],
+                        base_acl_roles=["ROLE_ANALYST"],
+                    )
+                ],
+            )
+        )
+        await rt.sync_once()
+        r_b2 = await client.post(
+            "/v1/query/evidence:retrieve",
+            headers=_headers("ORG_B", roles="ROLE_ANALYST", caller="ext-b2"),
+            json={"query": "华海制造有限公司对外担保情况"},
+        )
+        vf_b_rev = [
+            f
+            for f in r_b2.json()["verified_facts"]
+            if f["rel_type"] == "GUARANTEES" and f["rel_props"].get("amount") == 2000
+        ]
+        assert len(vf_b_rev) == 1
+        assert vf_b_rev[0]["source_chunk_ids"] == [pub_cid]
+        assert vf_b_rev[0]["verbatim_quote"] is None
+        assert vf_b_rev[0]["table_cell_ref"] is None
+
 
 @pytest.mark.asyncio
 async def test_b02_cross_org_clue_policy_and_clause_entities_mask_raw_doc_title_and_block_probe() -> None:
@@ -309,6 +403,54 @@ async def test_b02_cross_org_clue_policy_and_clause_entities_mask_raw_doc_title_
             [{"mention_key": "p_pol", "entity_type": "PolicyDoc", "name": secret_title}],
         )
         assert direct_res[0]["match_type"] == "UNRESOLVED"
+
+        # Sub-channel A2 FACT vector search also blocks probing unauthorized CROSS_ORG_CLUE PolicyDoc/Clause endpoints
+        clue2_md = "第一章 总则\n\n第一条 参见本办法第二条执行。\n\n第二条 内部敞口管控。\n".encode()
+        clue2_uri = await rt.storage.objects.put_object("kb-raw-docs", "raw/b02_clue2.md", clue2_md)
+        await client.post(
+            "/v1/ingestion/documents",
+            headers=_headers("ORG_A", idem="b02-clue2-doc"),
+            json={
+                "doc_id": "doc_b02_clue2",
+                "doc_title": secret_title,
+                "masked_doc_title": masked_title,
+                "doc_category": "POLICY",
+                "provenance_type": "POLICY_ORIGINAL",
+                "visibility_tier": "CROSS_ORG_CLUE",
+                "org_code": "ORG_A",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-02-02",
+                "valid_from": "2026-02-02",
+                "content_uri": clue2_uri,
+                "content_sha256": hashlib.sha256(clue2_md).hexdigest(),
+            },
+        )
+        await rt.sync_once()
+        mid = rt.settings.active_embedding_model_id
+        clue_fids = [
+            tid
+            for (tt, tid) in rt.storage.relational.graph_embeddings[mid]  # type: ignore[attr-defined]
+            if tt == "FACT"
+        ]
+        assert len(clue_fids) >= 1
+        orig_search = rt.storage.relational.search_graph_embeddings
+
+        async def _force_fact_hit(model_id: str, target_type: str, *a: Any, **k: Any) -> list[tuple[str, float]]:
+            return [(clue_fids[0], 0.92)] if target_type == "FACT" else []
+
+        rt.storage.relational.search_graph_embeddings = _force_fact_hit  # type: ignore[method-assign]
+        probe_bundle = RawRecallBundle()
+        probe_plan = QueryPlan(
+            trace_id="tr_b02_vec",
+            endpoint="/v1/query/evidence:retrieve",
+            query_mode="SINGLE_HOP_FACT",
+            rewritten_query=secret_title,
+            security_predicate=SecurityFilterPredicate("ORG_B", frozenset({"ROLE_ANALYST"})),
+        )
+        await rt.retrieval.mod_3b.channel_a.locate_seeds_vector(probe_plan, [0.1] * 1024, probe_bundle)
+        assert probe_bundle.facts == {}
+        assert probe_bundle.seed_candidates == {}
+        rt.storage.relational.search_graph_embeddings = orig_search  # type: ignore[method-assign]
 
 
 @pytest.mark.asyncio
@@ -677,6 +819,27 @@ def test_b09_audit_log_scrubs_spaced_hyphenated_and_fullwidth_cert_numbers() -> 
         }
     )
     assert "19850618" not in str(sanitized)
+
+    # Preceding 8-char tokens / ISO dates must NEVER steal the prefix of a spaced/hyphenated ID card!
+    tricky_alpha = scrub_sensitive_text("员工工号 EMPABCDE 3101041985 0618291X 的授信审批")
+    assert "EMPABCDE" in tricky_alpha
+    assert "1985" not in tricky_alpha and "0618291X" not in tricky_alpha
+    assert "310104********291X" in tricky_alpha
+
+    tricky_alnum = scrub_sensitive_text("编号 AB123456 3101041985 0618291X 的授信审批")
+    assert "AB123456" in tricky_alnum
+    assert "1985" not in tricky_alnum and "0618291X" not in tricky_alnum
+    assert "310104********291X" in tricky_alnum
+
+    tricky_date = scrub_sensitive_text("日期 2026-12-04 1101011990-0307-123X 核查")
+    assert "2026-12-04" in tricky_date
+    assert "1990" not in tricky_date and "0307" not in tricky_date
+    assert "110101********123X" in tricky_date
+
+    tricky_num_date = scrub_sensitive_text("单号 20260101 1101011990 0307123X 核查")
+    assert "20260101" in tricky_num_date
+    assert "1990" not in tricky_num_date and "0307123X" not in tricky_num_date
+    assert "110101********123X" in tricky_num_date
 
 
 @pytest.mark.asyncio
@@ -1254,6 +1417,111 @@ async def test_b19_exclusive_s0_update_preserves_public_base_visibility_without_
     assert facts[0].base_visibility_tier == "PUBLIC_FULL"
     assert facts[0].effective_visibility_tier == "PUBLIC_FULL"
 
+    # Also verify empty `base_owner_org_codes=[]` & `base_acl_roles=[]` on PUBLIC_FULL are NEVER polluted
+    # by falsy-list `or` fallback when co-evidenced by STRICT_ISOLATED chunk + MANUAL_REVIEW S-0 update!
+    sec_md19 = "第一章 底稿\n\n第一条 内容。\n".encode()
+    sec_uri19 = await rt.storage.objects.put_object("kb-raw-docs", "raw/b19_sec.md", sec_md19)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client2:
+        await client2.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_HQ", idem="b19-empty-base"),
+            json={
+                "batch_source": "REG_PUBLIC",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [
+                    {"entity_id": "ent_b19_p2", "entity_type": "Person", "canonical_name": "南宫婉"},
+                    {"entity_id": "ent_b19_c2", "entity_type": "Company", "canonical_name": "掩月实业有限公司"},
+                ],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_b19_p2",
+                        "obj_entity_id": "ent_b19_c2",
+                        "rel_type": "LEGAL_REP_OF",
+                        "valid_from": "2025-01-01",
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                        "owner_org_codes": [],
+                        "effective_acl_roles": [],
+                    }
+                ],
+            },
+        )
+        await client2.post(
+            "/v1/ingestion/documents",
+            headers=_headers("ORG_A", idem="b19-sec-doc"),
+            json={
+                "doc_id": "doc_b19_sec",
+                "doc_title": "内部底稿",
+                "masked_doc_title": "底稿",
+                "doc_category": "AUDIT",
+                "provenance_type": "AUDIT_ARCHIVE",
+                "visibility_tier": "STRICT_ISOLATED",
+                "org_code": "ORG_A",
+                "acl_roles": ["ROLE_SECRET_AUDIT"],
+                "publish_date": "2025-02-01",
+                "valid_from": "2025-01-01",
+                "content_uri": sec_uri19,
+                "content_sha256": hashlib.sha256(sec_md19).hexdigest(),
+            },
+        )
+    async with rt.storage.relational.transaction() as tx:
+        cid19 = next(
+            c.chunk_id
+            for c in await tx.list_chunks_by_doc("doc_b19_sec")
+            if c.chunk_type != "DIRECTORY_NODE"
+        )
+    from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import CandidateFactInput
+    from kanonrag.ingestion.mod_1a_tx_writer.service import InternalIngestionCommitBatch
+
+    await rt.mod_1a.commit_internal_ingestion_batch(
+        InternalIngestionCommitBatch(
+            doc_id="doc_b19_sec",
+            facts=[
+                CandidateFactInput(
+                    subj_entity_id="ent_b19_p2",
+                    obj_entity_id="ent_b19_c2",
+                    rel_type="LEGAL_REP_OF",
+                    rel_sub_type="",
+                    external_biz_key="",
+                    rel_props={},
+                    source_channel="DOC_EXTRACT",
+                    source_chunk_ids=[cid19],
+                    verbatim_quote="q",
+                    table_cell_ref=None,
+                    authority_rank=60,
+                    confidence=0.9,
+                    valid_from=date(2025, 1, 1),
+                    base_visibility_tier="STRICT_ISOLATED",
+                    base_owner_org_codes=["ORG_A"],
+                    base_acl_roles=["ROLE_SECRET_AUDIT"],
+                ),
+                CandidateFactInput(
+                    subj_entity_id="ent_b19_p2",
+                    obj_entity_id="ent_b19_c2",
+                    rel_type="LEGAL_REP_OF",
+                    rel_sub_type="",
+                    external_biz_key="",
+                    rel_props={"note": "rev"},
+                    source_channel="MANUAL_REVIEW",
+                    source_chunk_ids=[cid19],
+                    verbatim_quote="q",
+                    table_cell_ref=None,
+                    authority_rank=100,
+                    confidence=1.0,
+                    valid_from=date(2025, 1, 1),
+                    base_visibility_tier="STRICT_ISOLATED",
+                    base_owner_org_codes=["ORG_A"],
+                    base_acl_roles=["ROLE_SECRET_AUDIT"],
+                ),
+            ],
+        )
+    )
+    async with rt.storage.relational.transaction() as tx:
+        facts2 = await tx.list_facts_for_entity("ent_b19_c2")
+    assert facts2[0].base_visibility_tier == "PUBLIC_FULL"
+    assert facts2[0].base_owner_org_codes == []
+    assert facts2[0].base_acl_roles == []
+
 
 @pytest.mark.asyncio
 async def test_b20_circuit_breaker_ignores_s0_idempotent_repush_and_s1_suppressed_low_rank_facts() -> None:
@@ -1536,11 +1804,27 @@ async def test_b24_same_sha_title_change_and_entity_rename_recompute_contextuali
     """Scenario (24) / Fix #20: Same-SHA doc_title/doc_no update & entity rename recompute contextualized_text, tsv_tokens, and vectors."""
     rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
     app = create_app(runtime=rt)
-    md = "第一章 准入\n\n第一条 专项额度管理。\n".encode()
+    md = "第一章 准入\n\n第一条 涉及前海星云跨境供应链有限公司专项额度管理。\n".encode()
     sha = hashlib.sha256(md).hexdigest()
     uri = await rt.storage.objects.put_object("kb-raw-docs", "raw/b24.md", md)
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="b24-dict-seed"),
+            json={
+                "batch_source": "DW",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [
+                    {"entity_id": "ent_b24_dict", "entity_type": "Company", "canonical_name": "前海星云跨境供应链有限公司", "cert_no": "914403001234564829"},
+                    {"entity_id": "ent_b24_dict_peer", "entity_type": "Company", "canonical_name": "星云合作银行有限公司", "cert_no": "914403009876548830"},
+                ],
+                "facts": [
+                    {"subj_entity_id": "ent_b24_dict", "obj_entity_id": "ent_b24_dict_peer", "rel_type": "GUARANTEES", "valid_from": "2025-01-01"}
+                ],
+            },
+        )
         await client.post(
             "/v1/ingestion/documents",
             headers=_headers("ORG_A", idem="b24-v1"),
@@ -1592,6 +1876,7 @@ async def test_b24_same_sha_title_change_and_entity_rename_recompute_contextuali
             c_after = next(c for c in await tx.list_chunks_by_doc("doc_b24") if c.chunk_type != "DIRECTORY_NODE")
         assert "全新跨境绿色金融总则" in c_after.contextualized_text
         assert "新绿〔2026〕88号" in c_after.contextualized_text
+        assert "前海星云跨境供应链有限公司" in c_after.tsv_tokens
         vec_after = list(rt.storage.relational.chunk_embeddings[model_id][c_after.chunk_id].embedding)  # type: ignore[attr-defined]
         assert vec_after != vec_before
 
@@ -2014,6 +2299,9 @@ async def test_b31_kafka_event_bus_manual_commit_dynamic_subscribe_and_rebalance
             self.listener = listener
             self._assigned = {TopicPartition(topics[0], 0)}
 
+        def assign(self, partitions: list[Any]) -> None:
+            self._assigned = set(partitions)
+
         def assignment(self) -> set[Any]:
             return self._assigned
 
@@ -2027,12 +2315,21 @@ async def test_b31_kafka_event_bus_manual_commit_dynamic_subscribe_and_rebalance
             return {tp: [_FakeMsg(41, _json.dumps(env.to_dict()).encode())]}
 
         async def commit(self, offsets: dict[Any, int]) -> None:
+            from aiokafka.errors import IllegalStateError
+
+            for tp in offsets:
+                if tp not in self._assigned:
+                    raise IllegalStateError(f"Partition {tp} is not assigned")
             self.committed.append(offsets)
 
         async def offsets_for_times(self, ts_map: dict[Any, int]) -> dict[Any, _FakeOffsetAndTs]:
             return {tp: _FakeOffsetAndTs(12) for tp in ts_map}
 
         def seek(self, tp: Any, offset: int) -> None:
+            from aiokafka.errors import IllegalStateError
+
+            if tp not in self._assigned:
+                raise IllegalStateError(f"Partition {tp} is not assigned")
             self.sought.append((tp, offset))
 
     monkeypatch.setattr("kanonrag.storage.kafka_s3.production_bus.AIOKafkaConsumer", _FakeConsumer)
@@ -2054,7 +2351,18 @@ async def test_b31_kafka_event_bus_manual_commit_dynamic_subscribe_and_rebalance
     await bus.ack_cdc_partition("cg-graph-sync", 0)
     assert len(c.committed) == 1 and list(c.committed[0].values()) == [42]
 
+    # Partition revocation clears pending offset & prevents IllegalStateError on post-rebalance ack!
+    from aiokafka import TopicPartition
+
+    tp0 = TopicPartition("kb.cdc.events.v1", 0)
+    bus._last_polled_offsets[("cg-graph-sync", 0)] = 99
+    await c.listener.on_partitions_revoked({tp0})
+    c._assigned.discard(tp0)
+    assert ("cg-graph-sync", 0) not in bus._last_polled_offsets
+    await bus.ack_cdc_partition("cg-graph-sync", 0)  # no-op, never raises IllegalStateError
+
     await bus.reset_consumer_group_to_lsn("cg-vector-catchup-v2", encode_lsn_hex(1, "0/10", 1), snapshot_epoch_ms=20000)
+    assert len(created_consumers[-1].sought) == 4
     assert created_consumers[-1].sought[0][1] == 12
 
 
@@ -2355,6 +2663,39 @@ async def test_b37_audit_spillover_replay_preserves_concurrent_appends_without_l
     assert {"tr_1", "tr_2", "tr_3", "tr_4_concurrent"}.issubset(all_tids)
     assert not spill_file.exists()
 
+    # Cross-process OS `fcntl.flock` test: two separate child Python processes append concurrently while parent replays!
+    import sys
+
+    worker_code = (
+        "import sys; "
+        "from datetime import datetime, UTC; "
+        "from kanonrag.core.config.settings import KanonSettings; "
+        "from kanonrag.core.domain.models import AuditLogRecord; "
+        "from kanonrag.storage.memory.standalone_stores import create_standalone_storage_bundle; "
+        "from kanonrag.retrieval.mod_3d_rerank_guard.audit_session import AuditAndSessionPostProcessor; "
+        "p, pfx = sys.argv[1], sys.argv[2]; "
+        "b = create_standalone_storage_bundle(); "
+        "proc = AuditAndSessionPostProcessor(KanonSettings(audit_spillover_path=p), b.relational, b.cache); "
+        "[proc._spillover_to_disk(AuditLogRecord(datetime.now(UTC), f'{pfx}_{i}', 'c', 'ORG_A', ['R'], '/v1/query/evidence:retrieve', 'SINGLE_HOP_FACT', {}, [], [], [], '0'*25, '0'*25, 1)) for i in range(15)]"
+    )
+    proc_a = await asyncio.create_subprocess_exec(sys.executable, "-c", worker_code, str(spill_file), "mpA")
+    proc_b = await asyncio.create_subprocess_exec(sys.executable, "-c", worker_code, str(spill_file), "mpB")
+    while proc_a.returncode is None or proc_b.returncode is None:
+        await proc.replay_spillover_to_db(max_items=4)
+        await asyncio.sleep(0.005)
+        if proc_a.returncode is None and proc_b.returncode is None:
+            await asyncio.wait(
+                [asyncio.create_task(proc_a.wait()), asyncio.create_task(proc_b.wait())],
+                timeout=0.01,
+            )
+    await proc_a.wait()
+    await proc_b.wait()
+    while spill_file.exists():
+        await proc.replay_spillover_to_db(max_items=20)
+    mp_tids = {lg.trace_id for lg in await mem.relational.list_audit_logs(limit=100)}
+    expected_mp = {f"mpA_{i}" for i in range(15)} | {f"mpB_{i}" for i in range(15)}
+    assert expected_mp.issubset(mp_tids)
+
 
 @pytest.mark.asyncio
 async def test_b38_channel_a2_filters_sub_060_fact_vectors_merged_endpoints_and_runs_a1_b_parallel_to_embed() -> None:
@@ -2580,6 +2921,9 @@ async def test_b41_postgres_read_pool_round_robin_ontology_ttl_cache_gin_pushdow
             return []
 
         async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+            self.sqls.append(sql)
+            if "FROM kb_entities" in sql:
+                return None
             return {"timeline_id": 1, "lsn": "0/100"}
 
     class _RPool:
@@ -2602,6 +2946,12 @@ async def test_b41_postgres_read_pool_round_robin_ontology_ttl_cache_gin_pushdow
     await store.get_documents_map(["d2"])
     assert prim.hits == 0
     assert rep1.hits == 1 and rep2.hits == 1
+    await store.resolve_entity_chain("ent_missing_on_replica")
+    await store.find_entity_by_cert_hmac_ro("Company", "0" * 64)
+    await store.find_entities_by_name_or_alias_ro("Company", "某公司")
+    await store.list_chunks_by_doc_ro("doc_1", active_only=True)
+    await store.find_documents_by_no_or_title_ro("沪发〔2026〕1号")
+    assert prim.hits == 0
 
     # 2. Ontology rules cached for 60s TTL (second call hits 0 extra SQL queries)
     await store.list_active_ontology_rules()
@@ -2746,6 +3096,75 @@ async def test_b42_followup_recall_caps_clue_detection_within_80ms_backfills_par
             c["doc_id"] == "doc_b42_ref" and c["expansion_source"] == "REFERS_TO_1HOP"
             for c in r_hyb.json()["chunks"]
         )
+
+        # 2b. Verify `fusion_expander` never inserts unauthorized `DOC_ID:` chunks into `bundle.chunks_by_id`
+        sec_ref_md = "第一章 机密内参\n\n第一条 严禁对外提供的内部风控参数。\n".encode()
+        u_sec_ref = await rt.storage.objects.put_object("kb-raw-docs", "raw/b42_sec_ref.md", sec_ref_md)
+        await client.post(
+            "/v1/ingestion/documents",
+            headers=_headers("ORG_A", idem="b42-sec-ref"),
+            json={
+                "doc_id": "doc_b42_sec_ref",
+                "doc_title": "机密内参办法",
+                "masked_doc_title": "内参",
+                "doc_category": "POLICY",
+                "provenance_type": "POLICY_ORIGINAL",
+                "visibility_tier": "STRICT_ISOLATED",
+                "org_code": "ORG_A",
+                "acl_roles": ["ROLE_SECRET_AUDIT"],
+                "publish_date": "2026-01-01",
+                "valid_from": "2026-01-01",
+                "content_uri": u_sec_ref,
+                "content_sha256": hashlib.sha256(sec_ref_md).hexdigest(),
+            },
+        )
+        pol_sec_eid = make_entity_id("PolicyDoc", doc_id="doc_b42_sec_ref")
+        await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="b42-sec-ref-edge"),
+            json={
+                "batch_source": "GOV",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [],
+                "facts": [
+                    {
+                        "subj_entity_id": pol_main_eid,
+                        "obj_entity_id": pol_sec_eid,
+                        "rel_type": "REFERS_TO",
+                        "rel_props": {},
+                        "valid_from": "2026-01-01",
+                    }
+                ],
+            },
+        )
+        from kanonrag.retrieval.mod_3c_subgraph_ranker.fusion_expander import (
+            expand_chunks_and_references,
+        )
+
+        main_chks = await rt.storage.relational.list_chunks_by_doc_ro("doc_b42_main", active_only=True)
+        sec_chks = await rt.storage.relational.list_chunks_by_doc_ro("doc_b42_sec_ref", active_only=True)
+        core_main = [c for c in main_chks if c.chunk_type != "DIRECTORY_NODE"]
+        exp_bundle = RawRecallBundle(
+            lexical_chunks=[(c, 1.0) for c in core_main],
+            chunks_by_id={c.chunk_id: c for c in core_main},
+        )
+        ext_plan = QueryPlan(
+            trace_id="tr_b42_iso",
+            endpoint="/v1/query/documents:hybrid",
+            query_mode="DOC_HYBRID",
+            rewritten_query="银规〔2026〕1号",
+            security_predicate=SecurityFilterPredicate("ORG_B", frozenset({"ROLE_ANALYST"})),
+        )
+        await expand_chunks_and_references(
+            ext_plan,
+            exp_bundle,
+            core_main,
+            {c.chunk_id: 0.02 for c in core_main},
+            rt.storage.relational,
+            expand_references=True,
+        )
+        assert all(sc.chunk_id not in exp_bundle.chunks_by_id for sc in sec_chks)
 
         # 3. Slow `_detect_novel_followup_clues` (>50ms hard cap) is cut off and marks `FOLLOWUP_RECALL` degraded!
         async def _slow_clues(*_a: Any, **_k: Any) -> list[str]:
