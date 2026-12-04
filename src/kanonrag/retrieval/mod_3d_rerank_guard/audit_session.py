@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
+import logging
+import os
+import threading
 import time
 from collections import deque
 from dataclasses import asdict
@@ -26,7 +30,11 @@ def sanitize_audit_request_payload(raw_payload: dict[str, Any]) -> dict[str, Any
         for item in cleaned["items"]:
             if isinstance(item, dict) and item.get("cert_no"):
                 try:
-                    item["cert_no"] = mask_cert_no(str(item["cert_no"]))
+                    raw_c = str(item["cert_no"])
+                    scrubbed = scrub_sensitive_text(raw_c)
+                    item["cert_no"] = (
+                        scrubbed if scrubbed != raw_c else mask_cert_no(raw_c)
+                    )
                 except ValueError:
                     item["cert_no"] = "****"
     return cleaned
@@ -48,14 +56,30 @@ class AuditAndSessionPostProcessor:
         self._cache = cache
         self._max_queue_size = max_queue_size
         self._queue: deque[AuditLogRecord] = deque()
+        self._spill_lock = threading.Lock()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def _spillover_to_disk(self, record: AuditLogRecord) -> None:
         path = Path(self._settings.audit_spillover_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
         row = asdict(record)
         row["created_at"] = record.created_at.isoformat()
-        with path.open("a", encoding="utf-8") as fp:
-            fp.write(json.dumps(row, ensure_ascii=False) + "\n")
+        line = json.dumps(row, ensure_ascii=False) + "\n"
+        with self._spill_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fp:
+                fp.write(line)
+
+    def schedule_background_flush(self, max_items: int = 100) -> None:
+        """Fire-and-forget async audit flush so DB latency never blocks HTTP 200 responses."""
+        if not self._queue:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.flush_audit_batch(max_items=max_items))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def record_post_query(
         self,
@@ -70,7 +94,7 @@ class AuditAndSessionPostProcessor:
         now_ms = int(time.time() * 1000)
         latency_ms = max(0, now_ms - ctx.recv_epoch_ms)
 
-        # 1. Update 3-tier multi-turn session on HTTP 200 when session_id is present
+        # 1. Update 3-tier multi-turn session on HTTP 200 with short timeout & fault isolation (SPEC-011 §4.1)
         if session_id:
             ents_summary = [
                 {
@@ -93,14 +117,22 @@ class AuditAndSessionPostProcessor:
                 "doc_nos": doc_nos,
                 "as_of_date": as_of_valid_date.isoformat() if as_of_valid_date else None,
             }
-            await self._cache.append_session_turn(
-                caller_id=ctx.caller_id,
-                org_code=ctx.org_code,
-                session_id=session_id,
-                turn_summary=turn_summary,
-                max_turns=self._settings.query_session_max_turns,
-                ttl_seconds=self._settings.query_session_ttl_minutes * 60,
-            )
+            try:
+                await asyncio.wait_for(
+                    self._cache.append_session_turn(
+                        caller_id=ctx.caller_id,
+                        org_code=ctx.org_code,
+                        session_id=session_id,
+                        turn_summary=turn_summary,
+                        max_turns=self._settings.query_session_max_turns,
+                        ttl_seconds=self._settings.query_session_ttl_minutes * 60,
+                    ),
+                    timeout=0.050,
+                )
+            except Exception as exc:
+                logging.getLogger("kanonrag.retrieval.audit").debug(
+                    "Session cache append skipped after fault/timeout: %s", exc
+                )
 
         # 2. Extract hit_fact_ids & hit_chunk_ids per SPEC-011 §4.2.2
         ep = ctx.endpoint
@@ -142,8 +174,7 @@ class AuditAndSessionPostProcessor:
             self._spillover_to_disk(audit_rec)
         else:
             self._queue.append(audit_rec)
-            if len(self._queue) >= 100:
-                await self.flush_audit_batch(max_items=100)
+            self.schedule_background_flush(max_items=100)
 
     async def flush_audit_batch(self, max_items: int = 100) -> int:
         batch: list[AuditLogRecord] = []
@@ -160,17 +191,31 @@ class AuditAndSessionPostProcessor:
             return 0
 
     async def replay_spillover_to_db(self, max_items: int = 500) -> int:
-        """Replay local JSONL audit spillover records back into `kb_query_audit_log` (SPEC-011 §4.2.3)."""
+        """Replay local JSONL audit spillover records without losing concurrent appends (SPEC-011 §4.2.3)."""
         path = Path(self._settings.audit_spillover_path)
-        if not path.exists():
-            return 0
-        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if not lines:
-            path.unlink(missing_ok=True)
-            return 0
+        with self._spill_lock:
+            if not path.exists():
+                return 0
+            raw_bytes = path.read_bytes()
+            if not raw_bytes.strip():
+                path.unlink(missing_ok=True)
+                return 0
+            raw_lines = raw_bytes.splitlines(keepends=True)
+            selected_raw: list[bytes] = []
+            to_replay: list[str] = []
+            consumed_bytes = 0
+            for rl in raw_lines:
+                consumed_bytes += len(rl)
+                decoded = rl.decode("utf-8").strip()
+                if decoded:
+                    selected_raw.append(rl)
+                    to_replay.append(decoded)
+                    if len(to_replay) >= max_items:
+                        break
+            if not to_replay:
+                path.unlink(missing_ok=True)
+                return 0
 
-        to_replay = lines[:max_items]
-        remaining = lines[max_items:]
         records: list[AuditLogRecord] = []
         for ln in to_replay:
             obj = json.loads(ln)
@@ -197,8 +242,17 @@ class AuditAndSessionPostProcessor:
                 )
             )
         await self._relational.insert_audit_logs(records)
-        if remaining:
-            path.write_text("\n".join(remaining) + "\n", encoding="utf-8")
-        else:
-            path.unlink(missing_ok=True)
+
+        # Under `_spill_lock`, trim ONLY the exact prefix `consumed_bytes` so any lines appended
+        # concurrently while `insert_audit_logs` awaited DB I/O are preserved intact!
+        with self._spill_lock:
+            if path.exists():
+                cur_bytes = path.read_bytes()
+                tail_bytes = cur_bytes[consumed_bytes:]
+                if tail_bytes.strip():
+                    tmp_path = path.with_suffix(path.suffix + ".tmp")
+                    tmp_path.write_bytes(tail_bytes)
+                    os.replace(tmp_path, path)
+                else:
+                    path.unlink(missing_ok=True)
         return len(records)

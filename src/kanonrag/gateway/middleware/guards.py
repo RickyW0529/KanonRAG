@@ -89,6 +89,10 @@ class GatewayRateLimiter:
             st.inflight -= 1
 
 
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant {token!r} is forbidden by RFC 8259 / RFC 8785")
+
+
 def extract_or_generate_trace_id(request: Request) -> str:
     raw = request.headers.get("X-Trace-Id")
     if not raw:
@@ -227,11 +231,18 @@ async def prepare_gateway_request(
                 trace_id=trace_id,
             )
         try:
-            body_obj = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            body_obj = (
+                json.loads(
+                    raw_body.decode("utf-8"),
+                    parse_constant=_reject_nonfinite_json_constant,
+                )
+                if raw_body
+                else {}
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise KanonError(
                 code=ErrorCode.INVALID_ARGUMENT,
-                message=f"Malformed JSON request body: {exc}",
+                message=f"Malformed or non-finite JSON request body: {exc}",
                 trace_id=trace_id,
             ) from exc
         if not isinstance(body_obj, dict):
@@ -260,7 +271,14 @@ async def prepare_gateway_request(
                 message="Write/Governance endpoints require Idempotency-Key matching ^[A-Za-z0-9_.:-]{8,128}$.",
                 trace_id=trace_id,
             )
-        req_sha = compute_request_sha256(body_obj)
+        try:
+            req_sha = compute_request_sha256(body_obj)
+        except (ValueError, TypeError) as exc:
+            raise KanonError(
+                code=ErrorCode.INVALID_ARGUMENT,
+                message=f"Request JSON contains unsupported or non-finite values: {exc}",
+                trace_id=trace_id,
+            ) from exc
         w_ctx = WriteRequestContext(
             trace_id=trace_id,
             endpoint=path,

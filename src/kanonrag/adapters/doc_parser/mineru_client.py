@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
 import httpx
 import zstandard as zstd
 
-from kanonrag.adapters.doc_parser.layout_merger import parse_structured_document_bytes
+from kanonrag.adapters.doc_parser.layout_merger import (
+    LayoutQualityGateError,
+    parse_structured_document_bytes,
+)
+from kanonrag.core.codecs.ids import parse_and_validate_s3_uri
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.storage.ports.interfaces import ObjectStorePort
 
@@ -29,8 +34,21 @@ class DocumentParserAdapter:
         self._compressor = zstd.ZstdCompressor(level=3)
         self._decompressor = zstd.ZstdDecompressor()
 
-    async def parse_document_uri(self, content_uri: str) -> dict[str, Any]:
+    async def parse_document_uri(
+        self,
+        content_uri: str,
+        *,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        parse_and_validate_s3_uri(content_uri, allowed_buckets=("kb-raw-docs",))
         raw_bytes = await self._objects.get_uri_bytes(content_uri)
+        if expected_sha256 is not None:
+            actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            if actual_sha256 != expected_sha256.strip().lower():
+                raise LayoutQualityGateError(
+                    "CONTENT_SHA256_MISMATCH",
+                    min_ocr=0.0,
+                )
         if self._use_remote:
             async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
@@ -66,6 +84,7 @@ class DocumentParserAdapter:
         uri = artifact_payload.get("__spillover_zst_uri__")
         if not uri:
             return artifact_payload
+        parse_and_validate_s3_uri(str(uri), allowed_buckets=("kb-step-journal",))
         compressed = await self._objects.get_uri_bytes(str(uri))
         decompressed = self._decompressor.decompress(compressed)
         return json.loads(decompressed.decode("utf-8"))

@@ -6,9 +6,43 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 from datetime import date
 from typing import Any
+
+_SAFE_S3_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+
+
+def parse_and_validate_s3_uri(
+    uri: str,
+    allowed_buckets: tuple[str, ...] = ("kb-raw-docs",),
+) -> tuple[str, str]:
+    """Validate strict `s3://<bucket>/<key>` URI against bucket whitelist and LFI/SSRF traversal."""
+    if not isinstance(uri, str) or not uri.startswith("s3://"):
+        raise ValueError(f"URI must start with s3://; got {uri!r}")
+    remainder = uri[5:]
+    bucket, sep, key = remainder.partition("/")
+    if sep != "/" or bucket not in allowed_buckets:
+        raise ValueError(
+            f"URI bucket {bucket!r} is not in allowed buckets {allowed_buckets!r}"
+        )
+    if (
+        not key
+        or len(key) > 1024
+        or key.startswith("/")
+        or key.endswith("/")
+        or "://" in key
+        or "\\" in key
+        or "?" in key
+        or "#" in key
+        or not _SAFE_S3_KEY_RE.match(key)
+    ):
+        raise ValueError(f"Unsafe or malformed S3 object key in URI {uri!r}")
+    segments = key.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise ValueError(f"Path traversal or empty segment forbidden in S3 URI {uri!r}")
+    return bucket, key
 
 
 def uuid7_hex(now_ms: int | None = None) -> str:

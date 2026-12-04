@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -77,6 +78,33 @@ def _row_to_entity(r: asyncpg.Record) -> EntityRecord:
 def _row_to_fact(r: asyncpg.Record) -> FactRecord:
     props = r["rel_props"]
     tref = r["table_cell_ref"]
+    is_struct_legacy = r["source_channel"] == "STRUCTURED_SYNC"
+    has_struct = (
+        bool(r["has_structured_support"])
+        if "has_structured_support" in r and r["has_structured_support"] is not None
+        else is_struct_legacy
+    )
+    b_tier = (
+        r["base_visibility_tier"]
+        if "base_visibility_tier" in r
+        else (r["effective_visibility_tier"] if is_struct_legacy else None)
+    )
+    b_orgs = (
+        list(r["base_owner_org_codes"] or [])
+        if "base_owner_org_codes" in r and r["base_owner_org_codes"] is not None
+        else (list(r["owner_org_codes"] or []) if is_struct_legacy else [])
+    )
+    b_roles = (
+        list(r["base_acl_roles"] or [])
+        if "base_acl_roles" in r and r["base_acl_roles"] is not None
+        else (list(r["effective_acl_roles"] or []) if is_struct_legacy else [])
+    )
+    raw_ev_map = r.get("chunk_evidence_map", None)
+    ev_map = (
+        json.loads(raw_ev_map)
+        if isinstance(raw_ev_map, str)
+        else dict(raw_ev_map or {})
+    )
     return FactRecord(
         fact_id=r["fact_id"],
         subj_entity_id=r["subj_entity_id"],
@@ -104,15 +132,11 @@ def _row_to_fact(r: asyncpg.Record) -> FactRecord:
         ver_seq=int(r["ver_seq"]),
         ingested_at=r["ingested_at"],
         invalidated_at=r["invalidated_at"],
-        base_visibility_tier=r["effective_visibility_tier"]
-        if r["source_channel"] == "STRUCTURED_SYNC"
-        else None,
-        base_owner_org_codes=list(r["owner_org_codes"] or [])
-        if r["source_channel"] == "STRUCTURED_SYNC"
-        else [],
-        base_acl_roles=list(r["effective_acl_roles"] or [])
-        if r["source_channel"] == "STRUCTURED_SYNC"
-        else [],
+        base_visibility_tier=b_tier,
+        base_owner_org_codes=b_orgs,
+        base_acl_roles=b_roles,
+        has_structured_support=has_struct,
+        chunk_evidence_map=ev_map,
     )
 
 
@@ -252,6 +276,37 @@ class PostgresTxSession:
             target_entity_id,
         )
         return [_row_to_entity(r) for r in rows]
+
+    async def insert_entity_if_absent(self, entity: EntityRecord) -> None:
+        await self._conn.execute(
+            """
+            INSERT INTO kb_entities (
+                entity_id, entity_type, canonical_name, normalized_aliases,
+                cert_no_hmac, cert_no_cipher, cert_no_masked, risk_status,
+                entity_status, merged_into_id, ver_tli, ver_lsn, ver_seq,
+                created_at, updated_at
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12::pg_lsn, $13, $14, $15
+            )
+            ON CONFLICT (entity_id) DO NOTHING
+            """,
+            entity.entity_id,
+            entity.entity_type,
+            entity.canonical_name,
+            entity.normalized_aliases,
+            entity.cert_no_hmac,
+            entity.cert_no_cipher,
+            entity.cert_no_masked,
+            entity.risk_status,
+            entity.entity_status,
+            entity.merged_into_id,
+            entity.ver_tli,
+            entity.ver_lsn,
+            entity.ver_seq,
+            entity.created_at,
+            entity.updated_at,
+        )
 
     async def upsert_entity(self, entity: EntityRecord) -> None:
         await self._conn.execute(
@@ -399,19 +454,24 @@ class PostgresTxSession:
                 authority_rank, source_chunk_ids, verbatim_quote, table_cell_ref,
                 confidence, report_publish_date, valid_from, valid_to, is_masked,
                 effective_visibility_tier, owner_org_codes, effective_acl_roles,
-                ver_tli, ver_lsn, ver_seq, ingested_at, invalidated_at
+                ver_tli, ver_lsn, ver_seq, ingested_at, invalidated_at,
+                base_visibility_tier, base_owner_org_codes, base_acl_roles,
+                has_structured_support, chunk_evidence_map
             ) VALUES (
                 $1, $2, $3, $4, $5,
                 $6, $7, $8::jsonb, $9,
                 $10, $11, $12, $13::jsonb,
                 $14, $15, $16, $17, $18,
                 $19, $20, $21,
-                $22, $23::pg_lsn, $24, $25, $26
+                $22, $23::pg_lsn, $24, $25, $26,
+                $27, $28, $29,
+                $30, $31::jsonb
             )
             ON CONFLICT (fact_id) DO UPDATE SET
                 subj_entity_id = EXCLUDED.subj_entity_id,
                 obj_entity_id = EXCLUDED.obj_entity_id,
                 rel_props = EXCLUDED.rel_props,
+                source_channel = EXCLUDED.source_channel,
                 authority_rank = EXCLUDED.authority_rank,
                 source_chunk_ids = EXCLUDED.source_chunk_ids,
                 verbatim_quote = EXCLUDED.verbatim_quote,
@@ -428,7 +488,12 @@ class PostgresTxSession:
                 ver_lsn = EXCLUDED.ver_lsn,
                 ver_seq = EXCLUDED.ver_seq,
                 ingested_at = EXCLUDED.ingested_at,
-                invalidated_at = EXCLUDED.invalidated_at
+                invalidated_at = EXCLUDED.invalidated_at,
+                base_visibility_tier = EXCLUDED.base_visibility_tier,
+                base_owner_org_codes = EXCLUDED.base_owner_org_codes,
+                base_acl_roles = EXCLUDED.base_acl_roles,
+                has_structured_support = EXCLUDED.has_structured_support,
+                chunk_evidence_map = EXCLUDED.chunk_evidence_map
             """,
             fact.fact_id,
             fact.subj_entity_id,
@@ -456,6 +521,11 @@ class PostgresTxSession:
             fact.ver_seq,
             fact.ingested_at,
             fact.invalidated_at,
+            fact.base_visibility_tier,
+            fact.base_owner_org_codes,
+            fact.base_acl_roles,
+            fact.has_structured_support,
+            json.dumps(fact.chunk_evidence_map, ensure_ascii=False),
         )
 
     async def insert_merge_lineage(
@@ -656,6 +726,15 @@ class PostgresTxSession:
                 $16, $17, $18, $19, $20::pg_lsn, $21
             )
             ON CONFLICT (chunk_id) DO UPDATE SET
+                parent_chunk_id = EXCLUDED.parent_chunk_id,
+                prev_chunk_id = EXCLUDED.prev_chunk_id,
+                chunk_type = EXCLUDED.chunk_type,
+                page_no = EXCLUDED.page_no,
+                section_path = EXCLUDED.section_path,
+                raw_text = EXCLUDED.raw_text,
+                contextualized_text = EXCLUDED.contextualized_text,
+                table_coord_meta = EXCLUDED.table_coord_meta,
+                tsv_tokens = EXCLUDED.tsv_tokens,
                 doc_category = EXCLUDED.doc_category,
                 org_code = EXCLUDED.org_code,
                 visibility_tier = EXCLUDED.visibility_tier,
@@ -795,6 +874,27 @@ class PostgresTxSession:
                 "SELECT pg_logical_emit_message(true, 'kb_cdc'::text, $1::text)", text
             )
 
+    async def upsert_step_journal(self, record: StepJournalRecord) -> None:
+        await self._conn.execute(
+            """
+            INSERT INTO kb_ingestion_step_journal (
+                doc_id, step_name, content_sha256, step_status, artifact_payload, updated_at
+            ) VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+            ON CONFLICT (doc_id, step_name, content_sha256) DO UPDATE SET
+                step_status = EXCLUDED.step_status,
+                artifact_payload = EXCLUDED.artifact_payload,
+                updated_at = EXCLUDED.updated_at
+            """,
+            record.doc_id,
+            record.step_name,
+            record.content_sha256,
+            record.step_status,
+            json.dumps(record.artifact_payload, ensure_ascii=False)
+            if record.artifact_payload is not None
+            else None,
+            record.updated_at,
+        )
+
     async def mark_idempotency_completed(
         self,
         created_date: date,
@@ -826,20 +926,39 @@ class PostgresRelationalStore:
     ) -> None:
         self._primary = primary_pool
         self._replicas = replica_pools or []
+        self._replica_rr_cursor: int = 0
         self._cdc_mode = cdc_mode
         self._partition_mgr = PostgresPartitionManager(primary_pool)
         self._last_flush_lsn_hex = ZERO_LSN_HEX
         self._last_replica_lsn_hex = ZERO_LSN_HEX
+        self._lsn_history: list[tuple[int, str]] = []
         self._last_lsn_probe_ms: int = 0
+        self._ontology_cache: tuple[float, dict[str, OntologySchemaRule]] | None = None
+
+    def invalidate_ontology_cache(self) -> None:
+        self._ontology_cache = None
+
+    def _record_flush_lsn(self, now_ms: int, lsn_hex: str) -> None:
+        self._last_flush_lsn_hex = lsn_hex
+        self._lsn_history.append((now_ms, lsn_hex))
+        if len(self._lsn_history) > 4096:
+            del self._lsn_history[:-2048]
 
     def current_flush_lsn_hex(self) -> str:
         return self._last_flush_lsn_hex
+
+    def cutoff_lsn_hex(self, quiet_window_ms: int = 0) -> str:
+        if quiet_window_ms <= 0:
+            return self._last_flush_lsn_hex
+        target_ms = int(time.time() * 1000) - int(quiet_window_ms)
+        eligible = [lhex for ts, lhex in self._lsn_history if ts <= target_ms]
+        return eligible[-1] if eligible else ZERO_LSN_HEX
 
     def replica_replay_lsn_hex(self) -> str:
         return self._last_replica_lsn_hex
 
     async def refresh_lsn_watermarks(self, min_interval_ms: int = 50) -> None:
-        """Probe primary WAL flush LSN and replica WAL replay LSN for read-after-write routing."""
+        """Probe primary WAL flush LSN and min replica WAL replay LSN for read-after-write routing."""
         now_ms = int(time.time() * 1000)
         if now_ms - self._last_lsn_probe_ms < min_interval_ms:
             return
@@ -848,38 +967,54 @@ class PostgresRelationalStore:
             async with self._primary.acquire() as conn:
                 if self._cdc_mode == "outbox":
                     scn = await conn.fetchval("SELECT last_value FROM seq_kb_outbox_scn")
-                    self._last_flush_lsn_hex = encode_lsn_hex(1, int_to_pg_lsn(int(scn or 1)), 0xFFFFF)
+                    self._record_flush_lsn(
+                        now_ms, encode_lsn_hex(1, int_to_pg_lsn(int(scn or 1)), 0xFFFFF)
+                    )
                 else:
                     row = await conn.fetchrow(
                         "SELECT timeline_id, pg_current_wal_flush_lsn()::text AS lsn FROM pg_control_checkpoint()"
                     )
                     if row and row["lsn"]:
-                        self._last_flush_lsn_hex = encode_lsn_hex(
-                            int(row["timeline_id"]), str(row["lsn"]), 0xFFFFF
+                        self._record_flush_lsn(
+                            now_ms,
+                            encode_lsn_hex(int(row["timeline_id"]), str(row["lsn"]), 0xFFFFF),
                         )
             if not self._replicas:
                 self._last_replica_lsn_hex = self._last_flush_lsn_hex
             else:
-                async with self._replicas[0].acquire() as rconn:
-                    if self._cdc_mode == "outbox":
-                        rscn = await rconn.fetchval(
-                            "SELECT COALESCE(MAX(commit_scn), 0) FROM kb_outbox_events WHERE created_date >= CURRENT_DATE - 1"
-                        )
-                        self._last_replica_lsn_hex = encode_lsn_hex(
-                            1, int_to_pg_lsn(int(rscn or 0)), 0xFFFFF
-                        )
-                    else:
-                        rrow = await rconn.fetchrow(
-                            """
-                            SELECT timeline_id,
-                                   COALESCE(pg_last_wal_replay_lsn(), pg_current_wal_flush_lsn())::text AS lsn
-                            FROM pg_control_checkpoint()
-                            """
-                        )
-                        if rrow and rrow["lsn"]:
-                            self._last_replica_lsn_hex = encode_lsn_hex(
-                                int(rrow["timeline_id"]), str(rrow["lsn"]), 0xFFFFF
+                rep_lsns: list[str] = []
+                for rpool in self._replicas:
+                    async with rpool.acquire() as rconn:
+                        if self._cdc_mode == "outbox":
+                            rscn = await rconn.fetchval(
+                                "SELECT COALESCE(MAX(commit_scn), 0) FROM kb_outbox_events WHERE created_date >= CURRENT_DATE - 1"
                             )
+                            rval = int(rscn or 0)
+                            rep_lsns.append(
+                                ZERO_LSN_HEX
+                                if rval <= 0
+                                else encode_lsn_hex(1, int_to_pg_lsn(rval), 0xFFFFF)
+                            )
+                        else:
+                            rrow = await rconn.fetchrow(
+                                """
+                                SELECT timeline_id,
+                                       CASE
+                                           WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()::text
+                                           ELSE pg_current_wal_flush_lsn()::text
+                                       END AS lsn
+                                FROM pg_control_checkpoint()
+                                """
+                            )
+                            if rrow and rrow["lsn"]:
+                                rep_lsns.append(
+                                    encode_lsn_hex(
+                                        int(rrow["timeline_id"]), str(rrow["lsn"]), 0xFFFFF
+                                    )
+                                )
+                            else:
+                                rep_lsns.append(ZERO_LSN_HEX)
+                self._last_replica_lsn_hex = min(rep_lsns) if rep_lsns else ZERO_LSN_HEX
         except Exception as exc:
             logging.getLogger(__name__).debug("Watermark LSN probe skipped: %s", exc)
 
@@ -892,7 +1027,9 @@ class PostgresRelationalStore:
                     await session.prepare_lsn_anchor()
                 yield session
                 if session._lsn_allocated:
-                    self._last_flush_lsn_hex = session.allocate_lsn(0xFFFFF)[3]
+                    self._record_flush_lsn(
+                        int(time.time() * 1000), session.allocate_lsn(0xFFFFF)[3]
+                    )
 
     async def acquire_idempotency_lease(
         self,
@@ -993,14 +1130,17 @@ class PostgresRelationalStore:
             )
 
     async def count_active_facts(self) -> int:
-        async with self._primary.acquire() as conn:
+        async with self._read_pool().acquire() as conn:
             val = await conn.fetchval(
                 "SELECT count(*) FROM kb_canonical_facts WHERE valid_to IS NULL AND is_masked = FALSE"
             )
             return int(val or 0)
 
     async def list_active_ontology_rules(self) -> dict[str, OntologySchemaRule]:
-        async with self._primary.acquire() as conn:
+        now_mono = time.monotonic()
+        if self._ontology_cache is not None and now_mono < self._ontology_cache[0]:
+            return copy.deepcopy(self._ontology_cache[1])
+        async with self._read_pool().acquire() as conn:
             rows = await conn.fetch("SELECT * FROM kb_ontology_schemas WHERE is_active = TRUE")
         out: dict[str, OntologySchemaRule] = {}
         for r in rows:
@@ -1016,7 +1156,47 @@ class PostgresRelationalStore:
                 nli_hypothesis_tpl=r["nli_hypothesis_tpl"],
                 is_active=True,
             )
+        self._ontology_cache = (now_mono + 60.0, copy.deepcopy(out))
         return out
+
+    async def list_stuck_queued_documents(
+        self, older_than: datetime, limit: int = 100
+    ) -> list[DocumentRecord]:
+        async with self._primary.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT * FROM kb_documents
+                WHERE ingest_status = 'QUEUED' AND ingested_at <= $1
+                ORDER BY ingested_at ASC
+                LIMIT $2
+                """,
+                older_than,
+                limit,
+            )
+        return [_row_to_doc(r) for r in rows]
+
+    async def list_company_dictionary_terms(self, limit: int = 5000) -> list[str]:
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT canonical_name, normalized_aliases
+                FROM kb_entities
+                WHERE entity_type = 'Company' AND entity_status <> 'MERGED'
+                LIMIT $1
+                """,
+                limit,
+            )
+        terms: list[str] = []
+        seen: set[str] = set()
+        for r in rows:
+            for cand in (r["canonical_name"], *(r["normalized_aliases"] or [])):
+                t = str(cand).strip()
+                if len(t) >= 2 and not t.startswith(("DOC_ID:", "CHUNK_ID:")) and t not in seen:
+                    seen.add(t)
+                    terms.append(t)
+                    if len(terms) >= limit:
+                        return terms
+        return terms
 
     async def list_step_journals(self, doc_id: str, content_sha256: str) -> dict[str, StepJournalRecord]:
         async with self._primary.acquire() as conn:
@@ -1167,9 +1347,9 @@ class PostgresRelationalStore:
         INSERT INTO kb_graph_embeddings (
             model_id, target_type, target_id, semantic_text, embedding,
             type_filter_code, visibility_tier, owner_org_codes, acl_roles,
-            is_active, ver_tli, ver_lsn, ver_seq, updated_at
+            is_active, ver_tli, ver_lsn, ver_seq, updated_at, entity_status
         ) VALUES (
-            $1, $2, $3, $4, $5::vector, $6, $7, $8, $9, $10, $11, $12::pg_lsn, $13, $14
+            $1, $2, $3, $4, $5::vector, $6, $7, $8, $9, $10, $11, $12::pg_lsn, $13, $14, $15
         )
         ON CONFLICT (model_id, target_type, target_id) DO UPDATE SET
             semantic_text = EXCLUDED.semantic_text,
@@ -1182,7 +1362,8 @@ class PostgresRelationalStore:
             ver_tli = EXCLUDED.ver_tli,
             ver_lsn = EXCLUDED.ver_lsn,
             ver_seq = EXCLUDED.ver_seq,
-            updated_at = EXCLUDED.updated_at
+            updated_at = EXCLUDED.updated_at,
+            entity_status = EXCLUDED.entity_status
         WHERE (EXCLUDED.ver_tli, EXCLUDED.ver_lsn, EXCLUDED.ver_seq)
               {cmp_op} (kb_graph_embeddings.ver_tli, kb_graph_embeddings.ver_lsn, kb_graph_embeddings.ver_seq)
         """
@@ -1205,6 +1386,7 @@ class PostgresRelationalStore:
                     r.ver_lsn,
                     r.ver_seq,
                     r.updated_at,
+                    r.entity_status,
                 )
                 if not tag.endswith(" 0"):
                     applied += 1
@@ -1224,6 +1406,7 @@ class PostgresRelationalStore:
         ver_lsn: str,
         ver_seq: int,
         force_overwrite: bool = False,
+        entity_status: str | None = None,
     ) -> int:
         cmp_op = "<=" if force_overwrite else "<"
         async with self._primary.acquire() as conn:
@@ -1234,6 +1417,7 @@ class PostgresRelationalStore:
                     visibility_tier = COALESCE($5, visibility_tier),
                     owner_org_codes = COALESCE($6, owner_org_codes),
                     acl_roles = COALESCE($7, acl_roles),
+                    entity_status = COALESCE($11, entity_status),
                     ver_tli = $8, ver_lsn = $9::pg_lsn, ver_seq = $10, updated_at = now()
                 WHERE model_id = ANY($1::varchar[]) AND target_type = $2 AND target_id = $3
                   AND (ver_tli, ver_lsn, ver_seq) {cmp_op} ($8, $9::pg_lsn, $10)
@@ -1248,6 +1432,7 @@ class PostgresRelationalStore:
                 ver_tli,
                 ver_lsn,
                 ver_seq,
+                entity_status,
             )
             return int(tag.split()[-1])
 
@@ -1390,7 +1575,9 @@ class PostgresRelationalStore:
     def _read_pool(self, use_primary: bool = False) -> asyncpg.Pool:
         if use_primary or FORCE_PRIMARY_READ_VAR.get() or not self._replicas:
             return self._primary
-        return self._replicas[0]
+        idx = self._replica_rr_cursor % len(self._replicas)
+        self._replica_rr_cursor += 1
+        return self._replicas[idx]
 
     async def get_entities_by_ids(
         self, entity_ids: list[str], use_primary: bool = False
@@ -1455,19 +1642,35 @@ class PostgresRelationalStore:
         )
 
     async def find_active_1_to_2_hop_org_matches(
-        self, candidate_person_ids: list[str], co_org_ids: list[str]
+        self,
+        candidate_person_ids: list[str],
+        co_org_ids: list[str],
+        *,
+        caller_org: str | None = None,
+        caller_roles: list[str] | frozenset[str] | None = None,
     ) -> list[str]:
         if not candidate_person_ids or not co_org_ids:
             return []
-        async with self._primary.acquire() as conn:
+        roles_list = list(caller_roles) if caller_roles is not None else None
+        async with self._read_pool().acquire() as conn:
             rows = await conn.fetch(
                 """
-                WITH active_edges AS (
-                    SELECT subj_entity_id AS a, obj_entity_id AS b
-                    FROM kb_canonical_facts WHERE valid_to IS NULL AND is_masked = FALSE
+                WITH visible_facts AS (
+                    SELECT subj_entity_id, obj_entity_id
+                    FROM kb_canonical_facts
+                    WHERE valid_to IS NULL AND is_masked = FALSE
+                      AND (
+                          effective_visibility_tier IN ('PUBLIC_FULL', 'CROSS_ORG_CLUE')
+                          OR (
+                              ($3::varchar IS NULL OR $3 = ANY(owner_org_codes))
+                              AND ($4::text[] IS NULL OR effective_acl_roles && $4::text[])
+                          )
+                      )
+                ),
+                active_edges AS (
+                    SELECT subj_entity_id AS a, obj_entity_id AS b FROM visible_facts
                     UNION ALL
-                    SELECT obj_entity_id AS a, subj_entity_id AS b
-                    FROM kb_canonical_facts WHERE valid_to IS NULL AND is_masked = FALSE
+                    SELECT obj_entity_id AS a, subj_entity_id AS b FROM visible_facts
                 )
                 SELECT DISTINCT p_id FROM (
                     SELECT a AS p_id FROM active_edges
@@ -1480,13 +1683,15 @@ class PostgresRelationalStore:
                 """,
                 candidate_person_ids,
                 co_org_ids,
+                caller_org,
+                roles_list,
             )
         return [r["p_id"] for r in rows]
 
     async def has_visible_fact_for_entity(
         self, entity_id: str, predicate: SecurityFilterPredicate
     ) -> bool:
-        async with self._primary.acquire() as conn:
+        async with self._read_pool().acquire() as conn:
             val = await conn.fetchval(
                 """
                 SELECT 1 FROM kb_canonical_facts
@@ -1760,13 +1965,53 @@ class PostgresRelationalStore:
         doc_categories: list[str] | None = None,
         limit: int = 5,
     ) -> list[CommunityRecord]:
-        all_active = await self.list_active_communities()
+        kw_list = [k.strip() for k in query_keywords if k and k.strip()]
+        ent_list = [e.strip() for e in seed_entity_ids if e and e.strip()]
+        if not kw_list and not ent_list:
+            return []
+        label_patterns = [f"%{k}%" for k in kw_list[:12]]
+        async with self._read_pool().acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT *
+                FROM kb_topic_communities
+                WHERE is_active = TRUE
+                  AND ($3::varchar[] IS NULL OR doc_category = ANY($3::varchar[]))
+                  AND (
+                      keyword_tags && $1::text[]
+                      OR core_entity_ids && $2::text[]
+                      OR ($4::text[] <> '{}'::text[] AND community_label ILIKE ANY($4::text[]))
+                  )
+                """,
+                kw_list,
+                ent_list,
+                doc_categories,
+                label_patterns,
+            )
         scored: list[tuple[int, CommunityRecord]] = []
-        kw_set = set(query_keywords)
-        ent_set = set(seed_entity_ids)
-        for c in all_active:
-            if doc_categories and c.doc_category not in doc_categories:
-                continue
+        kw_set = set(kw_list)
+        ent_set = set(ent_list)
+        for r in rows:
+            c = CommunityRecord(
+                community_id=r["community_id"],
+                parent_community_id=r["parent_community_id"],
+                community_level=int(r["community_level"]),
+                doc_category=r["doc_category"],
+                community_label=r["community_label"],
+                keyword_tags=list(r["keyword_tags"] or []),
+                core_entity_ids=list(r["core_entity_ids"] or []),
+                relation_stats=json.loads(r["relation_stats"])
+                if isinstance(r["relation_stats"], str)
+                else dict(r["relation_stats"] or {}),
+                member_chunk_ids=list(r["member_chunk_ids"] or []),
+                rep_chunk_ids=list(r["rep_chunk_ids"] or []),
+                member_count=int(r["member_count"]),
+                is_active=bool(r["is_active"]),
+                ver_tli=int(r["ver_tli"]),
+                ver_lsn=str(r["ver_lsn"]),
+                ver_seq=int(r["ver_seq"]),
+                updated_at=r["updated_at"],
+            )
             kw_hits = sum(
                 1 for kw in kw_set if kw in c.keyword_tags or kw in c.community_label
             )
@@ -1814,6 +2059,71 @@ class PostgresRelationalStore:
             [_row_to_entity(r) for r in e_rows],
             [_row_to_fact(r) for r in f_rows],
         )
+
+    async def iter_snapshot_batches_for_backfill(
+        self, page_size: int = 500
+    ) -> AsyncIterator[tuple[str, str, list[Any]]]:
+        """Stream cursor-paginated repeatable-read snapshot batches to avoid full-table OOM (#25)."""
+        step = max(1, int(page_size))
+        async with self._primary.acquire() as conn:
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                if self._cdc_mode == "outbox":
+                    scn = await conn.fetchval("SELECT last_value FROM seq_kb_outbox_scn")
+                    snap_hex = encode_lsn_hex(1, int_to_pg_lsn(int(scn or 1)), 0)
+                else:
+                    row = await conn.fetchrow(
+                        "SELECT timeline_id, pg_current_wal_flush_lsn()::text AS lsn FROM pg_control_checkpoint()"
+                    )
+                    snap_hex = encode_lsn_hex(int(row["timeline_id"]), str(row["lsn"]), 0)
+                yield "META", snap_hex, []
+
+                last_cid = ""
+                while True:
+                    c_rows = await conn.fetch(
+                        """
+                        SELECT * FROM kb_chunks
+                        WHERE is_active = TRUE AND chunk_id > $1
+                        ORDER BY chunk_id ASC LIMIT $2
+                        """,
+                        last_cid,
+                        step,
+                    )
+                    if not c_rows:
+                        break
+                    last_cid = str(c_rows[-1]["chunk_id"])
+                    yield "CHUNK", snap_hex, [_row_to_chunk(r) for r in c_rows]
+
+                last_eid = ""
+                while True:
+                    e_rows = await conn.fetch(
+                        """
+                        SELECT * FROM kb_entities
+                        WHERE entity_status <> 'MERGED' AND entity_id > $1
+                        ORDER BY entity_id ASC LIMIT $2
+                        """,
+                        last_eid,
+                        step,
+                    )
+                    if not e_rows:
+                        break
+                    last_eid = str(e_rows[-1]["entity_id"])
+                    yield "ENTITY", snap_hex, [_row_to_entity(r) for r in e_rows]
+
+                last_fid = ""
+                while True:
+                    f_rows = await conn.fetch(
+                        """
+                        SELECT * FROM kb_canonical_facts
+                        WHERE valid_to IS NULL AND is_masked = FALSE AND fact_id > $1
+                        ORDER BY fact_id ASC LIMIT $2
+                        """,
+                        last_fid,
+                        step,
+                    )
+                    if not f_rows:
+                        break
+                    last_fid = str(f_rows[-1]["fact_id"])
+                    yield "FACT", snap_hex, [_row_to_fact(r) for r in f_rows]
 
     async def list_snapshot_for_leiden(
         self, doc_category: str
@@ -1970,7 +2280,7 @@ class PostgresRelationalStore:
             target_type = "ENTITY" if kind == "ENTITY" else "FACT"
             rows = await conn.fetch(
                 """
-                SELECT target_id, visibility_tier,
+                SELECT target_id, visibility_tier, COALESCE(entity_status, 'VERIFIED') AS entity_status,
                        fn_format_lsn_hex(ver_tli, ver_lsn, ver_seq) AS lsn_hex
                 FROM kb_graph_embeddings
                 WHERE model_id = $1 AND target_type = $2 AND is_active = TRUE
@@ -1985,11 +2295,11 @@ class PostgresRelationalStore:
                 comp.ver_seq,
             )
             if target_type == "ENTITY":
-                ents = await self.get_entities_by_ids([r["target_id"] for r in rows], use_primary=False)
+                # Independent derived-table verification without joining `kb_entities` (#27)
                 return {
                     r["target_id"]: (
                         hashlib.md5(
-                            f"ENTITY|{r['target_id']}|{ents[r['target_id']].entity_status if r['target_id'] in ents else 'VERIFIED'}|{r['lsn_hex']}".encode()
+                            f"ENTITY|{r['target_id']}|{r.get('entity_status') or 'VERIFIED'}|{r['lsn_hex']}".encode()
                         ).hexdigest(),
                         r["lsn_hex"],
                     )
@@ -2054,7 +2364,7 @@ class PostgresRelationalStore:
             )
 
     async def list_audit_logs(self, limit: int = 100) -> list[AuditLogRecord]:
-        async with self._primary.acquire() as conn:
+        async with self._read_pool().acquire() as conn:
             rows = await conn.fetch(
                 "SELECT * FROM kb_query_audit_log ORDER BY created_at DESC LIMIT $1", limit
             )

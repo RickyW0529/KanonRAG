@@ -217,6 +217,8 @@ class FactRecord:
     base_visibility_tier: str | None = None
     base_owner_org_codes: list[str] = field(default_factory=list)
     base_acl_roles: list[str] = field(default_factory=list)
+    has_structured_support: bool = False
+    chunk_evidence_map: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -313,6 +315,7 @@ class GraphEmbeddingRecord:
     ver_lsn: str
     ver_seq: int
     updated_at: datetime
+    entity_status: str | None = None
 
 
 @dataclass(slots=True)
@@ -510,6 +513,7 @@ class RawRecallBundle:
     vector_chunks: list[tuple[ChunkRecord, float]] = field(default_factory=list)
     community_rep_chunk_ids: set[str] = field(default_factory=set)
     matched_communities: list[CommunityRecord] = field(default_factory=list)
+    parent_community_labels: dict[str, str] = field(default_factory=dict)
     parent_chunks: dict[str, ChunkRecord] = field(default_factory=dict)
     chunks_by_id: dict[str, ChunkRecord] = field(default_factory=dict)
 
@@ -521,5 +525,6 @@ class RankedSubgraphBundle:
     chunks: list[tuple[ChunkRecord, float, str]] = field(default_factory=list)  # (chunk, score, expansion_source)
     parent_chunks: dict[str, ChunkRecord] = field(default_factory=dict)
     matched_communities: list[CommunityRecord] = field(default_factory=list)
+    parent_community_labels: dict[str, str] = field(default_factory=dict)
     was_archived_map: dict[str, bool] = field(default_factory=dict)
     truncated_supernode_ids: list[str] = field(default_factory=list)

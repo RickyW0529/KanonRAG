@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
-from kanonrag.core.domain.enums import VisibilityTier
+from kanonrag.core.domain.enums import EntityType, VisibilityTier
 from kanonrag.core.domain.models import (
     ChunkRecord,
     DocumentRecord,
@@ -16,12 +17,107 @@ from kanonrag.core.domain.models import (
 from kanonrag.storage.ports.interfaces import RelationalStorePort
 
 
+def sanitize_policy_entity_for_caller(
+    ent: EntityRecord,
+    dmap: dict[str, DocumentRecord],
+    predicate: SecurityFilterPredicate,
+) -> EntityRecord | None:
+    """Mask raw `doc_title` on `PolicyDoc` / `Clause` entities when caller lacks chunk-level access."""
+    if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+        return ent
+    doc_ids = [
+        al.split(":", 1)[1]
+        for al in ent.normalized_aliases
+        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+    ]
+    if not doc_ids:
+        return ent
+    docs = [dmap[did] for did in doc_ids if did in dmap]
+    if not docs:
+        return ent
+
+    if not any(
+        predicate.allow_graph_or_fact(d.visibility_tier, [d.org_code], d.acl_roles)
+        for d in docs
+    ):
+        return None
+
+    if any(predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles) for d in docs):
+        return ent
+
+    # Caller only has `CROSS_ORG_CLUE` visibility — replace sensitive `doc_title` with `masked_doc_title`
+    clue_doc = next(
+        (
+            d
+            for d in docs
+            if predicate.allow_graph_or_fact(d.visibility_tier, [d.org_code], d.acl_roles)
+        ),
+        docs[0],
+    )
+    masked_base = clue_doc.masked_doc_title or f"跨机构制度线索-{clue_doc.org_code}"
+    if ent.entity_type == EntityType.POLICY_DOC.value:
+        safe_name = masked_base
+    else:
+        suffix = ""
+        if clue_doc.doc_title and ent.canonical_name.startswith(clue_doc.doc_title):
+            suffix = ent.canonical_name[len(clue_doc.doc_title) :].strip()
+        if not suffix:
+            suffix = next(
+                (
+                    al
+                    for al in ent.normalized_aliases
+                    if not al.startswith(("DOC_ID:", "CHUNK_ID:"))
+                    and al not in {clue_doc.doc_title, clue_doc.doc_no or ""}
+                ),
+                "",
+            )
+        safe_name = f"{masked_base} {suffix}".strip() if suffix else masked_base
+
+    forbidden_raw = {
+        x
+        for d in docs
+        for x in (d.doc_title, d.doc_no)
+        if x
+    }
+    safe_aliases = [
+        al
+        for al in ent.normalized_aliases
+        if al not in forbidden_raw
+        and not any(raw_t and raw_t in al for raw_t in (d.doc_title for d in docs if d.doc_title))
+    ]
+    if masked_base not in safe_aliases:
+        safe_aliases.append(masked_base)
+    return replace(ent, canonical_name=safe_name, normalized_aliases=safe_aliases)
+
+
 class VisibilityMaskingGuard:
     """Enforces defense-in-depth authorization checks and cross-org clue field stripping."""
 
     def __init__(self, relational: RelationalStorePort) -> None:
         self._relational = relational
         self.sec_isolated_blocked_total: int = 0
+
+    async def sanitize_entities_for_caller(
+        self,
+        entities_by_id: dict[str, EntityRecord],
+        predicate: SecurityFilterPredicate,
+    ) -> dict[str, EntityRecord]:
+        doc_ids = list(
+            dict.fromkeys(
+                al.split(":", 1)[1]
+                for ent in entities_by_id.values()
+                if ent.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
+                for al in ent.normalized_aliases
+                if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+            )
+        )
+        dmap = await self._relational.get_documents_map(doc_ids) if doc_ids else {}
+        out: dict[str, EntityRecord] = {}
+        for eid, ent in entities_by_id.items():
+            safe_ent = sanitize_policy_entity_for_caller(ent, dmap, predicate)
+            if safe_ent is not None:
+                out[eid] = safe_ent
+        return out
 
     async def partition_and_mask_facts(
         self,
@@ -65,16 +161,55 @@ class VisibilityMaskingGuard:
                 continue
 
             if is_authorized:
+                allowed_cids: list[str] = []
                 doc_title: str | None = None
                 for cid in f.source_chunk_ids:
                     chk = chunk_map.get(cid)
                     if chk and chk.is_active and predicate.allow_chunk(
                         chk.visibility_tier, chk.org_code, chk.acl_roles
                     ):
-                        d = doc_map.get(chk.doc_id)
-                        if d:
-                            doc_title = d.doc_title
-                            break
+                        allowed_cids.append(cid)
+                        if doc_title is None:
+                            d = doc_map.get(chk.doc_id)
+                            if d:
+                                doc_title = d.doc_title
+
+                ev_map = f.chunk_evidence_map or {}
+                quote_out: str | None = None
+                tref_out: str | None = None
+                resolved_from_allowed = False
+                for cid in allowed_cids:
+                    ev = ev_map.get(cid)
+                    if isinstance(ev, dict) and (
+                        ev.get("verbatim_quote") is not None or ev.get("table_cell_ref") is not None
+                    ):
+                        quote_out = ev.get("verbatim_quote")
+                        tref_out = ev.get("table_cell_ref")
+                        resolved_from_allowed = True
+                        break
+
+                if not resolved_from_allowed and "__structured__" in ev_map and (
+                    not f.base_visibility_tier
+                    or predicate.auth_fact_full_detail(
+                        f.base_visibility_tier, f.base_owner_org_codes, f.base_acl_roles
+                    )
+                ):
+                    sev = ev_map["__structured__"]
+                    if isinstance(sev, dict):
+                        quote_out = sev.get("verbatim_quote")
+                        tref_out = sev.get("table_cell_ref")
+                        resolved_from_allowed = True
+
+                if not resolved_from_allowed and len(allowed_cids) == len(f.source_chunk_ids):
+                    if not f.source_chunk_ids:
+                        if not f.base_visibility_tier or predicate.auth_fact_full_detail(
+                            f.base_visibility_tier, f.base_owner_org_codes, f.base_acl_roles
+                        ):
+                            quote_out = f.verbatim_quote
+                            tref_out = f.table_cell_ref
+                    else:
+                        quote_out = f.verbatim_quote
+                        tref_out = f.table_cell_ref
 
                 entry: dict[str, Any] = {
                     "fact_id": f.fact_id,
@@ -96,9 +231,9 @@ class VisibilityMaskingGuard:
                     entry["report_publish_date"] = (
                         f.report_publish_date.isoformat() if f.report_publish_date else None
                     )
-                    entry["source_chunk_ids"] = list(f.source_chunk_ids)
-                    entry["verbatim_quote"] = f.verbatim_quote
-                    entry["table_cell_ref"] = f.table_cell_ref
+                    entry["source_chunk_ids"] = allowed_cids
+                    entry["verbatim_quote"] = quote_out
+                    entry["table_cell_ref"] = tref_out
                     entry["doc_title"] = doc_title
                 if include_relevance_score:
                     entry["relevance_score"] = round(float(score), 3)

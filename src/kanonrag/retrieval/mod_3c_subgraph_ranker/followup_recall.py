@@ -75,31 +75,51 @@ class Mod3CSubgraphRanker:
             and not ctx.followup_executed
             and ctx.remaining_ms() > self._settings.query_followup_min_remaining_ms
         ):
-            followup_terms = await self._detect_novel_followup_clues(plan, bundle, ranked)
-            if followup_terms:
-                ctx.followup_executed = True
-                timeout_sec = self._settings.query_followup_hard_timeout_ms / 1000.0
-                try:
-                    new_hits = await asyncio.wait_for(
-                        self._relational.search_chunks_lexical(
-                            followup_terms,
-                            plan.security_predicate,
-                            doc_categories=plan.doc_categories,
-                            limit=15,
-                        ),
-                        timeout=timeout_sec,
+            timeout_sec = self._settings.query_followup_hard_timeout_ms / 1000.0
+            try:
+                async def _execute_bounded_followup() -> list[tuple[ChunkRecord, float]]:
+                    followup_terms = await self._detect_novel_followup_clues(
+                        plan, bundle, ranked
                     )
+                    if not followup_terms:
+                        return []
+                    ctx.followup_executed = True
+                    hits = await self._relational.search_chunks_lexical(
+                        followup_terms,
+                        plan.security_predicate,
+                        doc_categories=plan.doc_categories,
+                        limit=15,
+                    )
+                    missing_pids = [
+                        nchk.parent_chunk_id
+                        for nchk, _ in hits
+                        if nchk.parent_chunk_id and nchk.parent_chunk_id not in bundle.parent_chunks
+                    ]
+                    if missing_pids:
+                        pmap = await self._relational.get_chunks_map(list(set(missing_pids)))
+                        bundle.parent_chunks.update(pmap)
+                    return hits
+
+                new_hits = await asyncio.wait_for(
+                    _execute_bounded_followup(), timeout=timeout_sec
+                )
+                if new_hits:
                     existing_cids = {c.chunk_id for c in ordered_chunks}
                     novel_chunks: list[ChunkRecord] = []
-                    for nchk, lscore in new_hits:
+                    for nchk, _lscore in new_hits:
                         if nchk.chunk_id not in existing_cids:
                             existing_cids.add(nchk.chunk_id)
                             novel_chunks.append(nchk)
                             bundle.chunks_by_id[nchk.chunk_id] = nchk
                             exp_src[nchk.chunk_id] = "FOLLOWUP_RECALL"
                             rrf_scores[nchk.chunk_id] = 0.012
+                            if nchk.parent_chunk_id and nchk.parent_chunk_id in bundle.parent_chunks:
+                                struct_edges.append((nchk.chunk_id, nchk.parent_chunk_id, 0.60))
                     if novel_chunks:
-                        merged_chunks = [*ordered_chunks[: max(0, 200 - len(novel_chunks))], *novel_chunks]
+                        merged_chunks = [
+                            *ordered_chunks[: max(0, 200 - len(novel_chunks))],
+                            *novel_chunks,
+                        ]
                         ranked, _ = run_tripartite_appr(
                             bundle=bundle,
                             ordered_chunks=merged_chunks,
@@ -110,10 +130,13 @@ class Mod3CSubgraphRanker:
                             rrf_scores=rrf_scores,
                             ontology_rules=ontology_rules,
                             max_iters=10,
-                            warm_start_r=converged_r if isinstance(converged_r, np.ndarray) else None,
+                            warm_start_r=(
+                                converged_r if isinstance(converged_r, np.ndarray) else None
+                            ),
                         )
-                except Exception:
-                    ctx.mark_degraded(DegradedOperator.FOLLOWUP_RECALL.value)
+            except Exception:
+                ctx.followup_executed = True
+                ctx.mark_degraded(DegradedOperator.FOLLOWUP_RECALL.value)
 
         return ranked
 
@@ -151,8 +174,15 @@ class Mod3CSubgraphRanker:
         for dn in cand_doc_nos[:3]:
             async with self._relational.transaction() as tx:
                 matched_docs = await tx.find_documents_by_no_or_title(dn)
+            auth_docs = [
+                d
+                for d in matched_docs
+                if plan.security_predicate.allow_chunk(
+                    d.visibility_tier, d.org_code, d.acl_roles
+                )
+            ]
             if (
-                any(d.doc_id not in present_doc_ids for d in matched_docs) or not matched_docs
+                any(d.doc_id not in present_doc_ids for d in auth_docs) or not auth_docs
             ) and dn not in clues:
                 clues.append(dn)
 

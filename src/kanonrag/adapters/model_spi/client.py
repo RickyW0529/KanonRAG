@@ -68,17 +68,95 @@ EXTRACTION_TOP_SCHEMA: dict[str, Any] = {
 }
 
 
+def build_dynamic_extraction_schema(
+    ontology_rules: dict[str, OntologySchemaRule],
+) -> dict[str, Any]:
+    """Assemble `/spi/v1/extract` top-level JSON schema dynamically from active Table 1 rules."""
+    active_rules = [r for r in ontology_rules.values() if r.is_active] or list(
+        ontology_rules.values()
+    )
+    rel_enum = sorted({r.rel_type for r in active_rules}) or [
+        "LEGAL_REP_OF",
+        "KINSHIP_WITH",
+        "HOLDS_SHARE",
+        "GUARANTEES",
+        "IMPLICIT_ASSOC",
+        "SUPERSEDES",
+        "SUPPLEMENTS",
+        "REFERS_TO",
+    ]
+    subj_enum = sorted({t for r in active_rules for t in r.allowed_subj_types}) or [
+        "Company",
+        "Person",
+        "PolicyDoc",
+        "Clause",
+    ]
+    obj_enum = sorted({t for r in active_rules for t in r.allowed_obj_types}) or [
+        "Company",
+        "Person",
+        "PolicyDoc",
+        "Clause",
+    ]
+    return {
+        "type": "object",
+        "required": ["extractions"],
+        "properties": {
+            "extractions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": [
+                        "subj_name",
+                        "subj_type",
+                        "rel_type",
+                        "obj_name",
+                        "obj_type",
+                        "evidence_type",
+                    ],
+                    "properties": {
+                        "subj_name": {"type": "string", "minLength": 1},
+                        "subj_type": {"enum": subj_enum},
+                        "subj_cert_no": {"type": ["string", "null"]},
+                        "rel_type": {"enum": rel_enum},
+                        "rel_sub_type": {"type": "string"},
+                        "obj_name": {"type": "string", "minLength": 1},
+                        "obj_type": {"enum": obj_enum},
+                        "obj_cert_no": {"type": ["string", "null"]},
+                        "external_biz_key": {"type": "string"},
+                        "valid_from": {"type": ["string", "null"]},
+                        "valid_to": {"type": ["string", "null"]},
+                        "rel_props": {"type": "object"},
+                        "evidence_type": {"enum": ["TEXT_QUOTE", "TABLE_CELL"]},
+                        "verbatim_quote": {"type": ["string", "null"]},
+                        "table_cell_ref": {"type": ["object", "null"]},
+                    },
+                },
+            }
+        },
+    }
+
+
 def validate_and_normalize_vector(vec: list[float], expected_dim: int = 1024) -> list[float]:
-    """Validate dimension & L2 unit norm; renormalize if |norm - 1.0| > 1e-3, reject zero vector."""
-    if len(vec) != expected_dim:
-        raise ValueError(f"Expected {expected_dim}-dim vector, got {len(vec)}")
-    sq_sum = sum(float(x) * float(x) for x in vec)
+    """Validate dimension & L2 unit norm; renormalize if |norm - 1.0| > 1e-3, reject zero/null/NaN/Inf."""
+    if not isinstance(vec, (list, tuple)) or len(vec) != expected_dim:
+        got = len(vec) if isinstance(vec, (list, tuple)) else type(vec).__name__
+        raise ValueError(f"Expected {expected_dim}-dim vector, got {got}")
+    floats: list[float] = []
+    sq_sum = 0.0
+    for x in vec:
+        if x is None or isinstance(x, bool):
+            raise ValueError("Null or boolean element in embedding vector rejected by ADP-OUT")
+        fx = float(x)
+        if not math.isfinite(fx):
+            raise ValueError("Non-finite (NaN/Inf) element in embedding vector rejected by ADP-OUT")
+        floats.append(fx)
+        sq_sum += fx * fx
     norm = math.sqrt(sq_sum)
     if norm < 1e-9 or not math.isfinite(norm):
         raise ValueError("Zero or non-finite embedding vector rejected by ADP-OUT contract")
     if abs(norm - 1.0) > 1e-3:
-        return [float(x) / norm for x in vec]
-    return [float(x) for x in vec]
+        return [fx / norm for fx in floats]
+    return floats
 
 
 class ModelSPIClient:
@@ -116,6 +194,7 @@ class ModelSPIClient:
 
         rem_ms = ctx.remaining_ms()
         if rem_ms <= 90:
+            ctx.mark_degraded(DegradedOperator.EMBEDDING_RECALL_SKIPPED.value)
             return None
 
         primary_timeout_ms = min(300, max(20, rem_ms - 80))
@@ -162,6 +241,7 @@ class ModelSPIClient:
                     vec, _ = await _call(True)
                     ctx.mark_degraded(DegradedOperator.EMBEDDING_BACKUP_USED.value)
                     return vec
+                ctx.mark_degraded(DegradedOperator.EMBEDDING_RECALL_SKIPPED.value)
                 return None
 
             # Primary still in-flight at 120ms: fire hedged backup if budget & slots permit
@@ -180,11 +260,13 @@ class ModelSPIClient:
                             if used_backup:
                                 ctx.mark_degraded(DegradedOperator.EMBEDDING_BACKUP_USED.value)
                             return vec
+                ctx.mark_degraded(DegradedOperator.EMBEDDING_RECALL_SKIPPED.value)
                 return None
             else:
                 vec, _ = await primary_task
                 return vec
         except (Exception, PoolExhaustedError):
+            ctx.mark_degraded(DegradedOperator.EMBEDDING_RECALL_SKIPPED.value)
             return None
         finally:
             for task in (primary_task, backup_task):
@@ -235,7 +317,12 @@ class ModelSPIClient:
                 if len(raw_vecs) != len(batch):
                     raise UpstreamModelUnavailableError("Embedding SPI batch length mismatch")
             for v in raw_vecs:
-                results.append(validate_and_normalize_vector(v, dims))
+                try:
+                    results.append(validate_and_normalize_vector(v, dims))
+                except (TypeError, ValueError) as exc:
+                    raise UpstreamModelUnavailableError(
+                        f"Embedding SPI returned invalid vector: {exc}"
+                    ) from exc
         return results
 
     async def rerank_online(
@@ -274,8 +361,21 @@ class ModelSPIClient:
                 },
                 timeout_ms=timeout_ms,
             )
+            if resp.get("model_id") != model_id:
+                raise ValueError("Rerank SPI model_id contract mismatch")
             items = resp.get("results") or []
-            return {str(it["id"]): float(it["rerank_score"]) for it in items}
+            parsed_scores: dict[str, float] = {}
+            for it in items:
+                if not isinstance(it, dict) or it.get("id") is None:
+                    raise ValueError("Malformed rerank result item")
+                raw_sc = it.get("rerank_score")
+                if raw_sc is None or isinstance(raw_sc, bool):
+                    raise ValueError("Null rerank_score rejected")
+                sc_val = float(raw_sc)
+                if not math.isfinite(sc_val):
+                    raise ValueError("Non-finite rerank_score rejected")
+                parsed_scores[str(it["id"])] = sc_val
+            return parsed_scores
         except Exception:
             ctx.mark_degraded(DegradedOperator.RERANK.value)
             return None
@@ -296,9 +396,11 @@ class ModelSPIClient:
         if len(raw_text.strip()) < 12 and ctype != ChunkType.TABLE_BLOCK.value:
             return []
 
+        dynamic_schema = build_dynamic_extraction_schema(ontology_rules)
         req_body = {
             "schema_version": next(
-                (r.ontology_version for r in ontology_rules.values()), "v1.0"
+                (r.ontology_version for r in ontology_rules.values() if r.is_active),
+                next((r.ontology_version for r in ontology_rules.values()), "v1.0"),
             ),
             "doc_metadata": doc_metadata,
             "chunk": {
@@ -307,7 +409,7 @@ class ModelSPIClient:
                 "contextualized_text": chunk_dict["contextualized_text"],
                 "table_coord_meta": chunk_dict.get("table_coord_meta"),
             },
-            "allowed_relations_schema": EXTRACTION_TOP_SCHEMA,
+            "allowed_relations_schema": dynamic_schema,
         }
 
         resp: dict[str, Any] | None = None
@@ -318,7 +420,7 @@ class ModelSPIClient:
             else:
                 cand = await self._pools.post_offline("extract", "/spi/v1/extract", req_body)
             try:
-                jsonschema.validate(instance=cand, schema=EXTRACTION_TOP_SCHEMA)
+                jsonschema.validate(instance=cand, schema=dynamic_schema)
                 resp = cand
                 break
             except jsonschema.ValidationError as err:
@@ -332,7 +434,12 @@ class ModelSPIClient:
         for item in resp.get("extractions", []):
             rel_type = item.get("rel_type")
             rule = ontology_rules.get(rel_type)
-            if rule is None:
+            if rule is None or not rule.is_active:
+                continue
+            if (
+                item.get("subj_type") not in rule.allowed_subj_types
+                or item.get("obj_type") not in rule.allowed_obj_types
+            ):
                 continue
             rel_props = item.get("rel_props") or {}
             try:
@@ -366,26 +473,38 @@ class ModelSPIClient:
                     "/spi/v1/nli-score",
                     {"model_id": model_id, "pairs": sub_batch},
                 )
+                if resp.get("model_id") != model_id:
+                    raise UpstreamModelUnavailableError("NLI SPI model_id contract mismatch")
                 return resp.get("scores") or []
 
+            def _collect_valid_scores(
+                raw_scores: list[dict[str, Any]], allowed: set[str]
+            ) -> set[str]:
+                accepted: set[str] = set()
+                for sc in raw_scores:
+                    if not isinstance(sc, dict):
+                        continue
+                    pid = str(sc.get("pair_id", ""))
+                    raw_prob = sc.get("entailment_prob")
+                    if raw_prob is None or isinstance(raw_prob, bool):
+                        continue
+                    try:
+                        prob = float(raw_prob)
+                    except (TypeError, ValueError):
+                        continue
+                    if pid in allowed and math.isfinite(prob) and 0.0 <= prob <= 1.0:
+                        out[pid] = round(prob, 3)
+                        accepted.add(pid)
+                return accepted
+
             scores = await _invoke(batch)
-            got_ids: set[str] = set()
-            for sc in scores:
-                pid = str(sc.get("pair_id", ""))
-                prob = float(sc.get("entailment_prob", -1.0))
-                if pid in expected_ids and 0.0 <= prob <= 1.0:
-                    out[pid] = round(prob, 3)
-                    got_ids.add(pid)
+            got_ids = _collect_valid_scores(scores, expected_ids)
 
             missing_ids = expected_ids - got_ids
             if missing_ids:
                 retry_batch = [p for p in batch if p["pair_id"] in missing_ids]
                 retry_scores = await _invoke(retry_batch)
-                for sc in retry_scores:
-                    pid = str(sc.get("pair_id", ""))
-                    prob = float(sc.get("entailment_prob", -1.0))
-                    if pid in missing_ids and 0.0 <= prob <= 1.0:
-                        out[pid] = round(prob, 3)
+                _collect_valid_scores(retry_scores, missing_ids)
 
             still_missing = expected_ids - set(out.keys())
             if still_missing:

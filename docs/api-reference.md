@@ -14,7 +14,7 @@
 | `X-Request-Deadline-Ms` | 全部接口 | 条件 | Unix 毫秒时间戳；未传时只读接口按 `recv_ms + 2000`、写入接口按 `recv_ms + 10000` 计算；入口剩余 `< 150ms` 直接返回 `503` |
 | `Idempotency-Key` | 5 个写入治理接口 | 是 | `^[A-Za-z0-9_.:-]{8,128}$`，缺失或越界返回 `400` |
 | `X-Trace-Id` | 全部接口 | 否 | `^[A-Za-z0-9_-]{16,64}$`，未传时服务端按 `"trc_" + uuid7_hex` 生成并回写响应头 |
-| `X-Governance-Override-Token` | `facts:batch` | 否 | 治理管理员签发的 HMAC 临时放行令牌，用于核查确认后跳过本批滑动窗比例熔断 |
+| `X-Governance-Override-Token` | `facts:batch` | 否 | 治理管理员签发的 `gov2` HMAC 临时放行令牌（绑定 `batch_source`、过期时间戳、规范化请求 `request_sha256` 与一次性 `nonce`），用于核查确认后单次跳过本批滑动窗比例熔断 |
 
 ---
 
@@ -62,31 +62,31 @@
 
 ### 3.2 `POST /v1/query/entities:resolve`
 主体名称与证件号消歧。
-- **请求字段**：`items[]`（`1..100` 项，每项含 `mention_key`、可选 `entity_type`、`name` 与 `cert_no` 至少填一项、可选 `co_occurring_org_entity_ids`）。
-- **响应字段**：`trace_id`、`graph_lsn`、`doc_lsn`、`results[]`（含 `mention_key`、`match_type`、`redirected_from_id`、`canonical_entity`）。仅关联未授权 `STRICT_ISOLATED` 事实的 `PROVISIONAL` 主体统一返回 `UNRESOLVED`。
+- **请求字段**：`items[]`（`1..100` 项，每项含 `mention_key`、可选 `entity_type`、`name` 与 `cert_no` 至少填一项、可选 `co_occurring_org_entity_ids`）、`min_watermark_lsn`（选填，25 位大写十六进制）。
+- **响应字段**：`trace_id`、`graph_lsn`、`doc_lsn`、`degraded_operators[]`、`results[]`（含 `mention_key`、`match_type`、`redirected_from_id`、`canonical_entity`）。仅关联未授权 `STRICT_ISOLATED` 事实的 `PROVISIONAL` 主体及无共现机构核验的裸姓名自然人统一返回 `UNRESOLVED`。
 
 ### 3.3 `POST /v1/query/subgraph:traverse`
 受限多跳现行子图遍历。
-- **请求字段**：`start_entity_ids`（`1..20` 个）、`max_hops`（`1..3`）、`rel_types`（8 类关系子集）、`direction`（`OUTBOUND`/`INBOUND`/`BOTH`）、`counterpart_entity_ids`（`1..50` 个，用于活跃度数 `>= 2000` 大节点的反向邻接求交）、`max_edges`（默认 `200`，`1..500`）。
+- **请求字段**：`start_entity_ids`（`1..20` 个）、`max_hops`（`1..3`）、`rel_types`（8 类关系子集）、`direction`（`OUTBOUND`/`INBOUND`/`BOTH`）、`counterpart_entity_ids`（`1..50` 个，用于活跃度数 `>= 2000` 大节点的反向邻接求交）、`max_edges`（默认 `200`，`1..500`）、`min_watermark_lsn`（选填，25 位大写十六进制）。
 - **响应字段**：`trace_id`、`graph_lsn`、`doc_lsn`、`degraded_operators[]`、`truncated_supernode_ids[]`、`nodes[]`、`verified_edges[]`、`cross_org_clue_edges[]`。
 
 ### 3.4 `POST /v1/query/documents:hybrid`
 目录树、主题社区与交叉引用扩展文档检索。
-- **请求字段**：`query`、`doc_categories`、`filter_org_codes`、`doc_ids`、`include_topic_communities`（默认 `true`）、`expand_references`（默认 `true`）、`top_k`（默认 `15`，`1..50`）。
-- **响应字段**：`trace_id`、`graph_lsn`、`doc_lsn`、`degraded_operators[]`、`matched_communities[]`、`chunks[]`（附带 `expansion_source` 标识：`DIRECT_HIT`、`TOPIC_COMMUNITY`、`PARENT_SECTION`、`SUPPLEMENTS_1HOP`、`REFERS_TO_1HOP`）。
+- **请求字段**：`query`、`doc_categories`、`filter_org_codes`、`doc_ids`、`include_topic_communities`（默认 `true`）、`expand_references`（默认 `true`）、`top_k`（默认 `15`，`1..50`）、`min_watermark_lsn`（选填，25 位大写十六进制）。
+- **响应字段**：`trace_id`、`graph_lsn`、`doc_lsn`、`degraded_operators[]`、`matched_communities[]`（二级社区命中时附带 `parent_community_id` 与脱敏后的 `parent_community_label`）、`chunks[]`（附带 `expansion_source` 标识：`DIRECT_HIT`、`TOPIC_COMMUNITY`、`PARENT_SECTION`、`SUPPLEMENTS_1HOP`、`REFERS_TO_1HOP`）。
 
 ### 3.5 `POST /v1/query/snapshot:history`
 双时态历史时点回溯。
-- **请求字段**：`entity_ids`（`1..20` 个）、`as_of_valid_date`（必填，`YYYY-MM-DD`）、`as_of_ingested_at`（选填 ISO-8601 时间戳，默认取当前服务器时刻）、`rel_types`、`hops`（默认 `1`，`1..2`）。
-- **响应字段**：`trace_id`、`as_of_valid_date`、`as_of_ingested_at`、`graph_lsn`、`doc_lsn`、`entities[]`、`verified_facts[]`（含 `was_archived_in_current_view` 布尔标记）、`cross_org_clues[]`。
+- **请求字段**：`entity_ids`（`1..20` 个）、`as_of_valid_date`（必填，`YYYY-MM-DD`）、`as_of_ingested_at`（选填 ISO-8601 时间戳，默认取当前服务器时刻）、`rel_types`、`hops`（默认 `1`，`1..2`）、`min_watermark_lsn`（选填，25 位大写十六进制）。
+- **响应字段**：`trace_id`、`as_of_valid_date`、`as_of_ingested_at`、`graph_lsn`、`doc_lsn`、`degraded_operators[]`、`entities[]`、`verified_facts[]`（含 `was_archived_in_current_view` 布尔标记）、`cross_org_clues[]`。
 
 ---
 
 ## 4. 写入与治理接口（`GW-WRITE`）
 
 ### 4.1 `POST /v1/ingestion/documents`
-提交原始非结构化文档元数据与对象存储地址。
-- 合格原始凭证（`POLICY_ORIGINAL` / `REPORT_ORIGINAL` / `AUDIT_ARCHIVE` / `EXTERNAL_FILING`）登记为 `QUEUED` 并返回 HTTP `202 Accepted`；同 `doc_id` 且同 `content_sha256` 的已索引文档仅修改权限或标题时原地联动刷新切片与事实可见性并返回 HTTP `200 OK`；`AI_DERIVED_SUMMARY` 置为 `BLOCKED` 并返回 HTTP `200 OK`。
+提交原始非结构化文档元数据与对象存储地址（`content_uri` 须为合法 `s3://kb-raw-docs/<key>` 对象路径；`CROSS_ORG_CLUE` 可选传 `sensitive_entity_names[]` 执行脱敏标题强校验）。
+- 合格原始凭证（`POLICY_ORIGINAL` / `REPORT_ORIGINAL` / `AUDIT_ARCHIVE` / `EXTERNAL_FILING`）登记为 `QUEUED` 并返回 HTTP `202 Accepted`；同 `doc_id` 且同 `content_sha256` 的已索引文档修改权限、文号或标题时原地联动刷新切片与事实可见性（标题或文号变更时同步重算 `contextualized_text`、`tsv_tokens` 与表 7/表 8 向量）并返回 HTTP `200 OK`；`AI_DERIVED_SUMMARY` 置为 `BLOCKED` 并返回 HTTP `200 OK`。
 
 ### 4.2 `POST /v1/ingestion/facts:batch`
 结构化实体与双时态事实批量同步。

@@ -5,29 +5,69 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
+from aiokafka import (
+    AIOKafkaConsumer,
+    AIOKafkaProducer,
+    ConsumerRebalanceListener,
+    TopicPartition,
+)
 
+from kanonrag.core.codecs.ids import parse_and_validate_s3_uri
 from kanonrag.core.domain.models import CdcEventEnvelope
 
 CDC_TOPIC = "kb.cdc.events.v1"
 DOC_PARSE_TOPIC = "kb.doc.parse.v1"
+_ALLOWED_S3_BUCKETS = ("kb-raw-docs", "kb-step-journal")
+
+
+class _CdcRebalanceListener(ConsumerRebalanceListener):
+    def __init__(
+        self,
+        domain: str,
+        callback: Callable[[str, list[int]], Awaitable[None]] | None,
+    ) -> None:
+        self._domain = domain
+        self._callback = callback
+
+    async def on_partitions_revoked(self, revoked: set[TopicPartition]) -> None:
+        return None
+
+    async def on_partitions_assigned(self, assigned: set[TopicPartition]) -> None:
+        if self._callback is not None and assigned:
+            pids = sorted(tp.partition for tp in assigned)
+            await self._callback(self._domain, pids)
 
 
 class KafkaEventBus:
-    """Production Kafka 3.x KRaft event bus with explicit partition assignment and acks=all."""
+    """Production Kafka 3.x KRaft event bus with dynamic consumer groups, manual commit & acks=all."""
 
-    def __init__(self, bootstrap_servers: str, num_partitions: int = 64) -> None:
+    def __init__(
+        self,
+        bootstrap_servers: str,
+        num_partitions: int = 64,
+        *,
+        rebalance_callback: Callable[[str, list[int]], Awaitable[None]] | None = None,
+    ) -> None:
         self._bootstrap = bootstrap_servers
         self._num_partitions = num_partitions
+        self._rebalance_callback = rebalance_callback
         self._producer: AIOKafkaProducer | None = None
-        self._cdc_consumers: dict[tuple[str, int], AIOKafkaConsumer] = {}
+        self._cdc_group_consumers: dict[str, AIOKafkaConsumer] = {}
+        self._last_polled_offsets: dict[tuple[str, int], int] = {}
+        self._min_lsn_filters: dict[str, str] = {}
         self._doc_consumer: AIOKafkaConsumer | None = None
+        self._doc_pending_offsets: dict[TopicPartition, int] = {}
+
+    def attach_rebalance_callback(
+        self, callback: Callable[[str, list[int]], Awaitable[None]]
+    ) -> None:
+        self._rebalance_callback = callback
 
     async def start(self) -> None:
         self._producer = AIOKafkaProducer(
@@ -40,7 +80,7 @@ class KafkaEventBus:
     async def close(self) -> None:
         if self._producer is not None:
             await self._producer.stop()
-        for c in self._cdc_consumers.values():
+        for c in self._cdc_group_consumers.values():
             await c.stop()
         if self._doc_consumer is not None:
             await self._doc_consumer.stop()
@@ -58,29 +98,43 @@ class KafkaEventBus:
             CDC_TOPIC, value=raw, partition=partition_id, headers=headers
         )
 
-    async def _get_cdc_consumer(self, group: str, partition_id: int) -> AIOKafkaConsumer:
-        key = (group, partition_id)
-        if key not in self._cdc_consumers:
+    async def _get_group_consumer(self, group: str) -> AIOKafkaConsumer:
+        if group not in self._cdc_group_consumers:
             consumer = AIOKafkaConsumer(
                 bootstrap_servers=self._bootstrap,
                 group_id=group,
-                enable_auto_commit=True,
+                enable_auto_commit=False,
                 auto_offset_reset="earliest",
             )
             await consumer.start()
-            consumer.assign([TopicPartition(CDC_TOPIC, partition_id)])
-            self._cdc_consumers[key] = consumer
-        return self._cdc_consumers[key]
+            domain = "graph" if "graph" in group else "doc"
+            listener = _CdcRebalanceListener(
+                domain,
+                None if "catchup" in group else self._rebalance_callback,
+            )
+            consumer.subscribe([CDC_TOPIC], listener=listener)
+            self._cdc_group_consumers[group] = consumer
+        return self._cdc_group_consumers[group]
 
     async def poll_cdc_partition(
         self, consumer_group: str, partition_id: int, max_records: int = 100
     ) -> list[CdcEventEnvelope]:
-        consumer = await self._get_cdc_consumer(consumer_group, partition_id)
+        consumer = await self._get_group_consumer(consumer_group)
         tp = TopicPartition(CDC_TOPIC, partition_id)
+        assigned = consumer.assignment()
+        if assigned and tp not in assigned:
+            return []
         records_map = await consumer.getmany(tp, timeout_ms=25, max_records=max_records)
+        msgs = records_map.get(tp, [])
+        if not msgs:
+            return []
+        self._last_polled_offsets[(consumer_group, partition_id)] = int(msgs[-1].offset) + 1
+        min_lsn = self._min_lsn_filters.get(consumer_group)
         out: list[CdcEventEnvelope] = []
-        for msg in records_map.get(tp, []):
+        for msg in msgs:
             d = json.loads(msg.value.decode("utf-8"))
+            if min_lsn and str(d["lsn_hex"]) < min_lsn:
+                continue
             out.append(
                 CdcEventEnvelope(
                     event_id=d["event_id"],
@@ -98,10 +152,39 @@ class KafkaEventBus:
             )
         return out
 
-    async def reset_consumer_group_to_lsn(self, consumer_group: str, min_lsn_hex: str) -> None:
-        for p in range(self._num_partitions):
-            consumer = await self._get_cdc_consumer(consumer_group, p)
-            await consumer.seek_to_beginning(TopicPartition(CDC_TOPIC, p))
+    async def ack_cdc_partition(self, consumer_group: str, partition_id: int) -> None:
+        next_offset = self._last_polled_offsets.pop((consumer_group, partition_id), None)
+        if next_offset is None:
+            return
+        consumer = self._cdc_group_consumers.get(consumer_group)
+        if consumer is not None:
+            tp = TopicPartition(CDC_TOPIC, partition_id)
+            await consumer.commit({tp: next_offset})
+
+    async def reset_consumer_group_to_lsn(
+        self,
+        consumer_group: str,
+        min_lsn_hex: str,
+        *,
+        snapshot_epoch_ms: int | None = None,
+    ) -> None:
+        self._min_lsn_filters[consumer_group] = min_lsn_hex
+        consumer = await self._get_group_consumer(consumer_group)
+        tps = list(consumer.assignment()) or [
+            TopicPartition(CDC_TOPIC, p) for p in range(self._num_partitions)
+        ]
+        if snapshot_epoch_ms is not None and hasattr(consumer, "offsets_for_times"):
+            target_ts = max(0, int(snapshot_epoch_ms) - 5000)
+            ts_map = await consumer.offsets_for_times({tp: target_ts for tp in tps})
+            for tp in tps:
+                off_and_ts = ts_map.get(tp) if ts_map else None
+                if off_and_ts is not None and getattr(off_and_ts, "offset", None) is not None:
+                    consumer.seek(tp, int(off_and_ts.offset))
+                else:
+                    await consumer.seek_to_beginning(tp)
+        else:
+            for tp in tps:
+                await consumer.seek_to_beginning(tp)
 
     async def publish_doc_parse_task(self, task: dict[str, Any]) -> None:
         if self._producer is None:
@@ -117,15 +200,19 @@ class KafkaEventBus:
                 DOC_PARSE_TOPIC,
                 bootstrap_servers=self._bootstrap,
                 group_id="cg-doc-parser-v1",
-                enable_auto_commit=True,
+                enable_auto_commit=False,
                 auto_offset_reset="earliest",
             )
             await self._doc_consumer.start()
         records_map = await self._doc_consumer.getmany(timeout_ms=50, max_records=max_records)
         out: list[dict[str, Any]] = []
-        for msgs in records_map.values():
+        commit_map: dict[TopicPartition, int] = {}
+        for tp, msgs in records_map.items():
             for m in msgs:
                 out.append(json.loads(m.value.decode("utf-8")))
+                commit_map[tp] = int(m.offset) + 1
+        if commit_map:
+            await self._doc_consumer.commit(commit_map)
         return out
 
 
@@ -194,31 +281,33 @@ class MinioHttpObjectStore:
         return headers
 
     async def put_object(self, bucket: str, key: str, data: bytes) -> str:
+        norm_bucket, norm_key = parse_and_validate_s3_uri(
+            f"s3://{bucket}/{key.lstrip('/')}",
+            allowed_buckets=_ALLOWED_S3_BUCKETS,
+        )
         sha = hashlib.sha256(data).hexdigest()
-        url = f"{self._endpoint}/{bucket}/{key.lstrip('/')}"
+        url = f"{self._endpoint}/{norm_bucket}/{norm_key}"
         headers = self._build_s3_headers("PUT", url, data, {"x-amz-meta-sha256": sha})
         resp = await self._client.put(url, content=data, headers=headers)
         resp.raise_for_status()
-        return f"s3://{bucket}/{key.lstrip('/')}"
+        return f"s3://{norm_bucket}/{norm_key}"
 
     async def get_object(self, bucket: str, key: str) -> bytes:
-        url = f"{self._endpoint}/{bucket}/{key.lstrip('/')}"
+        norm_bucket, norm_key = parse_and_validate_s3_uri(
+            f"s3://{bucket}/{key.lstrip('/')}",
+            allowed_buckets=_ALLOWED_S3_BUCKETS,
+        )
+        url = f"{self._endpoint}/{norm_bucket}/{norm_key}"
         headers = self._build_s3_headers("GET", url, b"")
         resp = await self._client.get(url, headers=headers)
+        if resp.status_code == 404:
+            raise FileNotFoundError(f"Object not found: s3://{norm_bucket}/{norm_key}")
         resp.raise_for_status()
         return resp.content
 
     async def get_uri_bytes(self, uri: str) -> bytes:
-        if uri.startswith("s3://"):
-            without = uri.removeprefix("s3://")
-            bucket, key = without.split("/", 1)
-            return await self.get_object(bucket, key)
-        if uri.startswith(("http://", "https://")):
-            resp = await self._client.get(uri)
-            resp.raise_for_status()
-            return resp.content
-        p = Path(uri.removeprefix("file://"))
-        return p.read_bytes()
+        bucket, key = parse_and_validate_s3_uri(uri, allowed_buckets=_ALLOWED_S3_BUCKETS)
+        return await self.get_object(bucket, key)
 
     async def close(self) -> None:
         await self._client.aclose()

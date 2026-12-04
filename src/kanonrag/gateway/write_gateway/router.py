@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -18,6 +19,8 @@ from kanonrag.gateway.write_gateway.schemas import (
     FactsBatchRequest,
     VersionsSupersedeRequest,
 )
+
+logger = logging.getLogger("kanonrag.gateway.write")
 
 
 def _validate_write_model(model_cls: type, raw: dict[str, Any], trace_id: str) -> Any:
@@ -48,7 +51,14 @@ def create_write_gateway_router() -> APIRouter:
             validated = _validate_write_model(DocumentSubmitRequest, raw_body, ctx.trace_id)
             status_code, resp = await rt.mod_1a.submit_document(ctx, validated.model_dump())
             if rt.auto_sync_in_standalone:
-                await rt.sync_once()
+                try:
+                    await rt.sync_once()
+                except Exception:
+                    logger.warning(
+                        "Standalone post-commit sync encountered error for doc_id=%s",
+                        validated.doc_id,
+                        exc_info=True,
+                    )
             log_desensitized_access(request, status_code)
             return JSONResponse(
                 status_code=status_code, content=resp, headers={"X-Trace-Id": ctx.trace_id}

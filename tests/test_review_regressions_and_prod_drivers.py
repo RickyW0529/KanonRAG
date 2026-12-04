@@ -914,7 +914,7 @@ async def test_production_postgres_neo4j_redis_cdc_and_minio_drivers_with_fakes(
             if "pg_inherits" in sql:
                 tbl = args[0]
                 return [{"part_name": f"{tbl}_p20260101"}, {"part_name": f"{tbl}_p20261203"}]
-            if "pg_logical_slot_get_changes" in sql:
+            if "pg_logical_slot_peek_changes" in sql:
                 env_json = json.dumps(
                     {
                         "event_id": "evt_slot_1",
@@ -944,6 +944,8 @@ async def test_production_postgres_neo4j_redis_cdc_and_minio_drivers_with_fakes(
 
         async def fetchval(self, sql: str, *args: Any) -> Any:
             self.executed.append((sql, args))
+            if "pg_try_advisory_lock" in sql:
+                return True
             if "MAX(commit_scn)" in sql:
                 return 500  # > max_consumed_scn when testing guard
             return None
@@ -1500,7 +1502,13 @@ async def test_submit_document_metadata_update_and_supersede_single_post_lock_sc
 
     conn = _StatefulOutboxPgConn()
     pool = _StatefulOutboxPool(conn)
-    cfg = KanonSettings(runtime_mode="production", cdc_capture_mode="outbox")
+    cfg = KanonSettings(
+        runtime_mode="production",
+        cdc_capture_mode="outbox",
+        kms_cert_hmac_key_hex="aa" * 32,
+        kms_cert_aes_key_hex="bb" * 32,
+        governance_override_secret="prod-custom-gov-secret-v2",
+    )
     pg_store = PostgresRelationalStore(pool, cdc_mode="outbox")  # type: ignore[arg-type]
     mem_bundle = create_standalone_storage_bundle()
     mod_1a = Mod1ATransactionService(cfg, pg_store, mem_bundle.cache, mem_bundle.bus)

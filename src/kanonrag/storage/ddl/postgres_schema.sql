@@ -114,6 +114,11 @@ CREATE TABLE IF NOT EXISTS kb_canonical_facts (
     ver_seq                     INT             NOT NULL,
     ingested_at                 TIMESTAMPTZ     NOT NULL DEFAULT now(),
     invalidated_at              TIMESTAMPTZ     NULL,
+    base_visibility_tier        VARCHAR(24)     NULL,
+    base_owner_org_codes        TEXT[]          NOT NULL DEFAULT '{}',
+    base_acl_roles              TEXT[]          NOT NULL DEFAULT '{}',
+    has_structured_support      BOOLEAN         NOT NULL DEFAULT FALSE,
+    chunk_evidence_map          JSONB           NOT NULL DEFAULT '{}'::jsonb,
     CONSTRAINT chk_fact_excl_mode CHECK (
         exclusivity_mode IN ('NONE', 'TARGET_EXCLUSIVE', 'SYMMETRIC_EXCLUSIVE')
     ),
@@ -125,6 +130,10 @@ CREATE TABLE IF NOT EXISTS kb_canonical_facts (
     ),
     CONSTRAINT chk_fact_vis_tier CHECK (
         effective_visibility_tier IN ('PUBLIC_FULL', 'CROSS_ORG_CLUE', 'STRICT_ISOLATED')
+    ),
+    CONSTRAINT chk_fact_base_vis_tier CHECK (
+        base_visibility_tier IS NULL
+        OR base_visibility_tier IN ('PUBLIC_FULL', 'CROSS_ORG_CLUE', 'STRICT_ISOLATED')
     ),
     CONSTRAINT excl_fact_target_temporal EXCLUDE USING gist (
         obj_entity_id WITH =,
@@ -348,8 +357,12 @@ CREATE TABLE IF NOT EXISTS kb_graph_embeddings (
     ver_lsn             PG_LSN          NOT NULL,
     ver_seq             INT             NOT NULL,
     updated_at          TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    entity_status       VARCHAR(16)     NULL,
     PRIMARY KEY (model_id, target_type, target_id),
-    CONSTRAINT chk_graph_emb_target_type CHECK (target_type IN ('ENTITY', 'FACT'))
+    CONSTRAINT chk_graph_emb_target_type CHECK (target_type IN ('ENTITY', 'FACT')),
+    CONSTRAINT chk_graph_emb_ent_status CHECK (
+        entity_status IS NULL OR entity_status IN ('VERIFIED', 'PROVISIONAL', 'MERGED')
+    )
 ) PARTITION BY LIST (model_id);
 
 CREATE TABLE IF NOT EXISTS kb_graph_embeddings_emb_zh_v1
@@ -411,8 +424,6 @@ CREATE TABLE IF NOT EXISTS kb_idempotency_keys (
     CONSTRAINT chk_idem_status CHECK (lock_status IN ('IN_PROGRESS', 'COMPLETED'))
 ) PARTITION BY RANGE (created_date);
 
-CREATE TABLE IF NOT EXISTS kb_idempotency_keys_default PARTITION OF kb_idempotency_keys DEFAULT;
-
 -- Table 11: kb_ingestion_step_journal
 CREATE TABLE IF NOT EXISTS kb_ingestion_step_journal (
     doc_id              VARCHAR(64)     NOT NULL REFERENCES kb_documents(doc_id) ON DELETE CASCADE,
@@ -467,7 +478,6 @@ CREATE TABLE IF NOT EXISTS kb_query_audit_log (
     PRIMARY KEY (created_at, trace_id)
 ) PARTITION BY RANGE (created_at);
 
-CREATE TABLE IF NOT EXISTS kb_query_audit_log_default PARTITION OF kb_query_audit_log DEFAULT;
 CREATE INDEX IF NOT EXISTS idx_kb_audit_caller_time ON kb_query_audit_log (caller_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_kb_audit_org_time    ON kb_query_audit_log (org_code, created_at DESC);
 
@@ -486,7 +496,6 @@ CREATE TABLE IF NOT EXISTS kb_outbox_events (
     PRIMARY KEY (created_date, event_id)
 ) PARTITION BY RANGE (created_date);
 
-CREATE TABLE IF NOT EXISTS kb_outbox_events_default PARTITION OF kb_outbox_events DEFAULT;
 CREATE INDEX IF NOT EXISTS idx_kb_outbox_scn_seq ON kb_outbox_events (commit_scn ASC, tx_op_seq ASC);
 
 -- Pre-create initial daily (D-1 .. D+7) and monthly (M0 .. M+3) range partitions on bootstrap

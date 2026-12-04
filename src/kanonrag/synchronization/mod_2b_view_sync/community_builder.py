@@ -20,8 +20,11 @@ from kanonrag.storage.ports.interfaces import RelationalStorePort
 class TopicCommunityBuilder:
     """Maintains Table 9 `kb_topic_communities` via streaming mounts and two-level Leiden clustering."""
 
-    def __init__(self, relational: RelationalStorePort) -> None:
+    def __init__(
+        self, relational: RelationalStorePort, *, auto_recompute_staging_threshold: int = 2000
+    ) -> None:
         self._relational = relational
+        self._auto_recompute_threshold = auto_recompute_staging_threshold
         # Unclustered staging bucket: (doc_category, top_section_title) -> set[chunk_id]
         self.staging_buckets: dict[tuple[str, str], set[str]] = {}
         self.dirty_categories: set[str] = set()
@@ -134,6 +137,11 @@ class TopicCommunityBuilder:
 
         top_title = str(payload.get("section_path") or "正文").split(" > ")[0]
         self.staging_buckets.setdefault((doc_cat, top_title), set()).add(chunk_id)
+        staged_in_cat = sum(
+            len(bucket) for (cat, _), bucket in self.staging_buckets.items() if cat == doc_cat
+        )
+        if staged_in_cat >= self._auto_recompute_threshold:
+            await self.recompute_leiden_for_category(doc_cat, lsn_hex=lsn_hex)
         return None
 
     async def deactivate_chunk(self, chunk_id: str) -> int:
@@ -284,6 +292,51 @@ class TopicCommunityBuilder:
         for sibs in by_parent.values():
             for i in range(len(sibs) - 1):
                 _add_edge(sibs[i], sibs[i + 1], 1.0)
+
+        # 3. Cross-document / intra-document clause reference edges (`SUPPLEMENTS` / `REFERS_TO`, weight 1.0, #36)
+        for f in facts:
+            if f.rel_type not in ("SUPPLEMENTS", "REFERS_TO"):
+                continue
+            subj_cids: set[str] = set()
+            obj_cids: set[str] = set()
+            if f.rel_props.get("subj_chunk_id"):
+                subj_cids.add(str(f.rel_props["subj_chunk_id"]))
+            else:
+                subj_cids.update(f.source_chunk_ids)
+            for oc in f.rel_props.get("obj_chunk_ids") or []:
+                obj_cids.add(str(oc))
+            s_ent = ent_map.get(f.subj_entity_id)
+            if s_ent is not None:
+                for al in s_ent.normalized_aliases:
+                    if al.startswith("CHUNK_ID:"):
+                        subj_cids.add(al.split(":", 1)[1])
+                if not subj_cids:
+                    s_dids = {
+                        al.split(":", 1)[1]
+                        for al in s_ent.normalized_aliases
+                        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+                    }
+                    subj_cids.update(c.chunk_id for c in biz_chunks if c.doc_id in s_dids)
+            o_ent = ent_map.get(f.obj_entity_id)
+            if o_ent is not None:
+                for al in o_ent.normalized_aliases:
+                    if al.startswith("CHUNK_ID:"):
+                        obj_cids.add(al.split(":", 1)[1])
+                if not obj_cids:
+                    o_dids = {
+                        al.split(":", 1)[1]
+                        for al in o_ent.normalized_aliases
+                        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+                    }
+                    obj_cids.update(c.chunk_id for c in biz_chunks if c.doc_id in o_dids)
+            for sc in subj_cids:
+                su_idx = idx_of.get(("CHUNK", sc))
+                if su_idx is None:
+                    continue
+                for oc in obj_cids:
+                    ou_idx = idx_of.get(("CHUNK", oc))
+                    if ou_idx is not None:
+                        _add_edge(su_idx, ou_idx, 2.0)
 
         edges_list = list(edge_weights.keys())
         weights_list = [edge_weights[k] for k in edges_list]

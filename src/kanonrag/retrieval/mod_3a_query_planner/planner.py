@@ -22,6 +22,7 @@ from kanonrag.retrieval.mod_3a_query_planner.session_watermarks import (
     bind_watermarks_and_replica,
     resolve_session_coreference,
 )
+from kanonrag.retrieval.mod_3d_rerank_guard.masking import sanitize_policy_entity_for_caller
 from kanonrag.storage.ports.interfaces import RelationalStorePort, StateCachePort
 
 _CERT_IN_QUERY_RE = re.compile(
@@ -236,7 +237,9 @@ class Mod3AQueryPlanner:
     ) -> QueryPlan:
         check_remaining_budget_or_503(ctx, self._settings)
         predicate = build_security_predicate(ctx)
-        use_primary = await bind_watermarks_and_replica(ctx, None, self._relational, self._cache)
+        use_primary = await bind_watermarks_and_replica(
+            ctx, payload.get("min_watermark_lsn"), self._relational, self._cache
+        )
         q_text = payload["query"].strip()
         inc_comm = bool(payload.get("include_topic_communities", True))
         is_inductive = inc_comm and any(cue in q_text for cue in _GLOBAL_SUMMARY_CUES)
@@ -261,11 +264,15 @@ class Mod3AQueryPlanner:
         )
 
     async def resolve_entities_direct(
-        self, ctx: ReadRequestContext, items: list[dict[str, Any]]
+        self,
+        ctx: ReadRequestContext,
+        items: list[dict[str, Any]],
+        *,
+        min_watermark_lsn: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Execute `/v1/query/entities:resolve` directly against primary DB with PROVISIONAL isolation guard."""
+        """Execute `/v1/query/entities:resolve` with replica watermark fallback and strict isolation guards."""
         check_remaining_budget_or_503(ctx, self._settings)
-        await bind_watermarks_and_replica(ctx, None, self._relational, self._cache)
+        await bind_watermarks_and_replica(ctx, min_watermark_lsn, self._relational, self._cache)
         predicate = build_security_predicate(ctx)
         results: list[dict[str, Any]] = []
 
@@ -301,8 +308,8 @@ class Mod3AQueryPlanner:
                             break
 
             # 2. Name / Alias / Co-occurring Org 1~2 hop disambiguation
+            norm_n = normalize_entity_name(raw_name) if raw_name else ""
             if resolved_ent is None and raw_name:
-                norm_n = normalize_entity_name(raw_name)
                 search_types = [etype] if etype else [EntityType.COMPANY.value, EntityType.PERSON.value]
                 cands: list[EntityRecord] = []
                 async with self._relational.transaction() as tx:
@@ -313,7 +320,10 @@ class Mod3AQueryPlanner:
                     person_cands = [c for c in cands if c.entity_type == EntityType.PERSON.value]
                     if person_cands and co_orgs:
                         matched_ids = await self._relational.find_active_1_to_2_hop_org_matches(
-                            [p.entity_id for p in person_cands], co_orgs
+                            [p.entity_id for p in person_cands],
+                            co_orgs,
+                            caller_org=ctx.org_code,
+                            caller_roles=ctx.access_roles,
                         )
                         if len(matched_ids) == 1:
                             resolved_ent = next(
@@ -321,8 +331,10 @@ class Mod3AQueryPlanner:
                             )
                             match_type = "CO_ORG_DISAMBIGUATED"
 
-                    if resolved_ent is None and len(cands) == 1 and (
-                        cands[0].entity_type != EntityType.PERSON.value or not co_orgs
+                    if (
+                        resolved_ent is None
+                        and len(cands) == 1
+                        and cands[0].entity_type != EntityType.PERSON.value
                     ):
                         resolved_ent = cands[0]
                         match_type = (
@@ -339,7 +351,7 @@ class Mod3AQueryPlanner:
                         resolved_ent = lex_hits[0][0]
                         match_type = "ALIAS_MATCH"
 
-            # SPEC-008 §5.2.2: PROVISIONAL & PolicyDoc/Clause strict-isolation visibility guard
+            # SPEC-008 §5.2.2: PROVISIONAL & PolicyDoc/Clause strict-isolation + CROSS_ORG_CLUE title masking guard
             if resolved_ent is not None:
                 visible = True
                 if resolved_ent.entity_type in (
@@ -354,13 +366,31 @@ class Mod3AQueryPlanner:
                     if doc_ids:
                         dmap = await self._relational.get_documents_map(doc_ids)
                         if dmap:
-                            visible = any(
-                                predicate.allow_graph_or_fact(
-                                    d.visibility_tier, [d.org_code], d.acl_roles
-                                )
-                                for d in dmap.values()
+                            orig_ent = resolved_ent
+                            safe_ent = sanitize_policy_entity_for_caller(
+                                orig_ent, dmap, predicate
                             )
-                if visible and resolved_ent.entity_status == EntityStatus.PROVISIONAL.value:
+                            if safe_ent is None:
+                                visible = False
+                            else:
+                                # Block probing by secret raw `doc_title` / `doc_no` when caller lacks chunk access
+                                if (
+                                    safe_ent.canonical_name != orig_ent.canonical_name
+                                    and raw_name
+                                    and norm_n != normalize_entity_name(safe_ent.canonical_name)
+                                    and norm_n
+                                    not in {
+                                        normalize_entity_name(al)
+                                        for al in safe_ent.normalized_aliases
+                                        if not al.startswith(("DOC_ID:", "CHUNK_ID:"))
+                                    }
+                                ):
+                                    visible = False
+                                else:
+                                    resolved_ent = safe_ent
+                if visible and resolved_ent is not None and (
+                    resolved_ent.entity_status == EntityStatus.PROVISIONAL.value
+                ):
                     visible = await self._relational.has_visible_fact_for_entity(
                         resolved_ent.entity_id, predicate
                     )

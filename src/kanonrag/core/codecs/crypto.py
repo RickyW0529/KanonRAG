@@ -6,14 +6,22 @@ import hashlib
 import hmac
 import os
 import re
+import time
 import unicodedata
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-_INTERNAL_STRIP_RE = re.compile(r"[\s\u3000\-]+")
-# 18-char Unified Social Credit Code (case-insensitive) or PRC Resident ID pattern for audit log scrubbing
-_SENSITIVE_CERT_IN_TEXT_RE = re.compile(
-    r"(?<![A-Za-z0-9])([0-9A-HJ-NPQRTUWXYa-hj-npqrtuwxy]{2}\d{6}[0-9A-HJ-NPQRTUWXYa-hj-npqrtuwxy]{10}|\d{17}[\dXx])(?![A-Za-z0-9])"
+_INTERNAL_STRIP_RE = re.compile(r"[\s\u3000\-—–－]+")
+# Exact normalized 18-char Unified Social Credit Code or PRC Resident ID
+_EXACT_18_CERT_RE = re.compile(
+    r"^([0-9A-HJ-NPQRTUWXY]{2}\d{6}[0-9A-HJ-NPQRTUWXY]{10}|\d{17}[\dX])$"
+)
+# Matches 18 ASCII or full-width alphanumeric chars optionally separated by spaces/hyphens
+_SENSITIVE_CERT_CANDIDATE_RE = re.compile(
+    r"(?<![0-9A-Za-z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a])"
+    r"(?:[0-9A-Za-z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a][\s\u3000\-—–－]{0,3}){17}"
+    r"[0-9A-Za-z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]"
+    r"(?![0-9A-Za-z\uff10-\uff19\uff21-\uff3a\uff41-\uff5a])"
 )
 
 
@@ -68,18 +76,74 @@ def mask_cert_no(cert_no: str) -> str:
 
 
 def scrub_sensitive_text(text: str) -> str:
-    """Mask 18-char ID card / Unified Social Credit Code substrings inside free-form query text."""
-    return _SENSITIVE_CERT_IN_TEXT_RE.sub(lambda m: mask_cert_no(m.group(0)), text)
+    """Mask 18-char ID card / Unified Social Credit Code substrings (including spaces/hyphens/full-width)."""
+    def _replace_if_cert(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        try:
+            norm = normalize_cert_no(raw)
+        except ValueError:
+            return raw
+        if len(norm) == 18 and _EXACT_18_CERT_RE.match(norm):
+            return mask_cert_no(norm)
+        return raw
+
+    return _SENSITIVE_CERT_CANDIDATE_RE.sub(_replace_if_cert, text)
 
 
-def sign_governance_override_token(batch_source: str, secret: str) -> str:
-    """Sign an administrative circuit-breaker override token for a specific batch_source."""
-    sig = hmac.new(secret.encode("utf-8"), batch_source.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"gov1.{batch_source}.{sig}"
+def sign_governance_override_token(
+    batch_source: str,
+    secret: str,
+    *,
+    request_sha256: str,
+    expires_at_sec: int | None = None,
+    ttl_seconds: int = 300,
+    nonce: str | None = None,
+) -> str:
+    """Sign an administrative circuit-breaker override token bound to expiry, request_sha256, and nonce."""
+    if not batch_source or "." in batch_source or "|" in batch_source:
+        raise ValueError("Invalid batch_source for governance override token")
+    req_hash = request_sha256.strip().lower()
+    if not req_hash or "." in req_hash or "|" in req_hash:
+        raise ValueError("request_sha256 is required for governance override token")
+    exp = (int(time.time()) + int(ttl_seconds)) if expires_at_sec is None else int(expires_at_sec)
+    tok_nonce = nonce if nonce is not None else os.urandom(8).hex()
+    if not tok_nonce or "." in tok_nonce or "|" in tok_nonce:
+        raise ValueError("Invalid nonce for governance override token")
+    payload = f"gov2|{batch_source}|{exp}|{req_hash}|{tok_nonce}"
+    sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"gov2.{batch_source}.{exp}.{req_hash}.{tok_nonce}.{sig}"
 
 
-def verify_governance_override_token(token: str | None, batch_source: str, secret: str) -> bool:
-    if not token:
+def verify_governance_override_token(
+    token: str | None,
+    batch_source: str,
+    secret: str,
+    *,
+    request_sha256: str,
+    now_sec: int | None = None,
+    max_ttl_seconds: int = 3600,
+) -> bool:
+    """Verify gov2 token signature, batch_source, request_sha256 binding, and expiration window."""
+    if not token or not request_sha256:
         return False
-    expected = sign_governance_override_token(batch_source=batch_source, secret=secret)
-    return hmac.compare_digest(token.strip(), expected)
+    parts = token.strip().split(".")
+    if len(parts) != 6 or parts[0] != "gov2":
+        return False
+    _, tok_source, exp_str, tok_req_sha, tok_nonce, tok_sig = parts
+    if not tok_nonce or tok_source != batch_source:
+        return False
+    req_hash = request_sha256.strip().lower()
+    if not hmac.compare_digest(tok_req_sha.lower(), req_hash):
+        return False
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    cur = int(time.time()) if now_sec is None else int(now_sec)
+    if cur > exp or (exp - cur) > max_ttl_seconds:
+        return False
+    payload = f"gov2|{batch_source}|{exp}|{req_hash}|{tok_nonce}"
+    expected_sig = hmac.new(
+        secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(tok_sig, expected_sig)

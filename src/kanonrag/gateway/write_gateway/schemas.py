@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import re
 from datetime import date
+from difflib import SequenceMatcher
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from kanonrag.core.codecs.crypto import normalize_cert_no
+from kanonrag.core.codecs.ids import parse_and_validate_s3_uri
 from kanonrag.core.domain.enums import (
     ALL_ACTIVE_REL_TYPES,
     DocCategory,
@@ -18,10 +20,32 @@ from kanonrag.core.domain.enums import (
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _BATCH_SRC_RE = re.compile(r"^[A-Za-z0-9_:-]{2,32}$")
+_COMPANY_SUFFIX_RE = re.compile(
+    r"([\u4e00-\u9fffA-Za-z0-9]{2,24}?)(?:股份有限公司|有限责任公司|集团有限公司|控股有限公司|有限公司|集团)"
+)
+_ABOUT_PROPER_RE = re.compile(
+    r"关于([\u4e00-\u9fffA-Za-z0-9]{2,20}?)(?:项目|授信|贷款|担保|尽调|稽核|调查|风险|违约|的)"
+)
+_GENERIC_STEMS = frozenset({"企业", "公司", "客户", "机构", "商业银行", "本行", "关联方", "集团授信"})
 _ALLOWED_CATS = {c.value for c in DocCategory}
 _ALLOWED_PROVS = {p.value for p in ProvenanceType}
 _ALLOWED_VIS = {v.value for v in VisibilityTier}
 _ALLOWED_RELS = set(ALL_ACTIVE_REL_TYPES)
+
+
+def _extract_sensitive_stems(text: str) -> list[str]:
+    stems: list[str] = []
+    for rx in (_COMPANY_SUFFIX_RE, _ABOUT_PROPER_RE):
+        for m in rx.finditer(text):
+            cand = m.group(1).strip()
+            for prefix in ("关于", "针对", "对"):
+                if cand.startswith(prefix) and len(cand) - len(prefix) >= 2:
+                    cand = cand[len(prefix) :]
+            if len(cand) >= 2 and not cand.startswith("某") and cand not in _GENERIC_STEMS:
+                stems.append(cand)
+                if len(cand) >= 4:
+                    stems.append(cand[:4])
+    return stems
 
 
 class DocumentSubmitRequest(BaseModel):
@@ -41,6 +65,13 @@ class DocumentSubmitRequest(BaseModel):
     valid_to: str | None = None
     content_uri: str = Field(min_length=1, max_length=512)
     content_sha256: str
+    sensitive_entity_names: list[str] = Field(default_factory=list, max_length=100)
+
+    @field_validator("content_uri")
+    @classmethod
+    def _chk_content_uri(cls, v: str) -> str:
+        parse_and_validate_s3_uri(v, allowed_buckets=("kb-raw-docs",))
+        return v
 
     @field_validator("doc_title", "masked_doc_title")
     @classmethod
@@ -85,13 +116,41 @@ class DocumentSubmitRequest(BaseModel):
             vt = date.fromisoformat(self.valid_to)
             if vt <= vf:
                 raise ValueError("valid_to must be > valid_from")
-        if (
-            self.visibility_tier == VisibilityTier.CROSS_ORG_CLUE.value
-            and self.masked_doc_title.strip() == self.doc_title.strip()
-        ):
-            raise ValueError(
-                "masked_doc_title must not expose raw doc_title when visibility_tier is CROSS_ORG_CLUE"
-            )
+        if self.visibility_tier == VisibilityTier.CROSS_ORG_CLUE.value:
+            t_clean = self.doc_title.strip()
+            m_clean = self.masked_doc_title.strip()
+            if m_clean.lower() == t_clean.lower():
+                raise ValueError(
+                    "masked_doc_title must not expose raw doc_title when visibility_tier is CROSS_ORG_CLUE"
+                )
+            if self.doc_no and len(self.doc_no.strip()) >= 3 and self.doc_no.strip() in m_clean:
+                raise ValueError(
+                    "masked_doc_title must not leak doc_no when visibility_tier is CROSS_ORG_CLUE"
+                )
+            for raw_ent in self.sensitive_entity_names:
+                ent_clean = raw_ent.strip()
+                if len(ent_clean) >= 2 and ent_clean in m_clean:
+                    raise ValueError(
+                        f"masked_doc_title leaks explicit sensitive entity name {ent_clean!r}"
+                    )
+                for stem in _extract_sensitive_stems(ent_clean):
+                    if stem in m_clean:
+                        raise ValueError(
+                            f"masked_doc_title leaks sensitive entity stem {stem!r}"
+                        )
+            for stem in _extract_sensitive_stems(t_clean):
+                if stem in m_clean:
+                    raise ValueError(
+                        f"masked_doc_title leaks core proper-noun stem {stem!r} from doc_title"
+                    )
+            if _extract_sensitive_stems(m_clean):
+                raise ValueError(
+                    "masked_doc_title must not contain unmasked corporate proper names for CROSS_ORG_CLUE"
+                )
+            if len(t_clean) >= 6 and SequenceMatcher(None, t_clean, m_clean).ratio() >= 0.65:
+                raise ValueError(
+                    "masked_doc_title overlaps too closely with raw doc_title for CROSS_ORG_CLUE"
+                )
         return self
 
 
@@ -104,7 +163,7 @@ class BatchEntityInput(BaseModel):
     normalized_aliases: list[str] = Field(default_factory=list)
     cert_no: str | None = Field(default=None, min_length=4, max_length=64)
     risk_status: str = Field(default="正常", max_length=32)
-    entity_status: Literal["VERIFIED", "PROVISIONAL"] = "VERIFIED"
+    entity_status: Literal["VERIFIED", "PROVISIONAL"] | None = None
 
     @field_validator("cert_no")
     @classmethod
@@ -114,6 +173,25 @@ class BatchEntityInput(BaseModel):
             if len(norm) < 4:
                 raise ValueError("Normalized cert_no must be at least 4 characters")
         return v
+
+    @model_validator(mode="after")
+    def _chk_entity_id_and_status(self) -> BatchEntityInput:
+        if self.entity_type in ("PolicyDoc", "Clause") and not (
+            self.entity_id and self.entity_id.strip()
+        ):
+            raise ValueError(f"entity_id is required when entity_type is {self.entity_type!r}")
+        is_uncertified_new_or_prov = self.cert_no is None and (
+            not self.entity_id or self.entity_id.startswith("ent_prov_")
+        )
+        if is_uncertified_new_or_prov and self.entity_type in ("Company", "Person"):
+            if self.entity_status == "VERIFIED":
+                raise ValueError(
+                    "Uncertified entity without canonical entity_id must have entity_status='PROVISIONAL'"
+                )
+            self.entity_status = "PROVISIONAL"
+        elif self.entity_status is None:
+            self.entity_status = "VERIFIED"
+        return self
 
 
 class BatchFactInput(BaseModel):

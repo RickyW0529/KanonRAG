@@ -92,4 +92,7 @@ class GraphAndCommunityConsumer:
                 processed += 1
             if last_lsn is not None:
                 await self._watermarks.report_partition_lsn("graph", pid, last_lsn)
+            ack_fn = getattr(self._bus, "ack_cdc_partition", None)
+            if callable(ack_fn):
+                await ack_fn(CONSUMER_GROUP_GRAPH, pid)
         return processed

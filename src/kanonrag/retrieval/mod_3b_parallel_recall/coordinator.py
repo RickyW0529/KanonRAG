@@ -6,6 +6,8 @@ import asyncio
 
 from kanonrag.adapters.model_spi.client import ModelSPIClient
 from kanonrag.core.config.settings import KanonSettings
+from kanonrag.core.domain.enums import DegradedOperator
+from kanonrag.core.domain.errors import ErrorCode, KanonError
 from kanonrag.core.domain.models import QueryPlan, RawRecallBundle, ReadRequestContext
 from kanonrag.retrieval.mod_3b_parallel_recall.channel_a_graph import ChannelAGraphRecall
 from kanonrag.retrieval.mod_3b_parallel_recall.channel_b_lexical import ChannelBLexicalRecall
@@ -35,12 +37,26 @@ class Mod3BParallelRecallCoordinator:
         bundle = RawRecallBundle()
         stage_budget_sec = max(0.05, min(0.320, (ctx.remaining_ms() - 160) / 1000.0))
 
-        q_vec = await self._spi.embed_query_online(
-            plan.rewritten_query, self._settings.active_embedding_model_id, ctx
+        # Launch online query embedding concurrently so A1 symbolic & Channel B lexical never wait!
+        embed_task: asyncio.Task[list[float] | None] = asyncio.create_task(
+            self._spi.embed_query_online(
+                plan.rewritten_query, self._settings.active_embedding_model_id, ctx
+            )
         )
+        c_attempted = False
+
+        async def _await_embed() -> list[float] | None:
+            try:
+                return await asyncio.shield(embed_task)
+            except Exception:
+                ctx.mark_degraded(DegradedOperator.EMBEDDING_RECALL_SKIPPED.value)
+                return None
 
         async def _run_a() -> None:
-            seeds = await self.channel_a.locate_seeds(plan, q_vec, bundle)
+            await self.channel_a.locate_seeds_symbolic(plan, bundle)
+            q_vec = await _await_embed()
+            await self.channel_a.locate_seeds_vector(plan, q_vec, bundle)
+            seeds = self.channel_a.select_ordered_seeds(bundle)
             has_hist_subq = any(sq.as_of_valid_date is not None for sq in plan.sub_queries)
             if plan.historical_enabled and plan.as_of_valid_date is not None:
                 await self.channel_a.execute_historical_snapshot(
@@ -80,20 +96,47 @@ class Mod3BParallelRecallCoordinator:
             await self.channel_b.execute(plan, bundle)
 
         async def _run_c() -> None:
+            nonlocal c_attempted
+            q_vec = await _await_embed()
+            if q_vec is None:
+                return
+            c_attempted = True
             await self.channel_c.execute(plan, q_vec, bundle)
 
-        tasks = [
-            asyncio.create_task(_run_a()),
-            asyncio.create_task(_run_b()),
-            asyncio.create_task(_run_c()),
-        ]
+        task_a = asyncio.create_task(_run_a())
+        task_b = asyncio.create_task(_run_b())
+        task_c = asyncio.create_task(_run_c())
+        tasks = [task_a, task_b, task_c]
+
         done, pending = await asyncio.wait(tasks, timeout=stage_budget_sec)
-        for d in done:
-            _ = d.exception()
+        storage_errors: list[BaseException] = []
+        for t in done:
+            exc = t.exception()
+            if exc is not None and not isinstance(exc, (asyncio.CancelledError, asyncio.TimeoutError)):
+                storage_errors.append(exc)
+
         for p in pending:
             p.cancel()
+        if not embed_task.done():
+            embed_task.cancel()
+            ctx.mark_degraded(DegradedOperator.EMBEDDING_RECALL_SKIPPED.value)
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        if embed_task.cancelled() or embed_task.done():
+            await asyncio.gather(embed_task, return_exceptions=True)
+
+        attempted_count = 2 + (1 if c_attempted else 0)
+        if storage_errors and len(storage_errors) >= attempted_count:
+            first_err = storage_errors[0]
+            if isinstance(first_err, KanonError):
+                raise first_err
+            raise KanonError(
+                code=ErrorCode.STORAGE_OR_UPSTREAM_UNAVAILABLE,
+                message="All recall storage channels failed.",
+                details={"reason": str(first_err)},
+                trace_id=ctx.trace_id,
+            ) from first_err
+
         return bundle
 
     async def recall_documents_hybrid(
@@ -104,11 +147,61 @@ class Mod3BParallelRecallCoordinator:
         include_topic_communities: bool = True,
     ) -> RawRecallBundle:
         bundle = RawRecallBundle()
-        q_vec = await self._spi.embed_query_online(
-            plan.rewritten_query, self._settings.active_embedding_model_id, ctx
+        stage_budget_sec = max(0.05, min(0.320, (ctx.remaining_ms() - 160) / 1000.0))
+        embed_task: asyncio.Task[list[float] | None] = asyncio.create_task(
+            self._spi.embed_query_online(
+                plan.rewritten_query, self._settings.active_embedding_model_id, ctx
+            )
         )
-        await asyncio.gather(
-            self.channel_b.execute(plan, bundle, include_communities=include_topic_communities),
-            self.channel_c.execute(plan, q_vec, bundle),
-        )
+        c_attempted = False
+
+        async def _run_b() -> None:
+            await self.channel_b.execute(
+                plan, bundle, include_communities=include_topic_communities
+            )
+
+        async def _run_c() -> None:
+            nonlocal c_attempted
+            try:
+                q_vec = await asyncio.shield(embed_task)
+            except Exception:
+                ctx.mark_degraded(DegradedOperator.EMBEDDING_RECALL_SKIPPED.value)
+                q_vec = None
+            if q_vec is None:
+                return
+            c_attempted = True
+            await self.channel_c.execute(plan, q_vec, bundle)
+
+        task_b = asyncio.create_task(_run_b())
+        task_c = asyncio.create_task(_run_c())
+        done, pending = await asyncio.wait([task_b, task_c], timeout=stage_budget_sec)
+
+        storage_errors: list[BaseException] = []
+        for t in done:
+            exc = t.exception()
+            if exc is not None and not isinstance(exc, (asyncio.CancelledError, asyncio.TimeoutError)):
+                storage_errors.append(exc)
+
+        for p in pending:
+            p.cancel()
+        if not embed_task.done():
+            embed_task.cancel()
+            ctx.mark_degraded(DegradedOperator.EMBEDDING_RECALL_SKIPPED.value)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if embed_task.cancelled() or embed_task.done():
+            await asyncio.gather(embed_task, return_exceptions=True)
+
+        attempted_count = 1 + (1 if c_attempted else 0)
+        if storage_errors and len(storage_errors) >= attempted_count:
+            first_err = storage_errors[0]
+            if isinstance(first_err, KanonError):
+                raise first_err
+            raise KanonError(
+                code=ErrorCode.STORAGE_OR_UPSTREAM_UNAVAILABLE,
+                message="All document hybrid recall channels failed.",
+                details={"reason": str(first_err)},
+                trace_id=ctx.trace_id,
+            ) from first_err
+
         return bundle

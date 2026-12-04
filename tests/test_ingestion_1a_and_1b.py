@@ -333,7 +333,13 @@ async def test_circuit_breaker_trip_and_override_token() -> None:
         assert r_trip.json()["error"]["code"] == "CIRCUIT_BREAKER_TRIPPED"
 
         # Valid X-Governance-Override-Token bypasses circuit breaker
-        tok = sign_governance_override_token("CB_SRC", cfg.governance_override_secret)
+        from kanonrag.core.codecs.ids import compute_request_sha256
+
+        tok = sign_governance_override_token(
+            "CB_SRC",
+            cfg.governance_override_secret,
+            request_sha256=compute_request_sha256(replace_batch),
+        )
         r_override = await client.post(
             "/v1/ingestion/facts:batch",
             headers=_gov_headers("idem-cb-trip", override_token=tok),

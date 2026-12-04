@@ -13,6 +13,7 @@ from kanonrag.core.domain.models import (
     RawRecallBundle,
     SecurityFilterPredicate,
 )
+from kanonrag.retrieval.mod_3d_rerank_guard.masking import sanitize_policy_entity_for_caller
 from kanonrag.storage.ports.interfaces import GraphStorePort, RelationalStorePort
 
 
@@ -54,17 +55,43 @@ class ChannelAGraphRecall:
             return await self._relational.has_visible_fact_for_entity(ent.entity_id, predicate)
         return True
 
-    async def locate_seeds(
-        self, plan: QueryPlan, query_vec: list[float] | None, bundle: RawRecallBundle
-    ) -> list[str]:
+    async def sanitize_entity_for_caller(
+        self,
+        ent: EntityRecord,
+        predicate: SecurityFilterPredicate,
+        *,
+        disallow_secret_probe: bool = False,
+    ) -> EntityRecord | None:
+        if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+            return ent
+        doc_ids = [
+            al.split(":", 1)[1]
+            for al in ent.normalized_aliases
+            if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+        ]
+        if not doc_ids:
+            return ent
+        dmap = await self._relational.get_documents_map(doc_ids)
+        if not dmap:
+            return ent
+        if disallow_secret_probe and not any(
+            predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles)
+            for d in dmap.values()
+        ):
+            return None
+        return sanitize_policy_entity_for_caller(ent, dmap, predicate)
+
+    async def locate_seeds_symbolic(self, plan: QueryPlan, bundle: RawRecallBundle) -> None:
         # Sub-channel A1: Exact cert_no_hmac, explicit seed_entity_ids, and lexical trigram search
         for eid in plan.seed_entity_ids:
             ent, _ = await self._relational.resolve_entity_chain(eid)
             if ent is not None and await self.is_entity_visible(ent, plan.security_predicate):
-                bundle.seed_candidates[ent.entity_id] = CandidateEntitySeed(
-                    entity=ent, source="EXACT", score=1.0
-                )
-                bundle.entities[ent.entity_id] = ent
+                safe_ent = await self.sanitize_entity_for_caller(ent, plan.security_predicate)
+                if safe_ent is not None:
+                    bundle.seed_candidates[safe_ent.entity_id] = CandidateEntitySeed(
+                        entity=safe_ent, source="EXACT", score=1.0
+                    )
+                    bundle.entities[safe_ent.entity_id] = safe_ent
 
         for chmac in plan.extracted_cert_nos_hmac:
             async with self._relational.transaction() as tx:
@@ -73,10 +100,14 @@ class ChannelAGraphRecall:
                     if found:
                         ent, _ = await self._relational.resolve_entity_chain(found.entity_id)
                         if ent and await self.is_entity_visible(ent, plan.security_predicate):
-                            bundle.seed_candidates[ent.entity_id] = CandidateEntitySeed(
-                                entity=ent, source="EXACT", score=1.0
+                            safe_ent = await self.sanitize_entity_for_caller(
+                                ent, plan.security_predicate
                             )
-                            bundle.entities[ent.entity_id] = ent
+                            if safe_ent is not None:
+                                bundle.seed_candidates[safe_ent.entity_id] = CandidateEntitySeed(
+                                    entity=safe_ent, source="EXACT", score=1.0
+                                )
+                                bundle.entities[safe_ent.entity_id] = safe_ent
 
         for mention in plan.extracted_entity_mentions:
             m_name = mention.get("name") or ""
@@ -87,69 +118,116 @@ class ChannelAGraphRecall:
             for ent, lscore in hits:
                 if not await self.is_entity_visible(ent, plan.security_predicate):
                     continue
-                is_exact = (ent.canonical_name == m_name) or (m_name in ent.normalized_aliases)
-                src = "EXACT" if is_exact else "TRGM"
-                prev = bundle.seed_candidates.get(ent.entity_id)
-                if prev is None or (src == "EXACT" and prev.source != "EXACT") or lscore > prev.score:
-                    bundle.seed_candidates[ent.entity_id] = CandidateEntitySeed(
-                        entity=ent, source=src, score=1.0 if is_exact else lscore
+                safe_ent = await self.sanitize_entity_for_caller(ent, plan.security_predicate)
+                if safe_ent is None:
+                    continue
+                # Unauthorized CROSS_ORG_CLUE PolicyDoc/Clause: reject matches induced by secret raw doc_title
+                if (
+                    safe_ent.canonical_name != ent.canonical_name
+                    and m_name not in safe_ent.canonical_name
+                    and not any(
+                        m_name in al
+                        for al in safe_ent.normalized_aliases
+                        if not al.startswith(("DOC_ID:", "CHUNK_ID:"))
                     )
-                bundle.entities[ent.entity_id] = ent
-
-        # Sub-channel A2: Graph semantic vector kNN over Table 8 (`ENTITY` top-20 & `FACT` top-30)
-        if query_vec is not None:
-            model_id = self._settings.active_embedding_model_id
-            ent_vec_hits = await self._relational.search_graph_embeddings(
-                model_id,
-                "ENTITY",
-                query_vec,
-                plan.security_predicate,
-                limit=20,
-            )
-            if ent_vec_hits:
-                emap = await self._relational.get_entities_by_ids(
-                    [eid for eid, _ in ent_vec_hits], use_primary=plan.use_primary_fallback
+                ):
+                    continue
+                is_exact = (safe_ent.canonical_name == m_name) or (
+                    m_name in safe_ent.normalized_aliases
                 )
-                for eid, vsim in ent_vec_hits:
-                    ent = emap.get(eid)
-                    if ent is None or ent.entity_status == "MERGED":
+                src = "EXACT" if is_exact else "TRGM"
+                prev = bundle.seed_candidates.get(safe_ent.entity_id)
+                if prev is None or (src == "EXACT" and prev.source != "EXACT") or lscore > prev.score:
+                    bundle.seed_candidates[safe_ent.entity_id] = CandidateEntitySeed(
+                        entity=safe_ent, source=src, score=1.0 if is_exact else lscore
+                    )
+                bundle.entities[safe_ent.entity_id] = safe_ent
+
+    async def locate_seeds_vector(
+        self, plan: QueryPlan, query_vec: list[float] | None, bundle: RawRecallBundle
+    ) -> None:
+        # Sub-channel A2: Graph semantic vector kNN over Table 8 (`ENTITY` top-20 & `FACT` top-30)
+        if query_vec is None:
+            return
+        model_id = self._settings.active_embedding_model_id
+        ent_vec_hits = await self._relational.search_graph_embeddings(
+            model_id,
+            "ENTITY",
+            query_vec,
+            plan.security_predicate,
+            limit=20,
+        )
+        if ent_vec_hits:
+            emap = await self._relational.get_entities_by_ids(
+                [eid for eid, _ in ent_vec_hits], use_primary=plan.use_primary_fallback
+            )
+            for eid, vsim in ent_vec_hits:
+                ent = emap.get(eid)
+                if ent is None or not await self.is_entity_visible(ent, plan.security_predicate):
+                    continue
+                safe_ent = await self.sanitize_entity_for_caller(
+                    ent, plan.security_predicate, disallow_secret_probe=True
+                )
+                if safe_ent is None:
+                    continue
+                bundle.entities.setdefault(eid, safe_ent)
+                prev = bundle.seed_candidates.get(eid)
+                if prev is None or (prev.source == "VECTOR" and vsim > prev.score):
+                    bundle.seed_candidates[eid] = CandidateEntitySeed(
+                        entity=safe_ent, source="VECTOR", score=vsim
+                    )
+
+        fact_vec_hits = await self._relational.search_graph_embeddings(
+            model_id,
+            "FACT",
+            query_vec,
+            plan.security_predicate,
+            rel_type_hints=plan.rel_type_hints or None,
+            limit=30,
+        )
+        if fact_vec_hits:
+            fmap = await self._relational.get_facts_by_ids([fid for fid, _ in fact_vec_hits])
+            endpoint_max_vsim: dict[str, float] = {}
+            for fid, vsim in fact_vec_hits:
+                if vsim < 0.60:
+                    continue
+                f = fmap.get(fid)
+                if f is None or f.is_masked or f.valid_to is not None:
+                    continue
+                if not plan.security_predicate.allow_graph_or_fact(
+                    f.effective_visibility_tier, f.owner_org_codes, f.effective_acl_roles
+                ):
+                    continue
+                bundle.facts[fid] = f
+                bundle.fact_vector_scores[fid] = vsim
+                endpoint_max_vsim[f.subj_entity_id] = max(
+                    endpoint_max_vsim.get(f.subj_entity_id, 0.0), vsim
+                )
+                endpoint_max_vsim[f.obj_entity_id] = max(
+                    endpoint_max_vsim.get(f.obj_entity_id, 0.0), vsim
+                )
+            if endpoint_max_vsim:
+                ep_map = await self._relational.get_entities_by_ids(
+                    list(endpoint_max_vsim.keys()), use_primary=plan.use_primary_fallback
+                )
+                for eid, ep_vsim in endpoint_max_vsim.items():
+                    ent = ep_map.get(eid)
+                    if ent is None or not await self.is_entity_visible(
+                        ent, plan.security_predicate
+                    ):
                         continue
-                    bundle.entities.setdefault(eid, ent)
-                    if eid not in bundle.seed_candidates:
+                    safe_ent = await self.sanitize_entity_for_caller(ent, plan.security_predicate)
+                    if safe_ent is None:
+                        continue
+                    bundle.entities.setdefault(eid, safe_ent)
+                    prev = bundle.seed_candidates.get(eid)
+                    if prev is None or (prev.source == "VECTOR" and ep_vsim > prev.score):
                         bundle.seed_candidates[eid] = CandidateEntitySeed(
-                            entity=ent, source="VECTOR", score=vsim
+                            entity=safe_ent, source="VECTOR", score=ep_vsim
                         )
 
-            fact_vec_hits = await self._relational.search_graph_embeddings(
-                model_id,
-                "FACT",
-                query_vec,
-                plan.security_predicate,
-                rel_type_hints=plan.rel_type_hints or None,
-                limit=30,
-            )
-            if fact_vec_hits:
-                fmap = await self._relational.get_facts_by_ids([fid for fid, _ in fact_vec_hits])
-                endpoint_ids: set[str] = set()
-                for fid, vsim in fact_vec_hits:
-                    f = fmap.get(fid)
-                    if f is None or f.is_masked or f.valid_to is not None:
-                        continue
-                    bundle.facts[fid] = f
-                    bundle.fact_vector_scores[fid] = vsim
-                    endpoint_ids.add(f.subj_entity_id)
-                    endpoint_ids.add(f.obj_entity_id)
-                if endpoint_ids:
-                    ep_map = await self._relational.get_entities_by_ids(
-                        list(endpoint_ids), use_primary=plan.use_primary_fallback
-                    )
-                    for eid, ent in ep_map.items():
-                        bundle.entities.setdefault(eid, ent)
-                        if eid not in bundle.seed_candidates:
-                            bundle.seed_candidates[eid] = CandidateEntitySeed(
-                                entity=ent, source="VECTOR", score=0.65
-                            )
-
+    @staticmethod
+    def select_ordered_seeds(bundle: RawRecallBundle) -> list[str]:
         ordered_seeds = sorted(
             [
                 s
@@ -164,6 +242,13 @@ class ChannelAGraphRecall:
                 bundle.seed_candidates.values(), key=lambda s: s.score, reverse=True
             )[:3]
         return [s.entity.entity_id for s in ordered_seeds]
+
+    async def locate_seeds(
+        self, plan: QueryPlan, query_vec: list[float] | None, bundle: RawRecallBundle
+    ) -> list[str]:
+        await self.locate_seeds_symbolic(plan, bundle)
+        await self.locate_seeds_vector(plan, query_vec, bundle)
+        return self.select_ordered_seeds(bundle)
 
     async def execute_active_traversal(
         self,
@@ -260,7 +345,10 @@ class ChannelAGraphRecall:
                     ep_ids.add(f.obj_entity_id)
             if ep_ids:
                 emap = await self._relational.get_entities_by_ids(list(ep_ids))
-                bundle.entities.update(emap)
+                for eid, ent in emap.items():
+                    safe_ent = await self.sanitize_entity_for_caller(ent, predicate)
+                    if safe_ent is not None:
+                        bundle.entities[eid] = safe_ent
 
     async def execute_historical_snapshot(
         self,
@@ -277,8 +365,10 @@ class ChannelAGraphRecall:
         for sid in seed_ids:
             ent, _ = await self._relational.resolve_entity_chain(sid)
             if ent and await self.is_entity_visible(ent, predicate):
-                resolved_seeds.append(ent.entity_id)
-                bundle.entities[ent.entity_id] = ent
+                safe_ent = await self.sanitize_entity_for_caller(ent, predicate)
+                if safe_ent is not None:
+                    resolved_seeds.append(safe_ent.entity_id)
+                    bundle.entities[safe_ent.entity_id] = safe_ent
         if not resolved_seeds:
             return
 
@@ -322,4 +412,7 @@ class ChannelAGraphRecall:
             | {f.obj_entity_id for f in bundle.facts.values()}
         )
         emap = await self._relational.get_entities_by_ids(list(all_eids))
-        bundle.entities.update(emap)
+        for eid, ent in emap.items():
+            safe_ent = await self.sanitize_entity_for_caller(ent, predicate)
+            if safe_ent is not None:
+                bundle.entities[eid] = safe_ent

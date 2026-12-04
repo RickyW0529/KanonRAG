@@ -159,6 +159,9 @@ class PostgresPartitionManager:
                         part_max_scn = await conn.fetchval(f"SELECT MAX(commit_scn) FROM {pname};")
                         if part_max_scn is not None and int(part_max_scn) > max_consumed_scn:
                             continue
+                    await conn.execute(
+                        f"ALTER TABLE {tbl} DETACH PARTITION {pname} CONCURRENTLY;"
+                    )
                     await conn.execute(f"DROP TABLE IF EXISTS {pname};")
                     dropped.append(pname)
         return dropped

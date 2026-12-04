@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from kanonrag.adapters.doc_parser.layout_merger import LayoutQualityGateError
@@ -173,7 +174,10 @@ class Mod1BDocumentOrchestrator:
         if journals.get(s1) is None or journals[s1].step_status != StepStatus.SUCCEEDED.value:
             await self._mark_step(doc_id, msg_sha, s1, StepStatus.RUNNING)
             try:
-                layout_artifact = await self._parser.parse_document_uri(doc.content_uri)
+                layout_artifact = await self._parser.parse_document_uri(
+                    doc.content_uri,
+                    expected_sha256=doc.content_sha256,
+                )
             except LayoutQualityGateError as qerr:
                 async with self._relational.transaction() as tx:
                     d = await tx.get_document(doc_id)
@@ -189,6 +193,21 @@ class Mod1BDocumentOrchestrator:
                     {"reason": qerr.reason, "min_ocr": qerr.min_ocr},
                 )
                 return IngestStatus.EXCEPTION_PENDING.value
+            except FileNotFoundError as fnf_err:
+                async with self._relational.transaction() as tx:
+                    d = await tx.get_document(doc_id)
+                    if d:
+                        d.ocr_confidence = 0.0
+                        d.ingest_status = IngestStatus.EXCEPTION_PENDING.value
+                        await tx.upsert_document(d)
+                await self._mark_step(
+                    doc_id,
+                    msg_sha,
+                    s1,
+                    StepStatus.FAILED,
+                    {"reason": "OBJECT_NOT_FOUND", "error": str(fnf_err)},
+                )
+                return IngestStatus.EXCEPTION_PENDING.value
             except Exception as exc:
                 await self._mark_step(doc_id, msg_sha, s1, StepStatus.FAILED, {"error": str(exc)})
                 raise
@@ -202,8 +221,13 @@ class Mod1BDocumentOrchestrator:
             await self._mark_step(doc_id, msg_sha, s2, StepStatus.RUNNING)
             try:
                 now_iso = datetime.now(UTC).isoformat()
+                dict_fn = getattr(self._relational, "list_company_dictionary_terms", None)
+                extra_dict_terms = await dict_fn() if callable(dict_fn) else None
                 chunks, doc_ent_dicts, _, ref_cands = build_chunks_and_doc_entities(
-                    doc, layout_artifact.get("blocks") or [], now_iso
+                    doc,
+                    layout_artifact.get("blocks") or [],
+                    now_iso,
+                    extra_dict_terms=extra_dict_terms,
                 )
                 await self._mod_1a.commit_internal_ingestion_batch(
                     InternalIngestionCommitBatch(
@@ -227,7 +251,7 @@ class Mod1BDocumentOrchestrator:
         chunks_list = [_dict_to_chunk(cd) for cd in chunk_artifact.get("chunks", [])]
         chunks_by_id = {c.chunk_id: c for c in chunks_list}
 
-        # Stage 3: ONTOLOGY_EXTRACT
+        # Stage 3: ONTOLOGY_EXTRACT (bounded semaphore concurrency #33)
         s3 = IngestionStepName.ONTOLOGY_EXTRACT.value
         ontology_rules = await self._relational.list_active_ontology_rules()
         if journals.get(s3) is None or journals[s3].step_status != StepStatus.SUCCEEDED.value:
@@ -238,16 +262,21 @@ class Mod1BDocumentOrchestrator:
                     "doc_category": doc.doc_category,
                     "publish_date": doc.publish_date.isoformat(),
                 }
-                candidates_with_chunk: list[dict[str, Any]] = []
-                for chk in chunks_list:
-                    raw_items = await self._spi.extract_offline(
-                        doc_meta, _chunk_to_dict(chk), ontology_rules
-                    )
-                    whitelisted = filter_by_ontology_whitelist(raw_items, ontology_rules)
-                    for item in whitelisted:
-                        candidates_with_chunk.append(
-                            {"chunk_id": chk.chunk_id, "extraction": item}
+                sem = asyncio.Semaphore(16)
+
+                async def _extract_one(chk_item: ChunkRecord) -> list[dict[str, Any]]:
+                    async with sem:
+                        raw_items = await self._spi.extract_offline(
+                            doc_meta, _chunk_to_dict(chk_item), ontology_rules
                         )
+                    whitelisted = filter_by_ontology_whitelist(raw_items, ontology_rules)
+                    return [
+                        {"chunk_id": chk_item.chunk_id, "extraction": item}
+                        for item in whitelisted
+                    ]
+
+                nested = await asyncio.gather(*(_extract_one(chk) for chk in chunks_list))
+                candidates_with_chunk = [pair for sub in nested for pair in sub]
                 extract_artifact = {"candidates": candidates_with_chunk}
                 await self._mark_step(doc_id, msg_sha, s3, StepStatus.SUCCEEDED, extract_artifact)
             except Exception as exc:
@@ -296,30 +325,61 @@ class Mod1BDocumentOrchestrator:
                     relational=self._relational,
                     settings=self._settings,
                 )
-                commit_lsn = await self._mod_1a.commit_internal_ingestion_batch(
+                packed_s5 = await self._parser.pack_step_artifact(
+                    doc_id,
+                    msg_sha,
+                    s5,
+                    {
+                        "entity_count": len(all_entities),
+                        "fact_count": len(fact_inputs),
+                    },
+                )
+                s5_journal = StepJournalRecord(
+                    doc_id=doc_id,
+                    step_name=s5,
+                    content_sha256=msg_sha,
+                    step_status=StepStatus.SUCCEEDED.value,
+                    artifact_payload=packed_s5,
+                    updated_at=datetime.now(UTC),
+                )
+                await self._mod_1a.commit_internal_ingestion_batch(
                     InternalIngestionCommitBatch(
                         doc_id=doc.doc_id,
                         entities=all_entities,
                         facts=fact_inputs,
                         mark_doc_indexed=True,
+                        completed_step_journal=s5_journal,
                     )
-                )
-                await self._mark_step(
-                    doc_id,
-                    msg_sha,
-                    s5,
-                    StepStatus.SUCCEEDED,
-                    {
-                        "commit_lsn": commit_lsn,
-                        "entity_count": len(all_entities),
-                        "fact_count": len(fact_inputs),
-                    },
                 )
             except Exception as exc:
                 await self._mark_step(doc_id, msg_sha, s5, StepStatus.FAILED, {"error": str(exc)})
                 raise
 
         return IngestStatus.INDEXED.value
+
+    async def requeue_stuck_documents(
+        self, *, max_age_seconds: int = 120, limit: int = 50
+    ) -> int:
+        """Scan documents stuck in `QUEUED` longer than `2min` and republish to `kb.doc.parse.v1` (#19)."""
+        list_stuck = getattr(self._relational, "list_stuck_queued_documents", None)
+        if not callable(list_stuck):
+            return 0
+        cutoff = datetime.now(UTC) - timedelta(seconds=max_age_seconds)
+        stuck_docs = await list_stuck(cutoff, limit=limit)
+        republished = 0
+        for d in stuck_docs:
+            await self._bus.publish_doc_parse_task(
+                {
+                    "doc_id": d.doc_id,
+                    "content_uri": d.content_uri,
+                    "content_sha256": d.content_sha256,
+                    "doc_category": d.doc_category,
+                    "provenance_type": d.provenance_type,
+                    "trace_id": f"requeue_{d.doc_id}",
+                }
+            )
+            republished += 1
+        return republished
 
     async def drain_queue_once(self, max_tasks: int = 20) -> list[tuple[str, str]]:
         tasks = await self._bus.poll_doc_parse_tasks(max_records=max_tasks)

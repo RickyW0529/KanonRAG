@@ -6,15 +6,15 @@ import asyncio
 import copy
 import hashlib
 import json
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from kanonrag.core.codecs.ids import compute_bucket_id
+from kanonrag.core.codecs.ids import compute_bucket_id, parse_and_validate_s3_uri
 from kanonrag.core.codecs.lsn import (
     ZERO_LSN_HEX,
     CompositeLSN,
@@ -86,7 +86,11 @@ class _StandaloneTx:
         self.chunks: dict[str, ChunkRecord] = copy.deepcopy(store.chunks)
         self.reviews: dict[int, ReviewQueueRecord] = copy.deepcopy(store.reviews)
         self.idempotency: dict[tuple[date, str], IdempotencyRecord] = copy.deepcopy(store.idempotency)
+        self.step_journals: dict[tuple[str, str, str], StepJournalRecord] = copy.deepcopy(
+            store.step_journals
+        )
         self.staged_cdc: list[CdcEventEnvelope] = []
+        self.tx_ops_log: list[str] = []
         self._max_seq = 0
 
     def allocate_lsn(self, tx_op_seq: int) -> tuple[int, str, int, str]:
@@ -176,8 +180,10 @@ class _StandaloneTx:
                         )
 
     async def lock_entities_ascending(self, entity_ids: list[str]) -> dict[str, EntityRecord]:
+        sorted_ids = sorted(set(entity_ids))
+        self.tx_ops_log.append(f"LOCK_ENTITIES:{','.join(sorted_ids)}")
         out: dict[str, EntityRecord] = {}
-        for eid in sorted(set(entity_ids)):
+        for eid in sorted_ids:
             if eid in self.entities:
                 out[eid] = self.entities[eid]
         return out
@@ -210,7 +216,13 @@ class _StandaloneTx:
     async def find_downstream_merged_entities(self, target_entity_id: str) -> list[EntityRecord]:
         return [e for e in self.entities.values() if e.merged_into_id == target_entity_id]
 
+    async def insert_entity_if_absent(self, entity: EntityRecord) -> None:
+        self.tx_ops_log.append(f"INSERT_IF_ABSENT:{entity.entity_id}")
+        if entity.entity_id not in self.entities:
+            self.entities[entity.entity_id] = copy.deepcopy(entity)
+
     async def upsert_entity(self, entity: EntityRecord) -> None:
+        self.tx_ops_log.append(f"UPSERT_ENTITY:{entity.entity_id}")
         existing = self.entities.get(entity.entity_id)
         if existing:
             if entity.cert_no_hmac is None:
@@ -412,6 +424,11 @@ class _StandaloneTx:
     async def emit_cdc_event(self, envelope: CdcEventEnvelope) -> None:
         self.staged_cdc.append(copy.deepcopy(envelope))
 
+    async def upsert_step_journal(self, record: StepJournalRecord) -> None:
+        self.step_journals[(record.doc_id, record.step_name, record.content_sha256)] = (
+            copy.deepcopy(record)
+        )
+
     async def mark_idempotency_completed(
         self,
         created_date: date,
@@ -458,13 +475,26 @@ class InMemoryRelationalStore:
         self._outbox_read_cursor: int = 0
 
         self._flush_lsn_hex: str = ZERO_LSN_HEX
+        self._lsn_history: list[tuple[int, str]] = []
         self._simulated_replica_lag_lsn: str | None = None
+        self.last_tx_ops_log: list[str] = []
 
     def set_simulated_replica_lsn(self, lsn_hex: str | None) -> None:
         self._simulated_replica_lag_lsn = lsn_hex
 
+    def record_lsn_sample_at(self, ts_ms: int, lsn_hex: str) -> None:
+        self._lsn_history.append((int(ts_ms), lsn_hex))
+        self._lsn_history.sort(key=lambda x: x[0])
+
     def current_flush_lsn_hex(self) -> str:
         return self._flush_lsn_hex
+
+    def cutoff_lsn_hex(self, quiet_window_ms: int = 0) -> str:
+        if quiet_window_ms <= 0:
+            return self._flush_lsn_hex
+        target_ms = int(time.time() * 1000) - int(quiet_window_ms)
+        eligible = [lhex for ts, lhex in self._lsn_history if ts <= target_ms]
+        return eligible[-1] if eligible else ZERO_LSN_HEX
 
     def replica_replay_lsn_hex(self) -> str:
         if self._simulated_replica_lag_lsn is not None:
@@ -498,8 +528,14 @@ class InMemoryRelationalStore:
             self.chunks = tx.chunks
             self.reviews = tx.reviews
             self.idempotency = tx.idempotency
+            self.step_journals = tx.step_journals
             self.committed_outbox.extend(tx.staged_cdc)
             self._flush_lsn_hex = tx.commit_lsn_hex
+            self.last_tx_ops_log = list(tx.tx_ops_log)
+            now_ms = int(time.time() * 1000)
+            self._lsn_history.append((now_ms, self._flush_lsn_hex))
+            if len(self._lsn_history) > 4096:
+                del self._lsn_history[:-2048]
 
     async def acquire_idempotency_lease(
         self,
@@ -565,6 +601,31 @@ class InMemoryRelationalStore:
 
     async def list_active_ontology_rules(self) -> dict[str, OntologySchemaRule]:
         return {k: copy.deepcopy(v) for k, v in self.ontology_rules.items() if v.is_active}
+
+    async def list_stuck_queued_documents(
+        self, older_than: datetime, limit: int = 100
+    ) -> list[DocumentRecord]:
+        stuck = [
+            copy.deepcopy(d)
+            for d in self.documents.values()
+            if d.ingest_status == "QUEUED" and d.ingested_at <= older_than
+        ]
+        stuck.sort(key=lambda d: d.ingested_at)
+        return stuck[:limit]
+
+    async def list_company_dictionary_terms(self, limit: int = 5000) -> list[str]:
+        terms: list[str] = []
+        seen: set[str] = set()
+        for e in self.entities.values():
+            if e.entity_type == "Company" and e.entity_status != "MERGED":
+                for cand in (e.canonical_name, *e.normalized_aliases):
+                    t = cand.strip()
+                    if len(t) >= 2 and not t.startswith(("DOC_ID:", "CHUNK_ID:")) and t not in seen:
+                        seen.add(t)
+                        terms.append(t)
+                        if len(terms) >= limit:
+                            return terms
+        return terms
 
     async def list_step_journals(self, doc_id: str, content_sha256: str) -> dict[str, StepJournalRecord]:
         return {
@@ -688,6 +749,7 @@ class InMemoryRelationalStore:
         ver_lsn: str,
         ver_seq: int,
         force_overwrite: bool = False,
+        entity_status: str | None = None,
     ) -> int:
         updated = 0
         key = (target_type, target_id)
@@ -707,6 +769,8 @@ class InMemoryRelationalStore:
                     cur.owner_org_codes = list(owner_org_codes)
                 if acl_roles is not None:
                     cur.acl_roles = list(acl_roles)
+                if entity_status is not None:
+                    cur.entity_status = entity_status
                 cur.ver_tli, cur.ver_lsn, cur.ver_seq = ver_tli, ver_lsn, ver_seq
                 cur.updated_at = datetime.now(UTC)
                 updated += 1
@@ -810,15 +874,27 @@ class InMemoryRelationalStore:
         )
 
     async def find_active_1_to_2_hop_org_matches(
-        self, candidate_person_ids: list[str], co_org_ids: list[str]
+        self,
+        candidate_person_ids: list[str],
+        co_org_ids: list[str],
+        *,
+        caller_org: str | None = None,
+        caller_roles: list[str] | frozenset[str] | None = None,
     ) -> list[str]:
         if not candidate_person_ids or not co_org_ids:
             return []
+        role_set = set(caller_roles) if caller_roles is not None else None
         adj: dict[str, set[str]] = {}
         for f in self.facts.values():
-            if f.valid_to is None and not f.is_masked:
-                adj.setdefault(f.subj_entity_id, set()).add(f.obj_entity_id)
-                adj.setdefault(f.obj_entity_id, set()).add(f.subj_entity_id)
+            if f.valid_to is not None or f.is_masked:
+                continue
+            if f.effective_visibility_tier == "STRICT_ISOLATED":
+                if caller_org is not None and caller_org not in f.owner_org_codes:
+                    continue
+                if role_set is not None and not role_set.intersection(f.effective_acl_roles):
+                    continue
+            adj.setdefault(f.subj_entity_id, set()).add(f.obj_entity_id)
+            adj.setdefault(f.obj_entity_id, set()).add(f.subj_entity_id)
         org_set = set(co_org_ids)
         matched: list[str] = []
         for pid in candidate_person_ids:
@@ -1083,6 +1159,31 @@ class InMemoryRelationalStore:
             ]
         return snap_lsn, chunks, ents, facts
 
+    async def iter_snapshot_batches_for_backfill(
+        self, page_size: int = 500
+    ) -> AsyncIterator[tuple[str, str, list[Any]]]:
+        """Yield bounded cursor pages `(kind, snap_lsn, batch)` to avoid full-table OOM (#25)."""
+        step = max(1, int(page_size))
+        async with self._lock:
+            snap_lsn = self._flush_lsn_hex
+            c_ids = sorted(cid for cid, c in self.chunks.items() if c.is_active)
+            e_ids = sorted(eid for eid, e in self.entities.items() if e.entity_status != "MERGED")
+            f_ids = sorted(
+                fid
+                for fid, f in self.facts.items()
+                if f.valid_to is None and not f.is_masked
+            )
+            c_snap = {cid: copy.deepcopy(self.chunks[cid]) for cid in c_ids}
+            e_snap = {eid: copy.deepcopy(self.entities[eid]) for eid in e_ids}
+            f_snap = {fid: copy.deepcopy(self.facts[fid]) for fid in f_ids}
+        yield "META", snap_lsn, []
+        for i in range(0, len(c_ids), step):
+            yield "CHUNK", snap_lsn, [c_snap[cid] for cid in c_ids[i : i + step]]
+        for i in range(0, len(e_ids), step):
+            yield "ENTITY", snap_lsn, [e_snap[eid] for eid in e_ids[i : i + step]]
+        for i in range(0, len(f_ids), step):
+            yield "FACT", snap_lsn, [f_snap[fid] for fid in f_ids[i : i + step]]
+
     async def list_snapshot_for_leiden(
         self, doc_category: str
     ) -> tuple[list[ChunkRecord], list[EntityRecord], list[FactRecord]]:
@@ -1163,8 +1264,8 @@ class InMemoryRelationalStore:
             if lhex > safe_lsn_hex:
                 continue
             if tt == "ENTITY":
-                ent = self.entities.get(tid)
-                st = ent.entity_status if ent else "VERIFIED"
+                # Verify derived table's own `entity_status` without joining `kb_entities` (#27)
+                st = rec.entity_status or "VERIFIED"
                 raw = f"ENTITY|{tid}|{st}|{lhex}"
             else:
                 raw = f"FACT|{tid}|{rec.visibility_tier}|{lhex}"
@@ -1187,6 +1288,7 @@ class InMemoryRelationalStore:
         self.audit_logs.extend(copy.deepcopy(logs))
 
     async def list_audit_logs(self, limit: int = 100) -> list[AuditLogRecord]:
+        await asyncio.sleep(0)
         return [copy.deepcopy(x) for x in reversed(self.audit_logs[-limit:])]
 
 
@@ -1546,6 +1648,8 @@ class InMemoryStateCache:
         self.global_lsns: dict[str, str] = {"graph": "", "doc": ""}
         self.breaker_counts: dict[tuple[str, str], int] = {}
         self.sessions: dict[str, list[dict[str, Any]]] = {}
+        self.consumed_override_tokens: dict[str, int] = {}
+        self.outbox_cursor: tuple[int, int] = (0, 0)
 
     def clear_for_restart_simulation(self) -> None:
         self.epochs = {"graph": {}, "doc": {}}
@@ -1557,6 +1661,10 @@ class InMemoryStateCache:
             nxt = self.epochs[domain].get(partition_id, 0) + 1
             self.epochs[domain][partition_id] = nxt
             return nxt
+
+    async def get_partition_epoch(self, domain: str, partition_id: int) -> int:
+        async with self._lock:
+            return int(self.epochs[domain].get(partition_id, 0))
 
     async def advance_watermark(
         self,
@@ -1617,6 +1725,25 @@ class InMemoryStateCache:
         self.breaker_counts[key] = self.breaker_counts.get(key, 0) + delta
         return self.breaker_counts[key]
 
+    async def consume_override_token_once(
+        self, token_digest: str, ttl_seconds: int = 3600
+    ) -> bool:
+        now_sec = int(time.time())
+        async with self._lock:
+            expired = [k for k, exp in self.consumed_override_tokens.items() if exp <= now_sec]
+            for k in expired:
+                self.consumed_override_tokens.pop(k, None)
+            if token_digest in self.consumed_override_tokens:
+                return False
+            self.consumed_override_tokens[token_digest] = now_sec + max(1, int(ttl_seconds))
+            return True
+
+    async def get_outbox_cursor(self) -> tuple[int, int]:
+        return self.outbox_cursor
+
+    async def set_outbox_cursor(self, last_scn: int, last_seq: int) -> None:
+        self.outbox_cursor = (int(last_scn), int(last_seq))
+
     async def read_session_turns(
         self,
         caller_id: str,
@@ -1652,6 +1779,7 @@ class InMemoryEventBus:
             p: [] for p in range(num_partitions)
         }
         self.offsets: dict[tuple[str, int], int] = {}
+        self.acked_offsets: dict[tuple[str, int], int] = {}
         self.doc_parse_queue: list[dict[str, Any]] = []
         self._doc_cursor = 0
 
@@ -1669,6 +1797,11 @@ class InMemoryEventBus:
         batch = log[cur : cur + max_records]
         self.offsets[key] = cur + len(batch)
         return [copy.deepcopy(e) for e in batch]
+
+    async def ack_cdc_partition(self, consumer_group: str, partition_id: int) -> None:
+        key = (consumer_group, partition_id)
+        if key in self.offsets:
+            self.acked_offsets[key] = self.offsets[key]
 
     async def reset_consumer_group_to_lsn(self, consumer_group: str, min_lsn_hex: str) -> None:
         for p in range(self.num_partitions):
@@ -1692,33 +1825,34 @@ class InMemoryEventBus:
 
 
 class InMemoryObjectStore:
-    """In-memory + local-file S3/MinIO object store adapter."""
+    """In-memory S3/MinIO object store adapter enforcing strict bucket whitelist (#4)."""
+
+    _ALLOWED_BUCKETS = ("kb-raw-docs", "kb-step-journal")
 
     def __init__(self) -> None:
         self.buckets: dict[str, dict[str, bytes]] = {}
 
     async def put_object(self, bucket: str, key: str, data: bytes) -> str:
-        self.buckets.setdefault(bucket, {})[key] = bytes(data)
-        return f"s3://{bucket}/{key}"
+        norm_bucket, norm_key = parse_and_validate_s3_uri(
+            f"s3://{bucket}/{key.lstrip('/')}",
+            allowed_buckets=self._ALLOWED_BUCKETS,
+        )
+        self.buckets.setdefault(norm_bucket, {})[norm_key] = bytes(data)
+        return f"s3://{norm_bucket}/{norm_key}"
 
     async def get_object(self, bucket: str, key: str) -> bytes:
-        b = self.buckets.get(bucket, {})
-        if key not in b:
-            raise FileNotFoundError(f"Object not found: s3://{bucket}/{key}")
-        return b[key]
+        norm_bucket, norm_key = parse_and_validate_s3_uri(
+            f"s3://{bucket}/{key.lstrip('/')}",
+            allowed_buckets=self._ALLOWED_BUCKETS,
+        )
+        b = self.buckets.get(norm_bucket, {})
+        if norm_key not in b:
+            raise FileNotFoundError(f"Object not found: s3://{norm_bucket}/{norm_key}")
+        return b[norm_key]
 
     async def get_uri_bytes(self, uri: str) -> bytes:
-        if uri.startswith(("s3://", "mem://")):
-            without = uri.split("://", 1)[1]
-            bucket, key = without.split("/", 1)
-            return await self.get_object(bucket, key)
-        if uri.startswith("file://"):
-            p = Path(uri.removeprefix("file://"))
-            return p.read_bytes()
-        p = Path(uri)
-        if p.exists():
-            return p.read_bytes()
-        raise FileNotFoundError(f"Unsupported or missing document content_uri: {uri}")
+        bucket, key = parse_and_validate_s3_uri(uri, allowed_buckets=self._ALLOWED_BUCKETS)
+        return await self.get_object(bucket, key)
 
 
 def create_standalone_storage_bundle(

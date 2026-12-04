@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import time
 from datetime import UTC, datetime, timedelta
 
 from kanonrag.core.codecs.crypto import verify_governance_override_token
@@ -22,11 +24,30 @@ class SlidingWindowCircuitBreaker:
         self._settings = settings
         self._relational = relational
         self._cache = cache
+        self._local_consumed_tokens: dict[str, int] = {}
 
     def recent_minute_keys(self, now: datetime | None = None) -> list[str]:
         anchor = now or datetime.now(UTC)
         win = self._settings.write_breaker_window_minutes
         return [(anchor - timedelta(minutes=i)).strftime("%Y%m%d%H%M") for i in range(win)]
+
+    async def _try_consume_token_once(self, token: str, now_sec: int) -> bool:
+        expired = [k for k, exp in self._local_consumed_tokens.items() if exp < now_sec]
+        for k in expired:
+            self._local_consumed_tokens.pop(k, None)
+        parts = token.strip().split(".")
+        exp_sec = int(parts[2])
+        ttl = max(1, exp_sec - now_sec + 60)
+        digest = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
+        consume_fn = getattr(self._cache, "consume_override_token_once", None)
+        if callable(consume_fn):
+            ok = await consume_fn(digest, ttl)
+            if not ok:
+                return False
+        elif digest in self._local_consumed_tokens:
+            return False
+        self._local_consumed_tokens[digest] = exp_sec + 60
+        return True
 
     async def check_before_commit(
         self,
@@ -34,15 +55,22 @@ class SlidingWindowCircuitBreaker:
         estimated_delta_edges: int,
         override_token: str | None = None,
         now: datetime | None = None,
+        *,
+        request_sha256: str = "",
     ) -> None:
         if estimated_delta_edges <= 0:
             return
+        now_sec = int(now.timestamp()) if now is not None else int(time.time())
         if verify_governance_override_token(
             override_token,
             batch_source=batch_source,
             secret=self._settings.governance_override_secret,
+            request_sha256=request_sha256,
+            now_sec=now_sec,
         ):
-            return
+            assert override_token is not None
+            if await self._try_consume_token_once(override_token, now_sec):
+                return
 
         active_total = await self._relational.count_active_facts()
         mkeys = self.recent_minute_keys(now)

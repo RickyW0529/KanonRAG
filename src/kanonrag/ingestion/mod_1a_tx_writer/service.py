@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from kanonrag.core.codecs.crypto import compute_cert_no_hmac, encrypt_cert_no, mask_cert_no
-from kanonrag.core.codecs.ids import make_entity_id
+from kanonrag.core.codecs.ids import make_entity_id, make_fact_id
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import (
     CdcEventType,
@@ -25,6 +27,7 @@ from kanonrag.core.domain.models import (
     ChunkRecord,
     DocumentRecord,
     EntityRecord,
+    StepJournalRecord,
     WriteRequestContext,
 )
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
@@ -48,6 +51,8 @@ from kanonrag.ingestion.mod_1a_tx_writer.governance import (
 from kanonrag.ingestion.mod_1a_tx_writer.idempotency import IdempotencyGuard
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort, StateCachePort
 
+logger = logging.getLogger("kanonrag.ingestion.mod_1a")
+
 
 @dataclass(slots=True)
 class InternalIngestionCommitBatch:
@@ -57,6 +62,7 @@ class InternalIngestionCommitBatch:
     entities: list[EntityRecord] = field(default_factory=list)
     facts: list[CandidateFactInput] = field(default_factory=list)
     mark_doc_indexed: bool = False
+    completed_step_journal: StepJournalRecord | None = None
 
 
 class Mod1ATransactionService:
@@ -138,6 +144,10 @@ class Mod1ATransactionService:
                     and existing.content_sha256 == payload["content_sha256"]
                     and existing.ingest_status == IngestStatus.INDEXED.value
                 ):
+                    title_or_no_changed = (
+                        existing.doc_title != payload["doc_title"]
+                        or (existing.doc_no or None) != (payload.get("doc_no") or None)
+                    )
                     existing.doc_title = payload["doc_title"]
                     existing.masked_doc_title = payload["masked_doc_title"]
                     existing.doc_no = payload.get("doc_no")
@@ -172,6 +182,32 @@ class Mod1ATransactionService:
                     )
                     locked = await tx.lock_entities_ascending(eids)
 
+                    # Update PolicyDoc & Clause entity names in-memory before FACT_UPSERT so fact
+                    # semantic vectors see the updated canonical_name (#20).
+                    renamed_doc_eids: set[str] = set()
+                    if doc_ent_id in locked:
+                        d_ent = locked[doc_ent_id]
+                        if d_ent.canonical_name != existing.doc_title:
+                            renamed_doc_eids.add(doc_ent_id)
+                        d_ent.canonical_name = existing.doc_title
+                        aliases = [
+                            a for a in d_ent.normalized_aliases if a.startswith("DOC_ID:")
+                        ]
+                        if f"DOC_ID:{doc_id}" not in aliases:
+                            aliases.insert(0, f"DOC_ID:{doc_id}")
+                        if existing.doc_no and existing.doc_no not in aliases:
+                            aliases.append(existing.doc_no)
+                        d_ent.normalized_aliases = aliases
+                        d_ent.updated_at = tx_now
+                    for cls_eid, spath in clause_spath_by_eid.items():
+                        if cls_eid in locked:
+                            c_ent = locked[cls_eid]
+                            new_cname = f"{existing.doc_title} {spath}"
+                            if c_ent.canonical_name != new_cname:
+                                renamed_doc_eids.add(cls_eid)
+                            c_ent.canonical_name = new_cname
+                            c_ent.updated_at = tx_now
+
                     for chk in chunks:
                         chk.doc_category = existing.doc_category
                         chk.org_code = existing.org_code
@@ -179,9 +215,31 @@ class Mod1ATransactionService:
                         chk.acl_roles = list(existing.acl_roles)
                         chk.valid_from = existing.valid_from
                         chk.valid_to = existing.valid_to
+                        if title_or_no_changed:
+                            from kanonrag.ingestion.mod_1b_doc_pipeline.chunker import (
+                                format_contextualized_text,
+                                tokenize_for_tsv,
+                            )
+
+                            col_hdrs = (
+                                list(chk.table_coord_meta.get("col_headers") or [])
+                                if isinstance(chk.table_coord_meta, dict)
+                                else None
+                            )
+                            chk.contextualized_text = format_contextualized_text(
+                                existing.doc_no,
+                                existing.doc_title,
+                                chk.section_path,
+                                col_hdrs,
+                                chk.raw_text,
+                            )
+                            chk.tsv_tokens = tokenize_for_tsv(chk.contextualized_text)
                         if chk.is_active:
                             env_c = build_chunk_cdc_envelope(
-                                tx, op_counter, chk, scalar_only_change=True
+                                tx,
+                                op_counter,
+                                chk,
+                                scalar_only_change=(not title_or_no_changed),
                             )
                             await tx.upsert_chunk(chk)
                             await tx.emit_cdc_event(env_c)
@@ -191,23 +249,32 @@ class Mod1ATransactionService:
                     if rel_facts:
                         for f in rel_facts:
                             cmap = await tx.get_chunks_by_ids(f.source_chunk_ids)
+                            has_st = (
+                                f.has_structured_support
+                                or f.source_channel == "STRUCTURED_SYNC"
+                            )
                             eff_t, eff_o, eff_r = aggregate_fact_visibility(
-                                source_channel=f.source_channel,
+                                source_channel="STRUCTURED_SYNC" if has_st else f.source_channel,
                                 base_tier=f.base_visibility_tier,
                                 base_orgs=f.base_owner_org_codes,
                                 base_roles=f.base_acl_roles,
                                 active_chunks=[c for c in cmap.values() if c.is_active],
+                                has_structured_support=has_st,
                             )
                             f.effective_visibility_tier = eff_t
                             f.owner_org_codes = eff_o
                             f.effective_acl_roles = eff_r
+                            endpoint_renamed = (
+                                f.subj_entity_id in renamed_doc_eids
+                                or f.obj_entity_id in renamed_doc_eids
+                            )
                             env_f = build_fact_cdc_envelope(
                                 tx,
                                 op_counter,
                                 f,
                                 locked[f.subj_entity_id].canonical_name,
                                 locked[f.obj_entity_id].canonical_name,
-                                scalar_only_change=True,
+                                scalar_only_change=(not endpoint_renamed),
                             )
                             await tx.upsert_fact(f)
                             await tx.emit_cdc_event(env_f)
@@ -218,31 +285,13 @@ class Mod1ATransactionService:
                         list(existing.acl_roles),
                     )
                     for eid, ent_locked in sorted(locked.items()):
-                        if eid == doc_ent_id:
-                            ent_locked.canonical_name = existing.doc_title
-                            aliases = [
-                                a
-                                for a in ent_locked.normalized_aliases
-                                if a.startswith("DOC_ID:")
-                            ]
-                            if f"DOC_ID:{doc_id}" not in aliases:
-                                aliases.insert(0, f"DOC_ID:{doc_id}")
-                            if existing.doc_no and existing.doc_no not in aliases:
-                                aliases.append(existing.doc_no)
-                            ent_locked.normalized_aliases = aliases
-                            ent_locked.updated_at = tx_now
+                        if eid == doc_ent_id or eid in clause_spath_by_eid:
                             env_e = build_entity_cdc_envelope(
-                                tx, op_counter, ent_locked, doc_vis_upd
-                            )
-                            await tx.upsert_entity(ent_locked)
-                            await tx.emit_cdc_event(env_e)
-                        elif eid in clause_spath_by_eid:
-                            ent_locked.canonical_name = (
-                                f"{existing.doc_title} {clause_spath_by_eid[eid]}"
-                            )
-                            ent_locked.updated_at = tx_now
-                            env_e = build_entity_cdc_envelope(
-                                tx, op_counter, ent_locked, doc_vis_upd
+                                tx,
+                                op_counter,
+                                ent_locked,
+                                doc_vis_upd,
+                                scalar_only_change=(not title_or_no_changed),
                             )
                             await tx.upsert_entity(ent_locked)
                             await tx.emit_cdc_event(env_e)
@@ -255,6 +304,7 @@ class Mod1ATransactionService:
                                 derive_entity_visibility(
                                     ent_locked, efacts, doc_visibility=doc_vis_upd
                                 ),
+                                scalar_only_change=True,
                             )
                             await tx.upsert_entity(ent_locked)
                             await tx.emit_cdc_event(env_e)
@@ -332,22 +382,46 @@ class Mod1ATransactionService:
 
         status_code, body = await self._idem.execute_idempotent(ctx, _tx_body)
         if enqueue_parse_task is not None:
-            await self._bus.publish_doc_parse_task(enqueue_parse_task)
+            await self._publish_parse_task_with_retry(enqueue_parse_task)
         return status_code, body
 
+    async def _publish_parse_task_with_retry(self, task: dict[str, Any]) -> bool:
+        """Publish `kb.doc.parse.v1` with 3 exponential-backoff attempts; fallback to 2min stuck scanner (#19)."""
+        delays = (0.05, 0.15)
+        for attempt in range(3):
+            try:
+                await self._bus.publish_doc_parse_task(task)
+                return True
+            except Exception:
+                if attempt < len(delays):
+                    await asyncio.sleep(delays[attempt])
+                else:
+                    logger.warning(
+                        "Failed to publish parse task for doc_id=%s after 3 attempts; 2-min stuck scanner will recover.",
+                        task.get("doc_id"),
+                        exc_info=True,
+                    )
+        return False
+
     async def _estimate_batch_delta_edges(
-        self, raw_facts: list[dict[str, Any]], ontology_rules: dict[str, Any]
+        self,
+        raw_facts: list[dict[str, Any]],
+        ontology_rules: dict[str, Any],
+        default_rank: int = 100,
     ) -> int:
-        delta = 0
+        closed_existing_fids: set[str] = set()
         async with self._relational.transaction() as tx:
             for item in raw_facts:
                 vf = date.fromisoformat(item["valid_from"])
                 vt = date.fromisoformat(item["valid_to"]) if item.get("valid_to") else None
                 rel_type = item["rel_type"]
+                rel_sub_type = item.get("rel_sub_type") or ""
+                biz_key = item.get("external_biz_key") or ""
+                r_new = int(item.get("authority_rank", default_rank))
                 rule = ontology_rules.get(rel_type)
                 if rule is None:
                     continue
-                excl = rule.resolve_exclusivity(item.get("rel_sub_type") or "")
+                excl = rule.resolve_exclusivity(rel_sub_type)
 
                 subj_id = item.get("subj_entity_id")
                 if not subj_id and item.get("subj_cert_no"):
@@ -364,6 +438,11 @@ class Mod1ATransactionService:
                     continue
                 subj_id = await resolve_tx_merge_chain(tx, subj_id)
                 obj_id = await resolve_tx_merge_chain(tx, obj_id)
+                if excl == "SYMMETRIC_EXCLUSIVE":
+                    if subj_id == obj_id:
+                        continue
+                    if subj_id > obj_id:
+                        subj_id, obj_id = obj_id, subj_id
 
                 if excl == "NONE":
                     if vt is not None:
@@ -372,22 +451,69 @@ class Mod1ATransactionService:
                             subj_id,
                             obj_id,
                             rel_type,
-                            item.get("rel_sub_type") or "",
-                            item.get("external_biz_key") or "",
+                            rel_sub_type,
+                            biz_key,
                             vf,
                         )
-                        if existing and existing.valid_to is None and not existing.is_masked:
-                            delta += 1
+                        if (
+                            existing
+                            and existing.valid_to is None
+                            and not existing.is_masked
+                            and r_new >= existing.authority_rank
+                        ):
+                            closed_existing_fids.add(existing.fact_id)
                 else:
                     scope = await tx.list_exclusive_scope_facts(
-                        excl, subj_id, obj_id, rel_type, item.get("rel_sub_type") or ""
+                        excl, subj_id, obj_id, rel_type, rel_sub_type
                     )
-                    for e in scope:
-                        if e.valid_to is None and not e.is_masked and intervals_overlap(
-                            vf, vt, e.valid_from, e.valid_to
-                        ):
-                            delta += 1
-        return delta
+                    n_fid = make_fact_id(
+                        subj_id, rel_type, rel_sub_type, obj_id, biz_key, vf, excl
+                    )
+                    merged_same = next(
+                        (
+                            e
+                            for e in scope
+                            if not e.is_masked
+                            and e.subj_entity_id == subj_id
+                            and e.obj_entity_id == obj_id
+                            and e.rel_type == rel_type
+                            and e.rel_sub_type == rel_sub_type
+                            and e.external_biz_key == biz_key
+                            and e.valid_from == vf
+                        ),
+                        None,
+                    )
+                    eff_fid = merged_same.fact_id if merged_same is not None else n_fid
+                    eff_vt = vt
+                    if eff_vt is None:
+                        succ_starts = [
+                            e.valid_from
+                            for e in scope
+                            if e.valid_from > vf and e.fact_id != eff_fid
+                        ]
+                        if succ_starts:
+                            eff_vt = min(succ_starts)
+
+                    overlaps = [
+                        e
+                        for e in scope
+                        if intervals_overlap(vf, eff_vt, e.valid_from, e.valid_to)
+                    ]
+                    # S-1 suppressed records close zero active edges (#8)
+                    if any(r_new < e.authority_rank for e in overlaps):
+                        continue
+
+                    for e in overlaps:
+                        if e.valid_to is not None or e.is_masked:
+                            continue
+                        if e.fact_id == eff_fid:
+                            # S-0 same-tuple re-push only closes `e` when `eff_vt` caps it
+                            if eff_vt is not None:
+                                closed_existing_fids.add(e.fact_id)
+                        elif eff_vt is None:
+                            # S-2 / S-3 open-ended replacement closes active `e`
+                            closed_existing_fids.add(e.fact_id)
+        return len(closed_existing_fids)
 
     async def submit_facts_batch(
         self, ctx: WriteRequestContext, payload: dict[str, Any]
@@ -402,11 +528,14 @@ class Mod1ATransactionService:
 
         async def _tx_body(idem_date: date) -> tuple[int, dict[str, Any]]:
             nonlocal committed_closures
-            estimated_delta = await self._estimate_batch_delta_edges(raw_facts, ontology_rules)
+            estimated_delta = await self._estimate_batch_delta_edges(
+                raw_facts, ontology_rules, default_rank
+            )
             await self._breaker.check_before_commit(
                 batch_source=batch_source,
                 estimated_delta_edges=estimated_delta,
                 override_token=ctx.governance_override_token,
+                request_sha256=ctx.request_sha256,
             )
 
             tx_now = datetime.now(UTC)
@@ -415,59 +544,101 @@ class Mod1ATransactionService:
             async with self._relational.transaction() as tx:
                 upserted_ent_cnt = 0
                 involved_eids: set[str] = set()
-                prepared_entities: list[EntityRecord] = []
+                prepared_by_id: dict[str, EntityRecord] = {}
+                new_entities_by_id: dict[str, EntityRecord] = {}
+                batch_cert_to_eid: dict[tuple[str, str], str] = {}
+                renamed_eids: set[str] = set()
+                scalar_only_ent_ids: set[str] = set()
 
-                # 1. Resolve & prepare input entities
+                # 1. Resolve & prepare input entities in memory (DO NOT lock/update unordered before step 3! #17)
                 for e_in in raw_entities:
                     etype = e_in["entity_type"]
                     cert_plain = e_in.get("cert_no")
                     cert_hmac: str | None = None
                     cert_cipher: bytes | None = None
                     cert_masked: str | None = None
-                    eid = e_in.get("entity_id")
+                    raw_eid = e_in.get("entity_id")
+                    eid = raw_eid
 
-                    if cert_plain:
-                        cert_hmac = compute_cert_no_hmac(cert_plain, self._settings.cert_hmac_key)
-                        cert_cipher = encrypt_cert_no(
-                            cert_plain,
-                            self._settings.cert_aes_key,
-                            self._settings.kms_cert_key_version,
-                        )
-                        cert_masked = mask_cert_no(cert_plain)
-                        found = await tx.find_entity_by_cert_hmac(etype, cert_hmac)
-                        if found:
-                            eid = await resolve_tx_merge_chain(tx, found.entity_id)
-                        elif not eid:
-                            eid = make_entity_id(etype, cert_no_hmac=cert_hmac)
-                    else:
-                        if eid:
-                            eid = await resolve_tx_merge_chain(tx, eid)
+                    try:
+                        if cert_plain:
+                            cert_hmac = compute_cert_no_hmac(
+                                cert_plain, self._settings.cert_hmac_key
+                            )
+                            cert_cipher = encrypt_cert_no(
+                                cert_plain,
+                                self._settings.cert_aes_key,
+                                self._settings.kms_cert_key_version,
+                            )
+                            cert_masked = mask_cert_no(cert_plain)
+                            found = await tx.find_entity_by_cert_hmac(etype, cert_hmac)
+                            if found:
+                                eid = await resolve_tx_merge_chain(tx, found.entity_id)
+                            elif not eid:
+                                eid = make_entity_id(etype, cert_no_hmac=cert_hmac)
+                            batch_cert_to_eid[(etype, cert_hmac)] = eid
                         else:
-                            eid = make_entity_id(etype)
+                            if eid:
+                                eid = await resolve_tx_merge_chain(tx, eid)
+                            else:
+                                eid = make_entity_id(etype)
+                    except ValueError as exc:
+                        raise KanonError(
+                            code=ErrorCode.INVALID_ARGUMENT,
+                            message=str(exc),
+                            trace_id=ctx.trace_id,
+                        ) from exc
 
-                    existing_ent = await tx.get_entity(eid)
+                    existing_ent = prepared_by_id.get(eid) or await tx.get_entity(eid)
+                    eff_cert_hmac = cert_hmac or (
+                        existing_ent.cert_no_hmac if existing_ent else None
+                    )
+                    if (
+                        eff_cert_hmac is None
+                        and (not raw_eid or eid.startswith("ent_prov_"))
+                        and existing_ent is None
+                    ):
+                        resolved_status = EntityStatus.PROVISIONAL.value
+                    else:
+                        resolved_status = e_in.get(
+                            "entity_status",
+                            existing_ent.entity_status
+                            if existing_ent
+                            else (
+                                EntityStatus.VERIFIED.value
+                                if eff_cert_hmac or raw_eid
+                                else EntityStatus.PROVISIONAL.value
+                            ),
+                        )
+
+                    merged_aliases = sorted(
+                        set(
+                            (existing_ent.normalized_aliases if existing_ent else [])
+                            + list(e_in.get("normalized_aliases") or [])
+                        )
+                    )
+                    new_risk = e_in.get("risk_status", "正常")
+                    if existing_ent is not None:
+                        if existing_ent.canonical_name != e_in["canonical_name"]:
+                            renamed_eids.add(eid)
+                        elif (
+                            sorted(existing_ent.normalized_aliases) == merged_aliases
+                            and existing_ent.risk_status == new_risk
+                        ):
+                            scalar_only_ent_ids.add(eid)
+
                     ent_rec = EntityRecord(
                         entity_id=eid,
                         entity_type=etype,
                         canonical_name=e_in["canonical_name"],
-                        normalized_aliases=sorted(
-                            set(
-                                (existing_ent.normalized_aliases if existing_ent else [])
-                                + list(e_in.get("normalized_aliases") or [])
-                            )
-                        ),
-                        cert_no_hmac=cert_hmac or (existing_ent.cert_no_hmac if existing_ent else None),
+                        normalized_aliases=merged_aliases,
+                        cert_no_hmac=eff_cert_hmac,
                         cert_no_cipher=cert_cipher
                         or (existing_ent.cert_no_cipher if existing_ent else None),
                         cert_no_masked=cert_masked
                         or (existing_ent.cert_no_masked if existing_ent else None),
-                        risk_status=e_in.get("risk_status", "正常"),
-                        entity_status=e_in.get(
-                            "entity_status",
-                            EntityStatus.VERIFIED.value
-                            if cert_hmac
-                            else EntityStatus.PROVISIONAL.value,
-                        ),
+                        risk_status=new_risk,
+                        entity_status=resolved_status,
                         merged_into_id=None,
                         ver_tli=1,
                         ver_lsn="0/1",
@@ -475,11 +646,12 @@ class Mod1ATransactionService:
                         created_at=existing_ent.created_at if existing_ent else tx_now,
                         updated_at=tx_now,
                     )
-                    await tx.upsert_entity(ent_rec)
-                    prepared_entities.append(ent_rec)
+                    if existing_ent is None and await tx.get_entity(eid) is None:
+                        new_entities_by_id[eid] = ent_rec
+                    prepared_by_id[eid] = ent_rec
                     involved_eids.add(eid)
 
-                # 2. Resolve fact endpoints (including inline cert_no references)
+                # 2. Resolve fact endpoints (including inline cert_no references to batch or DB entities)
                 cand_facts: list[CandidateFactInput] = []
                 for f_in in raw_facts:
                     s_id = f_in.get("subj_entity_id")
@@ -492,13 +664,15 @@ class Mod1ATransactionService:
                                 message="Fact must supply subj_entity_id or (subj_cert_no, subj_entity_type)",
                             )
                         sh = compute_cert_no_hmac(s_cert, self._settings.cert_hmac_key)
-                        found_s = await tx.find_entity_by_cert_hmac(s_type, sh)
-                        if found_s is None:
-                            raise KanonError(
-                                code=ErrorCode.RESOURCE_NOT_FOUND,
-                                message="Subject entity with supplied cert_no not found in kb_entities",
-                            )
-                        s_id = found_s.entity_id
+                        s_id = batch_cert_to_eid.get((s_type, sh))
+                        if not s_id:
+                            found_s = await tx.find_entity_by_cert_hmac(s_type, sh)
+                            if found_s is None:
+                                raise KanonError(
+                                    code=ErrorCode.RESOURCE_NOT_FOUND,
+                                    message="Subject entity with supplied cert_no not found in kb_entities",
+                                )
+                            s_id = found_s.entity_id
                     s_id = await resolve_tx_merge_chain(tx, s_id)
 
                     o_id = f_in.get("obj_entity_id")
@@ -511,13 +685,15 @@ class Mod1ATransactionService:
                                 message="Fact must supply obj_entity_id or (obj_cert_no, obj_entity_type)",
                             )
                         oh = compute_cert_no_hmac(o_cert, self._settings.cert_hmac_key)
-                        found_o = await tx.find_entity_by_cert_hmac(o_type, oh)
-                        if found_o is None:
-                            raise KanonError(
-                                code=ErrorCode.RESOURCE_NOT_FOUND,
-                                message="Object entity with supplied cert_no not found in kb_entities",
-                            )
-                        o_id = found_o.entity_id
+                        o_id = batch_cert_to_eid.get((o_type, oh))
+                        if not o_id:
+                            found_o = await tx.find_entity_by_cert_hmac(o_type, oh)
+                            if found_o is None:
+                                raise KanonError(
+                                    code=ErrorCode.RESOURCE_NOT_FOUND,
+                                    message="Object entity with supplied cert_no not found in kb_entities",
+                                )
+                            o_id = found_o.entity_id
                     o_id = await resolve_tx_merge_chain(tx, o_id)
 
                     involved_eids.add(s_id)
@@ -551,21 +727,76 @@ class Mod1ATransactionService:
                         )
                     )
 
-                # 3. Ascending row-level lock over all involved entities
-                locked_entities = await tx.lock_entities_ascending(list(involved_eids))
+                # If any existing entity changed `canonical_name`, include endpoints of its other active DB facts
+                # in `involved_eids` so we can refresh their Table 8 semantic embeddings safely (#20).
+                pre_renamed_facts: dict[str, Any] = {}
+                for r_eid in sorted(renamed_eids):
+                    for rf in await tx.list_facts_for_entity(r_eid):
+                        if rf.valid_to is None and not rf.is_masked:
+                            pre_renamed_facts[rf.fact_id] = rf
+                            involved_eids.add(rf.subj_entity_id)
+                            involved_eids.add(rf.obj_entity_id)
+
+                # 3. Insert brand-new entities (`DO NOTHING`) in ascending order, then acquire ascending `FOR UPDATE` locks (#17)
+                for new_eid in sorted(new_entities_by_id):
+                    await tx.insert_entity_if_absent(new_entities_by_id[new_eid])
+                locked_entities = await tx.lock_entities_ascending(sorted(involved_eids))
+
+                # Apply prepared entity updates onto locked rows in ascending `entity_id` order
+                for eid in sorted(prepared_by_id):
+                    prep = prepared_by_id[eid]
+                    le = locked_entities[eid]
+                    le.canonical_name = prep.canonical_name
+                    le.normalized_aliases = sorted(
+                        set(le.normalized_aliases) | set(prep.normalized_aliases)
+                    )
+                    le.cert_no_hmac = prep.cert_no_hmac or le.cert_no_hmac
+                    le.cert_no_cipher = prep.cert_no_cipher or le.cert_no_cipher
+                    le.cert_no_masked = prep.cert_no_masked or le.cert_no_masked
+                    le.risk_status = prep.risk_status
+                    le.entity_status = prep.entity_status
+                    le.updated_at = tx_now
+                    await tx.upsert_entity(le)
 
                 # 4. Apply bi-temporal segmentation & authority rank rules FIRST so entity visibility reflects new facts
+                ver_before_facts = {fid: (f.ver_lsn, f.ver_seq) for fid, f in pre_renamed_facts.items()}
                 (
                     upserted_fact_cnt,
                     truncated_fact_cnt,
                     suppressed_cnt,
                     committed_closures,
                 ) = await apply_bitemporal_facts_in_tx(
-                    tx, op_counter, cand_facts, locked_entities, ontology_rules, tx_now
+                    tx,
+                    op_counter,
+                    cand_facts,
+                    locked_entities,
+                    ontology_rules,
+                    tx_now,
+                    renamed_entity_ids=renamed_eids,
                 )
 
+                # Refresh semantic vectors for active DB facts of renamed entities not already touched in step 4 (#20)
+                for fid, old_ver in sorted(ver_before_facts.items()):
+                    cur_f = await tx.get_fact(fid)
+                    if (
+                        cur_f is not None
+                        and cur_f.valid_to is None
+                        and not cur_f.is_masked
+                        and (cur_f.ver_lsn, cur_f.ver_seq) == old_ver
+                    ):
+                        env_rf = build_fact_cdc_envelope(
+                            tx,
+                            op_counter,
+                            cur_f,
+                            locked_entities[cur_f.subj_entity_id].canonical_name,
+                            locked_entities[cur_f.obj_entity_id].canonical_name,
+                            scalar_only_change=False,
+                        )
+                        await tx.upsert_fact(cur_f)
+                        await tx.emit_cdc_event(env_rf)
+
                 # 5. Emit entity CDC events with derived visibility (for prepared entities & impacted PROVISIONAL endpoints)
-                prepared_ids = {ent.entity_id for ent in prepared_entities}
+                prepared_ids = set(prepared_by_id.keys())
                 emit_eids = sorted(
                     prepared_ids
                     | {
@@ -577,8 +808,13 @@ class Mod1ATransactionService:
                 for eid in emit_eids:
                     ent_locked = locked_entities[eid]
                     efacts = await tx.list_facts_for_entity(eid)
+                    is_scalar_only_ent = eid in scalar_only_ent_ids and eid not in renamed_eids
                     env_e = build_entity_cdc_envelope(
-                        tx, op_counter, ent_locked, derive_entity_visibility(ent_locked, efacts)
+                        tx,
+                        op_counter,
+                        ent_locked,
+                        derive_entity_visibility(ent_locked, efacts),
+                        scalar_only_change=is_scalar_only_ent,
                     )
                     await tx.upsert_entity(ent_locked)
                     await tx.emit_cdc_event(env_e)
@@ -722,16 +958,13 @@ class Mod1ATransactionService:
             involved_eids: set[str] = {
                 f.subj_entity_id for f in orphan_candidates
             } | {f.obj_entity_id for f in orphan_candidates}
+            pending_new_batch_ents: dict[str, EntityRecord] = {}
+            batch_ents_by_id: dict[str, EntityRecord] = {}
             for ent in batch.entities:
                 existing_e = await tx.get_entity(ent.entity_id)
                 if existing_e is None:
-                    await tx.upsert_entity(ent)
-                else:
-                    merged_al = sorted(
-                        set(existing_e.normalized_aliases) | set(ent.normalized_aliases)
-                    )
-                    existing_e.normalized_aliases = merged_al
-                    await tx.upsert_entity(existing_e)
+                    pending_new_batch_ents[ent.entity_id] = ent
+                batch_ents_by_id[ent.entity_id] = ent
                 involved_eids.add(ent.entity_id)
 
             for cf in batch.facts:
@@ -740,7 +973,19 @@ class Mod1ATransactionService:
                 involved_eids.add(cf.subj_entity_id)
                 involved_eids.add(cf.obj_entity_id)
 
+            for new_eid in sorted(pending_new_batch_ents):
+                await tx.insert_entity_if_absent(pending_new_batch_ents[new_eid])
             locked_ents = await tx.lock_entities_ascending(sorted(involved_eids))
+
+            for eid in sorted(batch_ents_by_id):
+                incoming = batch_ents_by_id[eid]
+                le = locked_ents[eid]
+                le.canonical_name = incoming.canonical_name
+                le.normalized_aliases = sorted(
+                    set(le.normalized_aliases) | set(incoming.normalized_aliases)
+                )
+                le.updated_at = tx_now
+                await tx.upsert_entity(le)
 
             # 1. If chunks provided (Stage 2 CHUNK_SAVE), deactivate superseded chunks on re-upload (SPEC-003 §2.2.3)
             if batch.chunks:
@@ -761,17 +1006,18 @@ class Mod1ATransactionService:
                         surv = [cid for cid in f.source_chunk_ids if cid not in dead_set]
                         smap = await tx.get_chunks_by_ids(surv)
                         act_s = [ch for ch in smap.values() if ch.is_active]
-                        has_st = f.source_channel == "STRUCTURED_SYNC"
+                        has_st = f.has_structured_support or f.source_channel == "STRUCTURED_SYNC"
                         if not act_s and not has_st:
                             f.valid_to = max(f.valid_from + timedelta(days=1), tx_now.date())
                             f.invalidated_at = tx_now
                         else:
                             et, eo, er = aggregate_fact_visibility(
-                                source_channel=f.source_channel,
+                                source_channel="STRUCTURED_SYNC" if has_st else f.source_channel,
                                 base_tier=f.base_visibility_tier,
                                 base_orgs=f.base_owner_org_codes,
                                 base_roles=f.base_acl_roles,
                                 active_chunks=act_s,
+                                has_structured_support=has_st,
                             )
                             f.effective_visibility_tier = et
                             f.owner_org_codes = eo
@@ -831,4 +1077,9 @@ class Mod1ATransactionService:
                 )
 
             _, _, _, commit_lsn = tx.allocate_lsn(max(1, op_counter.seq))
+            if batch.completed_step_journal is not None:
+                sj = batch.completed_step_journal
+                if isinstance(sj.artifact_payload, dict) and "__spillover_zst_uri__" not in sj.artifact_payload:
+                    sj.artifact_payload = {**sj.artifact_payload, "commit_lsn": commit_lsn}
+                await tx.upsert_step_journal(sj)
             return commit_lsn

@@ -63,6 +63,7 @@ def run_tripartite_appr(
             RankedSubgraphBundle(
                 parent_chunks=dict(bundle.parent_chunks),
                 matched_communities=list(bundle.matched_communities),
+                parent_community_labels=dict(bundle.parent_community_labels),
                 was_archived_map=dict(bundle.was_archived_map),
                 truncated_supernode_ids=list(bundle.truncated_supernode_ids),
             ),
@@ -219,6 +220,7 @@ def run_tripartite_appr(
             chunks=ranked_chunks,
             parent_chunks=dict(bundle.parent_chunks),
             matched_communities=list(bundle.matched_communities),
+            parent_community_labels=dict(bundle.parent_community_labels),
             was_archived_map=dict(bundle.was_archived_map),
             truncated_supernode_ids=list(bundle.truncated_supernode_ids),
         ),

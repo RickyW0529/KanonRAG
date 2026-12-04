@@ -143,6 +143,19 @@ async def expand_chunks_and_references(
             ref_facts = await relational.query_reference_facts_for_entities(
                 list(clause_to_src_chunk.keys())
             )
+            fallback_target_eids: list[str] = []
+            for rf in ref_facts:
+                props = rf.rel_props or {}
+                if not props.get("obj_chunk_ids") and not props.get("subj_chunk_id"):
+                    for ep in (rf.subj_entity_id, rf.obj_entity_id):
+                        if ep not in clause_to_src_chunk and ep not in fallback_target_eids:
+                            fallback_target_eids.append(ep)
+            fallback_ent_map = (
+                await relational.get_entities_by_ids(fallback_target_eids)
+                if fallback_target_eids
+                else {}
+            )
+
             cand_ref_specs: list[tuple[float, str, str, str]] = []  # (src_rrf, src_cid, tgt_cid, rel_type)
             for rf in ref_facts:
                 src_c = clause_to_src_chunk.get(rf.subj_entity_id) or clause_to_src_chunk.get(
@@ -155,6 +168,43 @@ async def expand_chunks_and_references(
                 target_cids: list[str] = list(props.get("obj_chunk_ids") or [])
                 if props.get("subj_chunk_id") and props["subj_chunk_id"] != src_c.chunk_id:
                     target_cids.append(str(props["subj_chunk_id"]))
+                if not target_cids:
+                    other_eid = (
+                        rf.obj_entity_id
+                        if rf.subj_entity_id in clause_to_src_chunk
+                        else rf.subj_entity_id
+                    )
+                    tent = fallback_ent_map.get(other_eid)
+                    if tent is not None:
+                        for al in tent.normalized_aliases:
+                            if al.startswith("CHUNK_ID:") and al.split(":", 1)[1]:
+                                cid_val = al.split(":", 1)[1]
+                                if cid_val != src_c.chunk_id and cid_val not in target_cids:
+                                    target_cids.append(cid_val)
+                        if not target_cids:
+                            doc_ids = [
+                                al.split(":", 1)[1]
+                                for al in tent.normalized_aliases
+                                if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+                            ]
+                            if doc_ids:
+                                async with relational.transaction() as tx:
+                                    for did in doc_ids[:2]:
+                                        d_chunks = await tx.list_chunks_by_doc(
+                                            did, active_only=True
+                                        )
+                                        for dchk in d_chunks:
+                                            if (
+                                                dchk.chunk_type != "DIRECTORY_NODE"
+                                                and dchk.chunk_id != src_c.chunk_id
+                                                and dchk.chunk_id not in target_cids
+                                            ):
+                                                target_cids.append(dchk.chunk_id)
+                                                bundle.chunks_by_id.setdefault(
+                                                    dchk.chunk_id, dchk
+                                                )
+                                                if len(target_cids) >= 3:
+                                                    break
                 for tcid in target_cids:
                     cand_ref_specs.append((src_rrf, src_c.chunk_id, tcid, rf.rel_type))
 

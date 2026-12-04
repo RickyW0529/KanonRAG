@@ -15,7 +15,7 @@ _DOC_NO_TOKEN_RE = re.compile(r"[\u4e00-\u9fffA-Za-z]{1,12}[〔\[（(]20\d{2}[�
 _WORD_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,8}|[A-Za-z0-9_-]{2,32}")
 _INTERNAL_REF_RE = re.compile(r"(?:依照|根据|按照|参见)本(?:办法|细则|规定|制度|通知)(第[一二三四五六七八九十百零\d]+条)")
 _EXTERNAL_REF_RE = re.compile(
-    r"(?P<verb>参见|依照|根据|按照|对)《(?P<title>[^》]{2,64})》"
+    r"(?P<verb>详见|参见|依照|根据|按照|对)《(?P<title>[^》]{2,64})》"
     r"(?:[（(](?P<doc_no>[^）)]{4,32}号)[）)])?"
     r"(?:(?P<clause>第[一二三四五六七八九十百零\d]+条)|(?P<supp>作如下补充修改|予以补充修订|补充规定))?"
 )
@@ -58,18 +58,35 @@ def _split_long_clause_text(raw_text: str, max_chars: int = 1200) -> list[str]:
     if len(raw_text) <= max_chars:
         return [raw_text]
     sentences = re.split(r"(?<=[。；！？\n])", raw_text)
-    segments: list[str] = []
-    cur = ""
+    atomic_pieces: list[str] = []
     for sent in sentences:
         if not sent:
             continue
-        if cur and len(cur) + len(sent) > max_chars:
-            segments.append(cur.strip())
-            cur = sent
+        if len(sent) <= max_chars:
+            atomic_pieces.append(sent)
+            continue
+        # Secondary comma/whitespace split, followed by hard length slice if still > max_chars (#34)
+        for sub in re.split(r"(?<=[，、, ])", sent):
+            if not sub:
+                continue
+            if len(sub) <= max_chars:
+                atomic_pieces.append(sub)
+            else:
+                for start in range(0, len(sub), max_chars):
+                    atomic_pieces.append(sub[start : start + max_chars])
+
+    segments: list[str] = []
+    cur = ""
+    for piece in atomic_pieces:
+        if cur and len(cur) + len(piece) > max_chars:
+            segments.append(cur.strip() or cur)
+            cur = piece
         else:
-            cur += sent
+            cur += piece
     if cur.strip():
         segments.append(cur.strip())
+    elif cur:
+        segments.append(cur)
     return segments or [raw_text[:max_chars]]
 
 

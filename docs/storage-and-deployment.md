@@ -11,7 +11,7 @@ KanonRAG 的存储层（子系统四）由关系型权威数据库、属性图�
 ### 1.1 本体与核心图谱域（权威表 1 ~ 4）
 1. `kb_ontology_schemas`：注册 8 类受控关系（`LEGAL_REP_OF`、`KINSHIP_WITH`、`HOLDS_SHARE`、`GUARANTEES`、`IMPLICIT_ASSOC`、`SUPERSEDES`、`SUPPLEMENTS`、`REFERS_TO`）的主客体白名单、排他策略、PageRank 边权重、抽取属性 Schema 与蕴含命题模板。
 2. `kb_entities`：存储 `Company`、`Person`、`PolicyDoc`、`Clause` 四类实体。包含非归并状态下的 `(entity_type, cert_no_hmac)` 条件唯一索引、`pg_trgm` 名称模糊索引、别名 GIN 索引与 256 分桶表达式索引。
-3. `kb_canonical_facts`：存储双时态权威事实。通过 `btree_gist` 排他约束保证 `TARGET_EXCLUSIVE` 未屏蔽记录的 `daterange(valid_from, valid_to, '[)')` 不重叠，并通过行级触发器保证 `SYMMETRIC_EXCLUSIVE` 跨主客体列区间不重叠。
+3. `kb_canonical_facts`：存储双时态权威事实，持久化共证前的结构化基线密级与权限列（`base_visibility_tier`、`base_owner_org_codes`、`base_acl_roles`、`has_structured_support`）以及逐切片原文引文映射（`chunk_evidence_map`）。通过 `btree_gist` 排他约束保证 `TARGET_EXCLUSIVE` 未屏蔽记录的 `daterange(valid_from, valid_to, '[)')` 不重叠，并通过行级触发器保证 `SYMMETRIC_EXCLUSIVE` 跨主客体列区间不重叠。
 4. `kb_entity_merge_lineage`：记录 `MERGE` 与 `SPLIT` 血缘及受影响令牌数组，条件唯一索引限制同一 `parent_merge_id` 仅允许执行一次 `SPLIT`。
 
 ### 1.2 文档与层级切片域（权威表 5 ~ 6）
@@ -20,7 +20,7 @@ KanonRAG 的存储层（子系统四）由关系型权威数据库、属性图�
 
 ### 1.3 异步派生视图域（派生表 7 ~ 9）
 7. `kb_chunk_embeddings`：按 `LIST(model_id)` 列表分区的 `1024` 维切片向量表，各模型子分区建立 `WHERE is_active = TRUE` 的局部有效 HNSW 索引与窄过滤复合 B-Tree 索引。
-8. `kb_graph_embeddings`：按 `LIST(model_id)` 列表分区的实体与事实语义向量表，分别对有效 `ENTITY` 与有效 `FACT` 建立局部 HNSW 索引。
+8. `kb_graph_embeddings`：按 `LIST(model_id)` 列表分区的实体与事实语义向量表（冗余保存派生 `entity_status` 供 256 分桶对账独立核验标量漂移），分别对有效 `ENTITY` 与有效 `FACT` 建立局部 HNSW 索引。
 9. `kb_topic_communities`：存储两层 Leiden 聚类生成的结构化主题社区、核心实体、TF-IDF 标签、关系分布与代表性切片主键。
 
 ### 1.4 运行管控、断点、复核、审计与发件箱域（表 10 ~ 14）
@@ -30,7 +30,7 @@ KanonRAG 的存储层（子系统四）由关系型权威数据库、属性图�
 13. `kb_query_audit_log`：按 `RANGE(created_at)` 自然月分区的在线查询合规审计表。
 14. `kb_outbox_events`：按 `RANGE(created_date)` 自然日分区的事务发件箱表（供国产信创数据库环境按 `(commit_scn, tx_op_seq)` 顺序消费）。
 
-过期日分区与月分区统一通过 `PostgresPartitionManager` 执行 `DETACH PARTITION CONCURRENTLY` 后直接 `DROP TABLE` 回收空间，不产生全表 `VACUUM` 抖动。
+范围分区表（表 10、13、14）不设置 `DEFAULT` 分区，由守护循环定时提前预建未来日/月分区；过期日分区与月分区统一通过 `PostgresPartitionManager` 执行 `DETACH PARTITION CONCURRENTLY`（避免 PG16 存在 `DEFAULT` 分区时的 `55000` 锁冲突报错）后直接 `DROP TABLE` 回收空间，不产生全表 `VACUUM` 抖动。
 
 ---
 

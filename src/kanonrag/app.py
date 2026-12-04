@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,6 +16,7 @@ from fastapi.responses import JSONResponse
 from kanonrag.adapters.doc_parser.mineru_client import DocumentParserAdapter
 from kanonrag.adapters.model_spi.client import ModelSPIClient
 from kanonrag.adapters.model_spi.pools import DualModelConnectionPools
+from kanonrag.core.codecs.lsn import ZERO_LSN_HEX
 from kanonrag.core.config.settings import KanonSettings, get_settings
 from kanonrag.core.domain.errors import KanonError
 from kanonrag.gateway.middleware.guards import (
@@ -31,6 +33,7 @@ from kanonrag.storage.kafka_s3.production_bus import KafkaEventBus, MinioHttpObj
 from kanonrag.storage.memory.standalone_stores import create_standalone_storage_bundle
 from kanonrag.storage.neo4j.graph_store import Neo4jGraphStore
 from kanonrag.storage.ports.interfaces import StorageBundle
+from kanonrag.storage.postgres.partition_manager import PostgresPartitionManager
 from kanonrag.storage.postgres.repositories import PostgresRelationalStore
 from kanonrag.storage.redis_cache.state_store import RedisStateStore
 from kanonrag.synchronization.mod_2a_cdc_dispatcher.capture import (
@@ -47,6 +50,8 @@ from kanonrag.synchronization.mod_2b_view_sync.model_switcher import VectorModel
 from kanonrag.synchronization.mod_2b_view_sync.vector_consumer import DualVectorConsumer
 from kanonrag.synchronization.mod_2c_reconciler.reconciler import BucketReconciler
 from kanonrag.synchronization.mod_2c_reconciler.watermark import WatermarkController
+
+logger = logging.getLogger("kanonrag.app")
 
 
 async def build_production_storage_bundle(
@@ -65,20 +70,21 @@ async def build_production_storage_bundle(
     )
     await rel_store.refresh_lsn_watermarks(min_interval_ms=0)
 
-    cdc_scanner: CdcBatchScannerPort
-    if settings.cdc_capture_mode == "outbox":
-        cdc_scanner = OutboxGapBarrierScanner(
-            primary_pool, gap_timeout_ms=settings.sync_outbox_gap_timeout_ms
-        )
-    else:
-        cdc_scanner = PostgresLogicalSlotScanner(primary_pool)
-
     graph_store = Neo4jGraphStore.from_credentials(
         uri=settings.neo4j_uri,
         user=settings.neo4j_user,
         password=settings.neo4j_password,
     )
     redis_store = RedisStateStore.from_url(settings.redis_url)
+    cdc_scanner: CdcBatchScannerPort
+    if settings.cdc_capture_mode == "outbox":
+        cdc_scanner = OutboxGapBarrierScanner(
+            primary_pool,
+            gap_timeout_ms=settings.sync_outbox_gap_timeout_ms,
+            state_cache=redis_store,
+        )
+    else:
+        cdc_scanner = PostgresLogicalSlotScanner(primary_pool)
     kafka_bus = KafkaEventBus(
         bootstrap_servers=settings.kafka_bootstrap_servers,
         num_partitions=settings.sync_cdc_partitions,
@@ -91,7 +97,15 @@ async def build_production_storage_bundle(
         region=settings.minio_region,
     )
 
-    closables: list[object] = [primary_pool, *replica_pools, graph_store, redis_store, kafka_bus, minio_store]
+    closables: list[object] = [
+        cdc_scanner,
+        primary_pool,
+        *replica_pools,
+        graph_store,
+        redis_store,
+        kafka_bus,
+        minio_store,
+    ]
     bundle = StorageBundle(
         relational=rel_store,
         graph=graph_store,
@@ -163,6 +177,9 @@ class KanonRuntime:
             self.settings, self.storage.relational, self.storage.bus
         )
         self.watermarks = WatermarkController(self.settings, self.storage.cache)
+        attach_rebal = getattr(self.storage.bus, "attach_rebalance_callback", None)
+        if callable(attach_rebal):
+            attach_rebal(self.watermarks.on_partitions_assigned)
         self.community_builder = TopicCommunityBuilder(self.storage.relational)
         self.graph_consumer = GraphAndCommunityConsumer(
             self.settings,
@@ -262,43 +279,85 @@ class KanonRuntime:
             "doc_lsn": d_lsn,
         }
 
+    async def run_partition_maintenance_once(self) -> dict[str, int]:
+        """Pre-create upcoming daily/monthly partitions and detach+drop expired partitions (#25)."""
+        primary_pool = getattr(self.storage.relational, "_primary", None)
+        if primary_pool is None:
+            return {"precreated": 0, "dropped": 0}
+        pmgr = PostgresPartitionManager(primary_pool)
+        daily = await pmgr.precreate_daily_partitions()
+        monthly = await pmgr.precreate_monthly_audit_partitions()
+        dropped_daily = await pmgr.drop_expired_daily_partitions(
+            retention_days=self.settings.sync_kafka_retention_days,
+            max_consumed_scn=self.mod_2a.max_consumed_outbox_scn(),
+        )
+        dropped_monthly = await pmgr.drop_expired_monthly_audit_partitions()
+        return {
+            "precreated": len(daily) + len(monthly),
+            "dropped": len(dropped_daily) + len(dropped_monthly),
+        }
+
     async def run_background_workers(
         self,
         stop_event: asyncio.Event | None = None,
         *,
         poll_interval_ms: int = 100,
+        partition_maint_interval_ms: int = 3_600_000,
+        stuck_doc_scan_interval_ms: int = 30_000,
     ) -> None:
-        """Continuous daemon loop driving MOD-1B, MOD-2A, MOD-2B, MOD-2C & MOD-3D spillover replay."""
+        """Continuous daemon loop driving MOD-1B, MOD-2A, MOD-2B, MOD-2C, partitions & spillover replay."""
         reconcile_bucket_cursor = 0
         last_reconcile_ms = 0
         last_leiden_ms = 0
+        last_partition_maint_ms = 0
+        last_stuck_scan_ms = 0
 
         while stop_event is None or not stop_event.is_set():
-            refresh_fn = getattr(self.storage.relational, "refresh_lsn_watermarks", None)
-            if callable(refresh_fn):
-                await refresh_fn()
-            await self.mod_1b.drain_queue_once(max_tasks=10)
-            await self.mod_2a.poll_and_dispatch_once(limit=500)
-            await self.mod_2a.emit_idle_heartbeats(force_all=False)
-            await self.graph_consumer.poll_all_partitions_once(max_per_partition=200)
-            await self.vector_consumer.poll_all_partitions_once(max_per_partition=200)
-            await self.retrieval.audit.flush_audit_batch(max_items=200)
-            await self.retrieval.audit.replay_spillover_to_db(max_items=100)
+            try:
+                now_ms = int(time.time() * 1000)
+                if (
+                    last_partition_maint_ms == 0
+                    or now_ms - last_partition_maint_ms >= partition_maint_interval_ms
+                ):
+                    last_partition_maint_ms = now_ms
+                    await self.run_partition_maintenance_once()
 
-            now_ms = int(time.time() * 1000)
-            if now_ms - last_reconcile_ms >= 5000:
-                last_reconcile_ms = now_ms
-                b_id = reconcile_bucket_cursor % self.settings.sync_reconcile_bucket_count
-                reconcile_bucket_cursor += 1
-                for lk in ("GRAPH_FACT", "VEC_CHUNK", "VEC_ENTITY", "VEC_FACT"):
-                    await self.reconciler.reconcile_single_bucket(lk, b_id)
-                if b_id == 0:
-                    await self.reconciler.reconcile_community_coverage()
+                if (
+                    last_stuck_scan_ms == 0
+                    or now_ms - last_stuck_scan_ms >= stuck_doc_scan_interval_ms
+                ):
+                    last_stuck_scan_ms = now_ms
+                    await self.mod_1b.requeue_stuck_documents()
 
-            if now_ms - last_leiden_ms >= 900_000:
-                last_leiden_ms = now_ms
-                for cat in ("POLICY", "REPORT", "AUDIT", "EXTERNAL"):
-                    await self.community_builder.recompute_leiden_for_category(cat)
+                refresh_fn = getattr(self.storage.relational, "refresh_lsn_watermarks", None)
+                if callable(refresh_fn):
+                    await refresh_fn()
+                await self.mod_1b.drain_queue_once(max_tasks=10)
+                await self.mod_2a.poll_and_dispatch_once(limit=500)
+                await self.mod_2a.emit_idle_heartbeats(force_all=False)
+                await self.graph_consumer.poll_all_partitions_once(max_per_partition=200)
+                await self.vector_consumer.poll_all_partitions_once(max_per_partition=200)
+                await self.retrieval.audit.flush_audit_batch(max_items=200)
+                await self.retrieval.audit.replay_spillover_to_db(max_items=100)
+
+                now_ms = int(time.time() * 1000)
+                if now_ms - last_reconcile_ms >= 5000:
+                    last_reconcile_ms = now_ms
+                    b_id = reconcile_bucket_cursor % self.settings.sync_reconcile_bucket_count
+                    reconcile_bucket_cursor += 1
+                    for lk in ("GRAPH_FACT", "VEC_CHUNK", "VEC_ENTITY", "VEC_FACT"):
+                        await self.reconciler.reconcile_single_bucket(lk, b_id)
+                    if b_id == 0:
+                        await self.reconciler.reconcile_community_coverage()
+
+                if now_ms - last_leiden_ms >= 900_000:
+                    last_leiden_ms = now_ms
+                    for cat in ("POLICY", "REPORT", "AUDIT", "EXTERNAL"):
+                        await self.community_builder.recompute_leiden_for_category(cat)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Background worker iteration encountered transient error; continuing.")
 
             await asyncio.sleep(poll_interval_ms / 1000.0)
 
@@ -319,6 +378,9 @@ def create_app(
         worker_task: asyncio.Task[None] | None = None
         if not explicit_runtime and cfg.runtime_mode == "production":
             prod_bundle, closables, cdc_scanner = await build_production_storage_bundle(cfg)
+            start_leader = getattr(cdc_scanner, "start_leader_session", None)
+            if callable(start_leader):
+                await start_leader()
             prod_rt = KanonRuntime(settings=cfg, storage=prod_bundle)
             prod_rt.mod_2a.attach_outbox_scanner(cdc_scanner)
             app_inst.state.kanon_runtime = prod_rt
@@ -365,7 +427,14 @@ def create_app(
     @app.get("/healthz", tags=["System"])
     async def healthz(request: Request) -> dict[str, str]:
         cur_rt: KanonRuntime = request.app.state.kanon_runtime
-        g_lsn, d_lsn = await cur_rt.storage.cache.get_dual_watermarks()
+        # GW-WRITE healthz must not hard-depend on Redis availability (#31)
+        if cur_rt.settings.gateway_role == "write":
+            try:
+                g_lsn, d_lsn = await cur_rt.storage.cache.get_dual_watermarks()
+            except Exception:
+                g_lsn, d_lsn = ZERO_LSN_HEX, ZERO_LSN_HEX
+        else:
+            g_lsn, d_lsn = await cur_rt.storage.cache.get_dual_watermarks()
         return {
             "status": "ok",
             "runtime_mode": cur_rt.settings.runtime_mode,

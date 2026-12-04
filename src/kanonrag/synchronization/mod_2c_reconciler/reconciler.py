@@ -59,12 +59,35 @@ class BucketReconciler:
         self._recheck_delay_ms = recheck_delay_ms
         self.ops_alerts: list[dict[str, Any]] = []
 
-    async def compute_safe_watermarks(self) -> tuple[str, str]:
+    async def compute_safe_watermarks(
+        self, quiet_window_ms: int | None = None
+    ) -> tuple[str, str]:
         graph_lsn, doc_lsn = await self._cache.get_dual_watermarks()
         rep_lsn = self._relational.replica_replay_lsn_hex()
-        cutoff_lsn = self._relational.current_flush_lsn_hex()
-        safe_g = min(x for x in (graph_lsn, rep_lsn, cutoff_lsn) if x != ZERO_LSN_HEX) if graph_lsn != ZERO_LSN_HEX else ZERO_LSN_HEX
-        safe_d = min(x for x in (doc_lsn, rep_lsn, cutoff_lsn) if x != ZERO_LSN_HEX) if doc_lsn != ZERO_LSN_HEX else ZERO_LSN_HEX
+        q_ms = (
+            self._settings.effective_reconcile_quiet_window_ms
+            if quiet_window_ms is None
+            else int(quiet_window_ms)
+        )
+        cutoff_fn = getattr(self._relational, "cutoff_lsn_hex", None)
+        cutoff_lsn = (
+            cutoff_fn(q_ms)
+            if callable(cutoff_fn)
+            else self._relational.current_flush_lsn_hex()
+        )
+        # Do NOT exclude ZERO_LSN_HEX on `rep_lsn` or `cutoff_lsn` (#26): if a replica has not
+        # replayed WAL yet (`rep_lsn == 0`) or all writes are within the 5s quiet window,
+        # safe upper bound MUST be `ZERO_LSN_HEX` so reconciliation pauses instead of storming.
+        safe_g = (
+            min(graph_lsn, rep_lsn, cutoff_lsn)
+            if graph_lsn != ZERO_LSN_HEX
+            else ZERO_LSN_HEX
+        )
+        safe_d = (
+            min(doc_lsn, rep_lsn, cutoff_lsn)
+            if doc_lsn != ZERO_LSN_HEX
+            else ZERO_LSN_HEX
+        )
         return safe_g, safe_d
 
     async def verify_all_vector_buckets_match(self, model_id: str) -> int:

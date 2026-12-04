@@ -80,6 +80,11 @@ class RedisStateStore:
         val = await self._redis.hincrby(epoch_key, str(partition_id), 1)
         return int(val)
 
+    async def get_partition_epoch(self, domain: str, partition_id: int) -> int:
+        epoch_key, _, _ = self._wm_keys(domain)
+        val = await self._redis.hget(epoch_key, str(partition_id))
+        return int(val or 0)
+
     async def advance_watermark(
         self,
         domain: str,
@@ -124,6 +129,26 @@ class RedisStateStore:
             pipe.expire(rkey, ttl_seconds)
             res = await pipe.execute()
         return int(res[0])
+
+    async def consume_override_token_once(
+        self, token_digest: str, ttl_seconds: int = 3600
+    ) -> bool:
+        rkey = f"gov:override:used:{token_digest}"
+        ok = await self._redis.set(rkey, "1", nx=True, ex=max(1, int(ttl_seconds)))
+        return bool(ok)
+
+    async def get_outbox_cursor(self) -> tuple[int, int]:
+        raw = await self._redis.get("cdc:outbox:cursor")
+        if not raw:
+            return 0, 0
+        scn_s, _, seq_s = str(raw).partition(":")
+        try:
+            return int(scn_s), int(seq_s or "0")
+        except ValueError:
+            return 0, 0
+
+    async def set_outbox_cursor(self, last_scn: int, last_seq: int) -> None:
+        await self._redis.set("cdc:outbox:cursor", f"{int(last_scn)}:{int(last_seq)}")
 
     async def read_session_turns(
         self,

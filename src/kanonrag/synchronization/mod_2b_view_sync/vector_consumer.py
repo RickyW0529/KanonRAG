@@ -214,6 +214,7 @@ class DualVectorConsumer:
                     ver_lsn=comp.pg_lsn,
                     ver_seq=comp.ver_seq,
                     force_overwrite=force,
+                    entity_status="MERGED",
                 )
                 continue
 
@@ -231,6 +232,23 @@ class DualVectorConsumer:
                         ver_lsn=comp.pg_lsn,
                         ver_seq=comp.ver_seq,
                         force_overwrite=force,
+                    )
+                    if updated >= len(target_models):
+                        continue
+                elif ev_t == CdcEventType.ENTITY_UPSERT.value:
+                    updated = await self._relational.update_graph_embedding_scalars(
+                        target_models,
+                        "ENTITY",
+                        p["entity_id"],
+                        is_active=p.get("entity_status") != "MERGED",
+                        visibility_tier=p.get("visibility_tier"),
+                        owner_org_codes=list(p.get("owner_org_codes") or []),
+                        acl_roles=list(p.get("acl_roles") or []),
+                        ver_tli=comp.ver_tli,
+                        ver_lsn=comp.pg_lsn,
+                        ver_seq=comp.ver_seq,
+                        force_overwrite=force,
+                        entity_status=p.get("entity_status"),
                     )
                     if updated >= len(target_models):
                         continue
@@ -297,6 +315,7 @@ class DualVectorConsumer:
                                 ver_lsn=comp.pg_lsn,
                                 ver_seq=comp.ver_seq,
                                 updated_at=now,
+                                entity_status=p.get("entity_status", "VERIFIED"),
                             )
                         ],
                         force_overwrite=force,
@@ -336,4 +355,7 @@ class DualVectorConsumer:
             await self.process_batch_for_models(batch, list(self.write_model_ids))
             processed += len(batch)
             await self._watermarks.report_partition_lsn("doc", pid, batch[-1].lsn_hex)
+            ack_fn = getattr(self._bus, "ack_cdc_partition", None)
+            if callable(ack_fn):
+                await ack_fn(CONSUMER_GROUP_VECTOR, pid)
         return processed

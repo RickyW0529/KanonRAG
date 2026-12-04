@@ -139,6 +139,7 @@ async def execute_supersede_in_tx(
     old_ent_id: str | None = None
     new_ent_id: str | None = None
     created_doc_ents: list[tuple[str, DocumentRecord]] = []
+    pending_new_ents: dict[str, EntityRecord] = {}
     if new_doc is not None:
         old_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=old_doc.doc_id)
         new_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=new_doc.doc_id)
@@ -165,8 +166,11 @@ async def execute_supersede_in_tx(
                     created_at=tx_now,
                     updated_at=tx_now,
                 )
-                await tx.upsert_entity(ent)
+                pending_new_ents[eid] = ent
                 created_doc_ents.append((eid, doc_obj))
+
+    for eid in sorted(pending_new_ents):
+        await tx.insert_entity_if_absent(pending_new_ents[eid])
 
     lock_eids: set[str] = {
         f.subj_entity_id for f in affected_facts
@@ -248,7 +252,7 @@ async def execute_supersede_in_tx(
             surviving_cids = [cid for cid in f.source_chunk_ids if cid not in dead_set]
             surviving_map = await tx.get_chunks_by_ids(surviving_cids)
             active_surviving = [c for c in surviving_map.values() if c.is_active]
-            has_structured = f.source_channel == "STRUCTURED_SYNC"
+            has_structured = f.has_structured_support or f.source_channel == "STRUCTURED_SYNC"
             s_ent = locked_ents.get(f.subj_entity_id)
             o_ent = locked_ents.get(f.obj_entity_id)
             sname = s_ent.canonical_name if s_ent else f.subj_entity_id
@@ -263,11 +267,12 @@ async def execute_supersede_in_tx(
                 closed_orphan_cnt += 1
             else:
                 eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
-                    source_channel=f.source_channel,
+                    source_channel="STRUCTURED_SYNC" if has_structured else f.source_channel,
                     base_tier=f.base_visibility_tier,
                     base_orgs=f.base_owner_org_codes,
                     base_roles=f.base_acl_roles,
                     active_chunks=active_surviving,
+                    has_structured_support=has_structured,
                 )
                 f.effective_visibility_tier = eff_tier
                 f.owner_org_codes = eff_orgs
@@ -835,22 +840,82 @@ async def execute_entity_merge_or_split_in_tx(
     )
 
 
-async def _resolve_review_endpoint_in_tx(
+async def _is_policy_entity_allowed_for_doc(
+    tx: RelationalTxPort, ent: EntityRecord, src_doc: DocumentRecord | None
+) -> bool:
+    for al in ent.normalized_aliases:
+        if al.startswith("DOC_ID:"):
+            ref_doc_id = al.split(":", 1)[1]
+            ref_doc = await tx.get_document(ref_doc_id)
+            if ref_doc is not None:
+                if src_doc is not None and ref_doc.org_code == src_doc.org_code:
+                    return True
+                return ref_doc.visibility_tier == VisibilityTier.PUBLIC_FULL.value
+    return True
+
+
+async def _find_1_to_2_hop_org_matches_in_tx(
+    tx: RelationalTxPort,
+    person_ids: list[str],
+    co_org_ids: set[str],
+    caller_org: str | None,
+) -> list[str]:
+    if not person_ids or not co_org_ids:
+        return []
+
+    def _edge_visible(f: FactRecord) -> bool:
+        if f.valid_to is not None or f.is_masked:
+            return False
+        if f.effective_visibility_tier in (
+            VisibilityTier.PUBLIC_FULL.value,
+            VisibilityTier.CROSS_ORG_CLUE.value,
+        ):
+            return True
+        return bool(caller_org and caller_org in f.owner_org_codes)
+
+    matched: list[str] = []
+    for pid in person_ids:
+        pfacts = [f for f in await tx.list_facts_for_entity(pid) if _edge_visible(f)]
+        neighbors = {
+            (f.obj_entity_id if f.subj_entity_id == pid else f.subj_entity_id)
+            for f in pfacts
+        }
+        if neighbors & co_org_ids:
+            matched.append(pid)
+            continue
+        found_2hop = False
+        for mid in neighbors:
+            mfacts = [f for f in await tx.list_facts_for_entity(mid) if _edge_visible(f)]
+            hop2 = {
+                (f.obj_entity_id if f.subj_entity_id == mid else f.subj_entity_id)
+                for f in mfacts
+            }
+            if hop2 & co_org_ids:
+                found_2hop = True
+                break
+        if found_2hop:
+            matched.append(pid)
+    return matched
+
+
+async def _prepare_review_endpoint_in_tx(
     tx: RelationalTxPort,
     *,
     explicit_id: str | None,
     raw_name: str | None,
     raw_type: str | None,
     raw_cert: str | None,
+    co_org_ids: set[str],
+    src_doc: DocumentRecord | None,
     cert_hmac_key: bytes,
     cert_aes_key: bytes,
     kms_key_version: int,
     tx_now: datetime,
-) -> tuple[str, bool]:
-    """Resolve or create endpoint entity inside tx for NLI_GRAY_ZONE / AUTHORITY_RANK_SUPPRESSED review approval."""
+) -> tuple[str, EntityRecord | None]:
+    """Resolve or prepare a new endpoint entity in memory (persisted in ascending order before lock)."""
     if explicit_id:
         resolved = await resolve_tx_merge_chain(tx, explicit_id)
-        return resolved, False
+        return resolved, None
 
     etype = raw_type or EntityType.COMPANY.value
     norm_name = _normalize_review_name(raw_name or "未知实体")
@@ -858,7 +923,7 @@ async def _resolve_review_endpoint_in_tx(
         hmac_hex = compute_cert_no_hmac(raw_cert, cert_hmac_key)
         found = await tx.find_entity_by_cert_hmac(etype, hmac_hex)
         if found is not None:
-            return await resolve_tx_merge_chain(tx, found.entity_id), False
+            return await resolve_tx_merge_chain(tx, found.entity_id), None
         eid = make_entity_id(etype, cert_no_hmac=hmac_hex)
         ent = EntityRecord(
             entity_id=eid,
@@ -877,29 +942,79 @@ async def _resolve_review_endpoint_in_tx(
             created_at=tx_now,
             updated_at=tx_now,
         )
-        await tx.upsert_entity(ent)
-        return eid, True
+        return eid, ent
+
+    if etype == EntityType.PERSON.value:
+        # Bare Person name without cert_no MUST NOT bind VERIFIED Person without unique 1~2 hop co-org (#7)
+        if co_org_ids:
+            p_cands = await tx.find_entities_by_name_or_alias(EntityType.PERSON.value, norm_name)
+            if p_cands:
+                matched_ids = await _find_1_to_2_hop_org_matches_in_tx(
+                    tx,
+                    [p.entity_id for p in p_cands],
+                    co_org_ids,
+                    src_doc.org_code if src_doc else None,
+                )
+                if len(matched_ids) == 1:
+                    return matched_ids[0], None
+        eid = make_entity_id(EntityType.PERSON.value)
+        ent = EntityRecord(
+            entity_id=eid,
+            entity_type=EntityType.PERSON.value,
+            canonical_name=norm_name,
+            normalized_aliases=[],
+            cert_no_hmac=None,
+            cert_no_cipher=None,
+            cert_no_masked=None,
+            risk_status="正常",
+            entity_status=EntityStatus.PROVISIONAL.value,
+            merged_into_id=None,
+            ver_tli=1,
+            ver_lsn="0/1",
+            ver_seq=1,
+            created_at=tx_now,
+            updated_at=tx_now,
+        )
+        return eid, ent
 
     matches = await tx.find_entities_by_name_or_alias(etype, norm_name)
-    verified = [m for m in matches if m.entity_status == EntityStatus.VERIFIED.value]
-    if len(verified) == 1:
-        return verified[0].entity_id, False
-    if len(matches) == 1 and etype in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
-        return matches[0].entity_id, False
-
     if etype in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+        allowed_matches = [
+            m for m in matches if await _is_policy_entity_allowed_for_doc(tx, m, src_doc)
+        ]
+        if len(allowed_matches) == 1:
+            return allowed_matches[0].entity_id, None
         eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=f"ext_{norm_name}")
         existing_ext = await tx.get_entity(eid)
         if existing_ext is not None:
-            return existing_ext.entity_id, False
-        etype_use = EntityType.POLICY_DOC.value
-    else:
-        eid = make_entity_id(etype)
-        etype_use = etype
+            return existing_ext.entity_id, None
+        ent = EntityRecord(
+            entity_id=eid,
+            entity_type=EntityType.POLICY_DOC.value,
+            canonical_name=norm_name,
+            normalized_aliases=[f"DOC_ID:ext_{norm_name}"],
+            cert_no_hmac=None,
+            cert_no_cipher=None,
+            cert_no_masked=None,
+            risk_status="正常",
+            entity_status=EntityStatus.PROVISIONAL.value,
+            merged_into_id=None,
+            ver_tli=1,
+            ver_lsn="0/1",
+            ver_seq=1,
+            created_at=tx_now,
+            updated_at=tx_now,
+        )
+        return eid, ent
 
+    verified = [m for m in matches if m.entity_status == EntityStatus.VERIFIED.value]
+    if len(verified) == 1:
+        return verified[0].entity_id, None
+
+    eid = make_entity_id(etype)
     ent = EntityRecord(
         entity_id=eid,
-        entity_type=etype_use,
+        entity_type=etype,
         canonical_name=norm_name,
         normalized_aliases=[],
         cert_no_hmac=None,
@@ -914,8 +1029,7 @@ async def _resolve_review_endpoint_in_tx(
         created_at=tx_now,
         updated_at=tx_now,
     )
-    await tx.upsert_entity(ent)
-    return eid, True
+    return eid, ent
 
 
 async def execute_review_decision_in_tx(
@@ -935,6 +1049,11 @@ async def execute_review_decision_in_tx(
         raise KanonError(
             code=ErrorCode.RESOURCE_NOT_FOUND, message=f"review_id {review_id} not found"
         )
+    if item.status != ReviewStatus.PENDING.value:
+        raise KanonError(
+            code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+            message=f"review_id {review_id} is already decided with status={item.status!r}",
+        )
     if not approve:
         await tx.update_review_status(review_id, ReviewStatus.REJECTED.value)
         return ReviewStatus.REJECTED
@@ -943,29 +1062,102 @@ async def execute_review_decision_in_tx(
     doc = await tx.get_document(item.doc_id) if item.doc_id else None
     doc_vis = (doc.visibility_tier, [doc.org_code], list(doc.acl_roles)) if doc else None
 
-    subj_id, subj_created = await _resolve_review_endpoint_in_tx(
-        tx,
-        explicit_id=cand.get("subj_entity_id"),
-        raw_name=cand.get("subj_name"),
-        raw_type=cand.get("subj_type"),
-        raw_cert=cand.get("subj_cert_no"),
-        cert_hmac_key=cert_hmac_key,
-        cert_aes_key=cert_aes_key,
-        kms_key_version=kms_key_version,
-        tx_now=tx_now,
+    co_orgs: set[str] = set(cand.get("co_occurring_org_entity_ids") or [])
+    s_is_uncert_person = (
+        not cand.get("subj_entity_id")
+        and not cand.get("subj_cert_no")
+        and cand.get("subj_type") == EntityType.PERSON.value
     )
-    obj_id, obj_created = await _resolve_review_endpoint_in_tx(
-        tx,
-        explicit_id=cand.get("obj_entity_id"),
-        raw_name=cand.get("obj_name"),
-        raw_type=cand.get("obj_type"),
-        raw_cert=cand.get("obj_cert_no"),
-        cert_hmac_key=cert_hmac_key,
-        cert_aes_key=cert_aes_key,
-        kms_key_version=kms_key_version,
-        tx_now=tx_now,
+    o_is_uncert_person = (
+        not cand.get("obj_entity_id")
+        and not cand.get("obj_cert_no")
+        and cand.get("obj_type") == EntityType.PERSON.value
     )
-    locked = await tx.lock_entities_ascending([subj_id, obj_id])
+
+    subj_id: str | None = None
+    subj_new: EntityRecord | None = None
+    obj_id: str | None = None
+    obj_new: EntityRecord | None = None
+
+    if not s_is_uncert_person:
+        subj_id, subj_new = await _prepare_review_endpoint_in_tx(
+            tx,
+            explicit_id=cand.get("subj_entity_id"),
+            raw_name=cand.get("subj_name"),
+            raw_type=cand.get("subj_type"),
+            raw_cert=cand.get("subj_cert_no"),
+            co_org_ids=co_orgs,
+            src_doc=doc,
+            cert_hmac_key=cert_hmac_key,
+            cert_aes_key=cert_aes_key,
+            kms_key_version=kms_key_version,
+            tx_now=tx_now,
+        )
+        s_ent_chk = subj_new or await tx.get_entity(subj_id)
+        if (
+            s_ent_chk is not None
+            and s_ent_chk.entity_type == EntityType.COMPANY.value
+            and s_ent_chk.entity_status != EntityStatus.PROVISIONAL.value
+        ):
+            co_orgs.add(subj_id)
+
+    if not o_is_uncert_person:
+        obj_id, obj_new = await _prepare_review_endpoint_in_tx(
+            tx,
+            explicit_id=cand.get("obj_entity_id"),
+            raw_name=cand.get("obj_name"),
+            raw_type=cand.get("obj_type"),
+            raw_cert=cand.get("obj_cert_no"),
+            co_org_ids=co_orgs,
+            src_doc=doc,
+            cert_hmac_key=cert_hmac_key,
+            cert_aes_key=cert_aes_key,
+            kms_key_version=kms_key_version,
+            tx_now=tx_now,
+        )
+        o_ent_chk = obj_new or await tx.get_entity(obj_id)
+        if (
+            o_ent_chk is not None
+            and o_ent_chk.entity_type == EntityType.COMPANY.value
+            and o_ent_chk.entity_status != EntityStatus.PROVISIONAL.value
+        ):
+            co_orgs.add(obj_id)
+
+    if subj_id is None:
+        subj_id, subj_new = await _prepare_review_endpoint_in_tx(
+            tx,
+            explicit_id=cand.get("subj_entity_id"),
+            raw_name=cand.get("subj_name"),
+            raw_type=cand.get("subj_type"),
+            raw_cert=cand.get("subj_cert_no"),
+            co_org_ids=co_orgs,
+            src_doc=doc,
+            cert_hmac_key=cert_hmac_key,
+            cert_aes_key=cert_aes_key,
+            kms_key_version=kms_key_version,
+            tx_now=tx_now,
+        )
+    if obj_id is None:
+        obj_id, obj_new = await _prepare_review_endpoint_in_tx(
+            tx,
+            explicit_id=cand.get("obj_entity_id"),
+            raw_name=cand.get("obj_name"),
+            raw_type=cand.get("obj_type"),
+            raw_cert=cand.get("obj_cert_no"),
+            co_org_ids=co_orgs,
+            src_doc=doc,
+            cert_hmac_key=cert_hmac_key,
+            cert_aes_key=cert_aes_key,
+            kms_key_version=kms_key_version,
+            tx_now=tx_now,
+        )
+
+    pending_new = {e.entity_id: e for e in (subj_new, obj_new) if e is not None}
+    for new_eid in sorted(pending_new):
+        await tx.insert_entity_if_absent(pending_new[new_eid])
+    locked = await tx.lock_entities_ascending(sorted({subj_id, obj_id}))
+    subj_created = subj_new is not None
+    obj_created = obj_new is not None
 
     default_rank = 80 if (doc is None or doc.doc_category == DocCategory.POLICY.value) else 50
     rank = int(cand.get("authority_rank", default_rank))

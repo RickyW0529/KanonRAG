@@ -15,6 +15,7 @@ from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
 
 class CdcBatchScannerPort(Protocol):
     async def poll_ordered_batch(self, limit: int = 1000) -> list[CdcEventEnvelope]: ...
+    async def ack_dispatched(self, count: int) -> None: ...
 
 
 class Mod2ACdcDispatcher:
@@ -37,6 +38,12 @@ class Mod2ACdcDispatcher:
 
     def attach_outbox_scanner(self, scanner: CdcBatchScannerPort) -> None:
         self._outbox_scanner = scanner
+
+    def max_consumed_outbox_scn(self) -> int | None:
+        if self._outbox_scanner is None:
+            return None
+        val = getattr(self._outbox_scanner, "last_scn", None)
+        return int(val) if isinstance(val, int) and val > 0 else None
 
     async def dispatch_envelope(self, envelope: CdcEventEnvelope) -> int:
         if envelope.event_type == CdcEventType.HEARTBEAT.value and envelope.partition_id is not None:
@@ -62,14 +69,21 @@ class Mod2ACdcDispatcher:
         return dispatched
 
     async def poll_and_dispatch_once(self, limit: int = 1000) -> int:
-        """Poll OutboxGapBarrierScanner (production) or in-memory outbox (standalone) and dispatch to 64 partitions."""
+        """Poll CDC scanner (production) or in-memory outbox (standalone) and ack ONLY published events (#11/#24)."""
         if self._outbox_scanner is not None:
             events = await self._outbox_scanner.poll_ordered_batch(limit=limit)
-            for ev in events:
-                await self.dispatch_envelope(ev)
+            dispatched = 0
+            ack_fn = getattr(self._outbox_scanner, "ack_dispatched", None)
+            try:
+                for ev in events:
+                    await self.dispatch_envelope(ev)
+                    dispatched += 1
+            finally:
+                if dispatched > 0 and callable(ack_fn):
+                    await ack_fn(dispatched)
             flush_lsn = self._relational.current_flush_lsn_hex()
             self.latest_captured_lsn_hex = max(self.latest_captured_lsn_hex, flush_lsn)
-            return len(events)
+            return dispatched
         return await self.drain_standalone_outbox()
 
     async def emit_idle_heartbeats(self, force_all: bool = False) -> int:

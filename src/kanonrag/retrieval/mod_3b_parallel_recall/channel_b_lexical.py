@@ -228,6 +228,64 @@ class ChannelBLexicalRecall:
                     bundle.chunks_by_id.setdefault(cid, comm_chunk_map[cid])
             bundle.matched_communities = visible_comms
 
+            # Attach Level-1 parent community top-level label for matched Level-2 communities (SPEC-009 §3.2)
+            l2_comms = [
+                c for c in visible_comms if c.community_level == 2 and c.parent_community_id
+            ]
+            if l2_comms:
+                parent_map: dict[str, CommunityRecord] = {}
+                for cat in dict.fromkeys(c.doc_category for c in l2_comms):
+                    for pcomm in await self._relational.list_active_communities(
+                        doc_category=cat, level=1
+                    ):
+                        parent_map[pcomm.community_id] = pcomm
+                parent_cids_to_fetch = list(
+                    dict.fromkeys(
+                        cid
+                        for c in l2_comms
+                        if c.parent_community_id in parent_map
+                        for cid in parent_map[c.parent_community_id].member_chunk_ids
+                        if cid not in comm_chunk_map
+                    )
+                )
+                if parent_cids_to_fetch:
+                    comm_chunk_map.update(
+                        await self._relational.get_chunks_map(parent_cids_to_fetch)
+                    )
+                for c in l2_comms:
+                    pid = c.parent_community_id
+                    if not pid or pid not in parent_map:
+                        continue
+                    pcomm = parent_map[pid]
+                    p_ordered = list(
+                        dict.fromkeys([*pcomm.rep_chunk_ids[:5], *pcomm.member_chunk_ids])
+                    )
+                    p_auth_chunks = [
+                        comm_chunk_map[cid]
+                        for cid in p_ordered
+                        if cid in comm_chunk_map
+                        and comm_chunk_map[cid].is_active
+                        and plan.security_predicate.allow_chunk(
+                            comm_chunk_map[cid].visibility_tier,
+                            comm_chunk_map[cid].org_code,
+                            comm_chunk_map[cid].acl_roles,
+                        )
+                    ]
+                    if p_ordered and len(p_auth_chunks) == len(p_ordered):
+                        bundle.parent_community_labels[c.community_id] = pcomm.community_label
+                    elif p_auth_chunks:
+                        p_tags = _extract_authorized_tfidf_tags(p_auth_chunks, top_k=6)
+                        p_sec_counter: Counter[str] = Counter()
+                        for cn in p_auth_chunks:
+                            for seg in cn.section_path.split(" > "):
+                                if seg.strip():
+                                    p_sec_counter[seg.strip()] += 1
+                        p_secs = [s for s, _ in p_sec_counter.most_common(2)] or p_tags[:2]
+                        sec_str = " / ".join(p_secs) if p_secs else "通用规范"
+                        bundle.parent_community_labels[c.community_id] = (
+                            f"{pcomm.doc_category} | 综合条款 | {sec_str}"[:256]
+                        )
+
         parent_ids = [
             c.parent_chunk_id
             for c in bundle.chunks_by_id.values()

@@ -94,6 +94,14 @@ class EntitiesResolveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     items: list[EntityResolveItem] = Field(min_length=1, max_length=100)
+    min_watermark_lsn: str | None = None
+
+    @field_validator("min_watermark_lsn")
+    @classmethod
+    def _valid_lsn(cls, v: str | None) -> str | None:
+        if v is not None and not _LSN_HEX_RE.fullmatch(v):
+            raise ValueError("min_watermark_lsn must match ^[0-9A-F]{25}$")
+        return v
 
 
 class SubgraphTraverseRequest(BaseModel):
@@ -105,12 +113,20 @@ class SubgraphTraverseRequest(BaseModel):
     direction: Literal["OUTBOUND", "INBOUND", "BOTH"] = "BOTH"
     counterpart_entity_ids: list[str] | None = Field(default=None, max_length=50)
     max_edges: int = Field(default=200, ge=1, le=500)
+    min_watermark_lsn: str | None = None
 
     @field_validator("rel_types")
     @classmethod
     def _valid_rels(cls, v: list[str] | None) -> list[str] | None:
         if v is not None and any(r not in _ALLOWED_RELS for r in v):
             raise ValueError("rel_types contains unsupported relation code")
+        return v
+
+    @field_validator("min_watermark_lsn")
+    @classmethod
+    def _valid_lsn(cls, v: str | None) -> str | None:
+        if v is not None and not _LSN_HEX_RE.fullmatch(v):
+            raise ValueError("min_watermark_lsn must match ^[0-9A-F]{25}$")
         return v
 
 
@@ -124,6 +140,7 @@ class DocumentsHybridRequest(BaseModel):
     include_topic_communities: bool = True
     expand_references: bool = True
     top_k: int = Field(default=15, ge=1, le=50)
+    min_watermark_lsn: str | None = None
 
     @field_validator("query")
     @classmethod
@@ -139,6 +156,13 @@ class DocumentsHybridRequest(BaseModel):
             raise ValueError("Invalid doc_category")
         return v
 
+    @field_validator("min_watermark_lsn")
+    @classmethod
+    def _valid_lsn(cls, v: str | None) -> str | None:
+        if v is not None and not _LSN_HEX_RE.fullmatch(v):
+            raise ValueError("min_watermark_lsn must match ^[0-9A-F]{25}$")
+        return v
+
 
 class SnapshotHistoryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -148,6 +172,7 @@ class SnapshotHistoryRequest(BaseModel):
     as_of_ingested_at: str | None = None
     rel_types: list[str] | None = None
     hops: int = Field(default=1, ge=1, le=2)
+    min_watermark_lsn: str | None = None
 
     @field_validator("as_of_valid_date")
     @classmethod
@@ -167,4 +192,11 @@ class SnapshotHistoryRequest(BaseModel):
     def _valid_rels(cls, v: list[str] | None) -> list[str] | None:
         if v is not None and any(r not in _ALLOWED_RELS for r in v):
             raise ValueError("rel_types contains unsupported relation code")
+        return v
+
+    @field_validator("min_watermark_lsn")
+    @classmethod
+    def _valid_lsn(cls, v: str | None) -> str | None:
+        if v is not None and not _LSN_HEX_RE.fullmatch(v):
+            raise ValueError("min_watermark_lsn must match ^[0-9A-F]{25}$")
         return v

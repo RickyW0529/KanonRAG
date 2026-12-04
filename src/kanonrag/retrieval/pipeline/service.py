@@ -74,8 +74,16 @@ class OnlineRetrievalPipeline:
             include_expansion_source=False,
         )
 
-        entities_map = {e.entity_id: e for e, _ in ranked.entities}
-        entities_map.update(raw_bundle.entities)
+        raw_entities_map = {e.entity_id: e for e, _ in ranked.entities}
+        raw_entities_map.update(raw_bundle.entities)
+        entities_map = await self.masking.sanitize_entities_for_caller(
+            raw_entities_map, plan.security_predicate
+        )
+        sanitized_ranked_ents = [
+            (entities_map[e.entity_id], sc)
+            for e, sc in ranked.entities
+            if e.entity_id in entities_map
+        ]
 
         verified_facts, cross_org_clues, req_eids = await self.masking.partition_and_mask_facts(
             ranked.facts,
@@ -85,7 +93,7 @@ class OnlineRetrievalPipeline:
             include_relevance_score=True,
         )
         entities_out = self.masking.assemble_entities_output(
-            ranked.entities, req_eids, entities_map, include_score=True
+            sanitized_ranked_ents, req_eids, entities_map, include_score=True
         )
 
         resp = self.masking.attach_envelope_meta(
@@ -105,17 +113,21 @@ class OnlineRetrievalPipeline:
             session_id=payload.get("session_id"),
             as_of_valid_date=plan.as_of_valid_date,
         )
-        await self.audit.flush_audit_batch()
         return resp
 
     async def resolve_entities(
         self, ctx: ReadRequestContext, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        results = await self.mod_3a.resolve_entities_direct(ctx, payload["items"])
+        results = await self.mod_3a.resolve_entities_direct(
+            ctx,
+            payload["items"],
+            min_watermark_lsn=payload.get("min_watermark_lsn"),
+        )
         resp = {
             "trace_id": ctx.trace_id,
             "graph_lsn": ctx.graph_lsn,
             "doc_lsn": ctx.doc_lsn,
+            "degraded_operators": ctx.sorted_degraded(),
             "results": results,
         }
         await self.audit.record_post_query(
@@ -124,14 +136,15 @@ class OnlineRetrievalPipeline:
             raw_request=payload,
             response_body=resp,
         )
-        await self.audit.flush_audit_batch()
         return resp
 
     async def traverse_subgraph(
         self, ctx: ReadRequestContext, payload: dict[str, Any]
     ) -> dict[str, Any]:
         check_remaining_budget_or_503(ctx, self._settings)
-        await bind_watermarks_and_replica(ctx, None, self._relational, self._cache)
+        await bind_watermarks_and_replica(
+            ctx, payload.get("min_watermark_lsn"), self._relational, self._cache
+        )
         predicate = build_security_predicate(ctx)
 
         resolved_starts: list[str] = []
@@ -139,8 +152,10 @@ class OnlineRetrievalPipeline:
         for sid in payload["start_entity_ids"]:
             ent, _ = await self._relational.resolve_entity_chain(sid)
             if ent and await self.mod_3b.channel_a.is_entity_visible(ent, predicate):
-                resolved_starts.append(ent.entity_id)
-                bundle.entities[ent.entity_id] = ent
+                safe_ent = await self.mod_3b.channel_a.sanitize_entity_for_caller(ent, predicate)
+                if safe_ent is not None:
+                    resolved_starts.append(safe_ent.entity_id)
+                    bundle.entities[safe_ent.entity_id] = safe_ent
 
         max_edges = int(payload.get("max_edges", 200))
         await self.mod_3b.channel_a.execute_active_traversal(
@@ -154,6 +169,9 @@ class OnlineRetrievalPipeline:
             max_edges=max_edges,
         )
 
+        safe_bundle_ents = await self.masking.sanitize_entities_for_caller(
+            bundle.entities, predicate
+        )
         scored_facts = sorted(
             [(f, f.confidence) for f in bundle.facts.values()],
             key=lambda x: (x[0].authority_rank, x[1]),
@@ -161,7 +179,7 @@ class OnlineRetrievalPipeline:
         )
         verified_edges, clue_edges, req_eids = await self.masking.partition_and_mask_facts(
             scored_facts,
-            bundle.entities,
+            safe_bundle_ents,
             predicate,
             top_k_facts=max_edges,
             include_relevance_score=False,
@@ -172,9 +190,13 @@ class OnlineRetrievalPipeline:
                 ve.pop(k, None)
 
         req_eids.update(resolved_starts)
-        scored_ents = [(bundle.entities[eid], 1.0) for eid in resolved_starts if eid in bundle.entities]
+        scored_ents = [
+            (safe_bundle_ents[eid], 1.0)
+            for eid in resolved_starts
+            if eid in safe_bundle_ents
+        ]
         nodes_out = self.masking.assemble_entities_output(
-            scored_ents, req_eids, bundle.entities, include_score=False
+            scored_ents, req_eids, safe_bundle_ents, include_score=False
         )
 
         resp = {
@@ -193,7 +215,6 @@ class OnlineRetrievalPipeline:
             raw_request=payload,
             response_body=resp,
         )
-        await self.audit.flush_audit_batch()
         return resp
 
     async def query_documents_hybrid(
@@ -228,6 +249,8 @@ class OnlineRetrievalPipeline:
                 "community_id": c.community_id,
                 "community_level": c.community_level,
                 "community_label": c.community_label,
+                "parent_community_id": c.parent_community_id,
+                "parent_community_label": ranked.parent_community_labels.get(c.community_id),
                 "keyword_tags": list(c.keyword_tags),
                 "core_entity_ids": list(c.core_entity_ids),
             }
@@ -248,14 +271,15 @@ class OnlineRetrievalPipeline:
             raw_request=payload,
             response_body=resp,
         )
-        await self.audit.flush_audit_batch()
         return resp
 
     async def query_snapshot_history(
         self, ctx: ReadRequestContext, payload: dict[str, Any]
     ) -> dict[str, Any]:
         check_remaining_budget_or_503(ctx, self._settings)
-        await bind_watermarks_and_replica(ctx, None, self._relational, self._cache)
+        await bind_watermarks_and_replica(
+            ctx, payload.get("min_watermark_lsn"), self._relational, self._cache
+        )
         predicate = build_security_predicate(ctx)
 
         v_date = date.fromisoformat(payload["as_of_valid_date"])
@@ -280,6 +304,9 @@ class OnlineRetrievalPipeline:
             bundle=bundle,
         )
 
+        safe_bundle_ents = await self.masking.sanitize_entities_for_caller(
+            bundle.entities, predicate
+        )
         scored_facts = sorted(
             [(f, f.confidence) for f in bundle.facts.values()],
             key=lambda x: (x[0].authority_rank, x[0].valid_from),
@@ -287,16 +314,18 @@ class OnlineRetrievalPipeline:
         )
         verified_facts, cross_org_clues, req_eids = await self.masking.partition_and_mask_facts(
             scored_facts,
-            bundle.entities,
+            safe_bundle_ents,
             predicate,
             top_k_facts=200,
             include_relevance_score=False,
             was_archived_map=bundle.was_archived_map,
         )
-        req_eids.update(bundle.entities.keys())
-        scored_ents = [(e, 1.0) for e in bundle.entities.values() if e.entity_status != "MERGED"]
+        req_eids.update(safe_bundle_ents.keys())
+        scored_ents = [
+            (e, 1.0) for e in safe_bundle_ents.values() if e.entity_status != "MERGED"
+        ]
         entities_out = self.masking.assemble_entities_output(
-            scored_ents, req_eids, bundle.entities, include_score=False
+            scored_ents, req_eids, safe_bundle_ents, include_score=False
         )
 
         resp = {
@@ -305,6 +334,7 @@ class OnlineRetrievalPipeline:
             "as_of_ingested_at": out_i_str,
             "graph_lsn": ctx.graph_lsn,
             "doc_lsn": ctx.doc_lsn,
+            "degraded_operators": ctx.sorted_degraded(),
             "entities": entities_out,
             "verified_facts": verified_facts,
             "cross_org_clues": cross_org_clues,
@@ -316,5 +346,4 @@ class OnlineRetrievalPipeline:
             response_body=resp,
             as_of_valid_date=v_date,
         )
-        await self.audit.flush_audit_batch()
         return resp
