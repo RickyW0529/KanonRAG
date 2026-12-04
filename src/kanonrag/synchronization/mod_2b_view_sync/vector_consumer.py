@@ -38,24 +38,26 @@ def desensitize_fact_for_semantic_index(
     docs_map: dict[str, DocumentRecord],
 ) -> tuple[str, str, dict[str, Any]]:
     """Mask `CROSS_ORG_CLUE` policy endpoint titles & internal doc/chunk IDs in Table 8 `FACT` text (#2/#3)."""
-    safe_s = subj_name
-    safe_o = obj_name
-    s_ent = ent_map.get(subj_id)
-    if s_ent is not None and s_ent.entity_type in (
-        EntityType.POLICY_DOC.value,
-        EntityType.CLAUSE.value,
-    ):
-        san_s = sanitize_policy_entity_for_caller(s_ent, docs_map, _CROSS_ORG_BASELINE_PRED)
-        if san_s is not None:
-            safe_s = san_s.canonical_name
-    o_ent = ent_map.get(obj_id)
-    if o_ent is not None and o_ent.entity_type in (
-        EntityType.POLICY_DOC.value,
-        EntityType.CLAUSE.value,
-    ):
-        san_o = sanitize_policy_entity_for_caller(o_ent, docs_map, _CROSS_ORG_BASELINE_PRED)
-        if san_o is not None:
-            safe_o = san_o.canonical_name
+    def _mask_policy_ep(ent: EntityRecord | None, raw_name: str) -> str:
+        if ent is None or ent.entity_type not in (
+            EntityType.POLICY_DOC.value,
+            EntityType.CLAUSE.value,
+        ):
+            return raw_name
+        san = sanitize_policy_entity_for_caller(ent, docs_map, _CROSS_ORG_BASELINE_PRED)
+        if san is not None:
+            return san.canonical_name
+        if fact_visibility_tier != VisibilityTier.STRICT_ISOLATED.value:
+            for al in ent.normalized_aliases:
+                if al.startswith("DOC_ID:"):
+                    d = docs_map.get(al.split(":", 1)[1])
+                    if d is not None:
+                        return d.masked_doc_title or f"内部制度-{d.org_code}"
+            return "内部制度"
+        return raw_name
+
+    safe_s = _mask_policy_ep(ent_map.get(subj_id), subj_name)
+    safe_o = _mask_policy_ep(ent_map.get(obj_id), obj_name)
 
     safe_props = dict(rel_props)
     if fact_visibility_tier in (

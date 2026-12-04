@@ -159,6 +159,21 @@ class RedisStateStore:
         rkey = f"gov:override:used:{token_digest}"
         await self._redis.set(rkey, "1", ex=max(1, int(ttl_seconds)))
 
+    async def release_override_token(self, token_digest: str, idempotency_key: str) -> None:
+        rkey = f"gov:override:used:{token_digest}"
+        pend_val = f"PENDING:{idempotency_key}"
+        eval_fn = getattr(self._redis, "eval", None)
+        if callable(eval_fn):
+            await eval_fn(
+                "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
+                1,
+                rkey,
+                pend_val,
+            )
+            return
+        if await self._redis.get(rkey) == pend_val:
+            await self._redis.delete(rkey)
+
     async def get_outbox_cursor(self) -> tuple[int, int]:
         raw = await self._redis.get("cdc:outbox:cursor")
         if not raw:

@@ -77,6 +77,7 @@ class KafkaEventBus:
         self._doc_tp_unacked: dict[TopicPartition, set[int]] = {}
         self._doc_tp_highest_acked: dict[TopicPartition, int] = {}
         self._doc_tp_committed: dict[TopicPartition, int] = {}
+        self._doc_tp_nack_floor: dict[TopicPartition, int] = {}
 
     def _clear_revoked_partition_state(self, group: str, pids: list[int]) -> None:
         for pid in pids:
@@ -179,15 +180,17 @@ class KafkaEventBus:
         bulk_cap = max(max_records, min(max_records * 8, 2000))
         records_map = await consumer.getmany(timeout_ms=25, max_records=bulk_cap)
         received_pids: set[int] = set()
+        total_fetched = 0
         for r_tp, r_msgs in records_map.items():
             if not r_msgs:
                 continue
+            total_fetched += len(r_msgs)
             r_pid = partition_id if r_tp is None else int(r_tp.partition)
             received_pids.add(r_pid)
             self._prefetched_msgs.setdefault((consumer_group, r_pid), []).extend(r_msgs)
             self._polled_empty_partitions.discard((consumer_group, r_pid))
 
-        if assigned:
+        if assigned and total_fetched < bulk_cap:
             for a_tp in assigned:
                 a_pid = int(a_tp.partition)
                 if (
@@ -308,9 +311,16 @@ class KafkaEventBus:
             target_ts = max(0, int(snapshot_epoch_ms) - 5000)
             ts_map = await consumer.offsets_for_times({tp: target_ts for tp in tps})
             for tp in tps:
-                off_and_ts = ts_map.get(tp) if ts_map else None
-                if off_and_ts is not None and getattr(off_and_ts, "offset", None) is not None:
-                    consumer.seek(tp, int(off_and_ts.offset))
+                if ts_map and tp in ts_map:
+                    off_and_ts = ts_map[tp]
+                    if off_and_ts is not None and getattr(off_and_ts, "offset", None) is not None:
+                        consumer.seek(tp, int(off_and_ts.offset))
+                    elif hasattr(consumer, "seek_to_end"):
+                        await consumer.seek_to_end(tp)
+                    elif hasattr(consumer, "end_offsets"):
+                        end_map = await consumer.end_offsets([tp])
+                        if end_map and tp in end_map:
+                            consumer.seek(tp, int(end_map[tp]))
                 elif hasattr(consumer, "seek_to_beginning"):
                     await consumer.seek_to_beginning(tp)
                 elif hasattr(consumer, "seek"):
@@ -321,6 +331,16 @@ class KafkaEventBus:
                     await consumer.seek_to_beginning(tp)
                 elif hasattr(consumer, "seek"):
                     consumer.seek(tp, 0)
+
+    async def close_consumer_group(self, consumer_group: str) -> None:
+        self._min_lsn_filters.pop(consumer_group, None)
+        for p in range(self._num_partitions):
+            self._prefetched_msgs.pop((consumer_group, p), None)
+            self._polled_empty_partitions.discard((consumer_group, p))
+            self._last_polled_offsets.pop((consumer_group, p), None)
+        consumer = self._cdc_group_consumers.pop(consumer_group, None)
+        if consumer is not None:
+            await consumer.stop()
 
     async def publish_doc_parse_task(self, task: dict[str, Any]) -> None:
         if self._producer is None:
@@ -364,6 +384,8 @@ class KafkaEventBus:
         out: list[dict[str, Any]] = []
         for tp, msgs in records_map.items():
             eff_tp = tp if tp is not None else TopicPartition(DOC_PARSE_TOPIC, 0)
+            if msgs:
+                self._doc_tp_nack_floor.pop(eff_tp, None)
             for m in msgs:
                 payload = json.loads(m.value.decode("utf-8"))
                 off = int(m.offset)
@@ -409,8 +431,12 @@ class KafkaEventBus:
         unacked = self._doc_tp_unacked.get(tp)
         if unacked is not None:
             unacked.discard(off)
+        prev_floor = self._doc_tp_nack_floor.get(tp)
+        target_off = min(
+            [off, *(unacked or ()), *([prev_floor] if prev_floor is not None else [])]
+        )
+        self._doc_tp_nack_floor[tp] = target_off
         if self._doc_consumer is not None and hasattr(self._doc_consumer, "seek"):
-            target_off = min([off, *(unacked or ())])
             try:
                 self._doc_consumer.seek(tp, target_off)
             except Exception:

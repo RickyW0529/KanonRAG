@@ -830,7 +830,23 @@ class Mod1ATransactionService:
                     le.cert_no_cipher = prep.cert_no_cipher or le.cert_no_cipher
                     le.cert_no_masked = prep.cert_no_masked or le.cert_no_masked
                     le.risk_status = prep.risk_status
-                    le.entity_status = prep.entity_status
+                    if le.entity_type in (EntityType.COMPANY.value, EntityType.PERSON.value):
+                        locked_has_cert = bool(prep.cert_no_hmac) or (
+                            le.entity_status == EntityStatus.VERIFIED.value
+                            and bool(le.cert_no_hmac)
+                        )
+                        if not locked_has_cert:
+                            le.entity_status = EntityStatus.PROVISIONAL.value
+                        elif (
+                            le.entity_status == EntityStatus.VERIFIED.value
+                            and bool(le.cert_no_hmac)
+                            and prep.cert_no_hmac is None
+                        ):
+                            le.entity_status = EntityStatus.VERIFIED.value
+                        else:
+                            le.entity_status = prep.entity_status
+                    else:
+                        le.entity_status = prep.entity_status
                     le.updated_at = tx_now
                     await tx.upsert_entity(le)
 
@@ -909,7 +925,16 @@ class Mod1ATransactionService:
                 await tx.mark_idempotency_completed(idem_date, ctx.idempotency_key, 200, resp)
                 return 200, resp
 
-        status_code, body = await self._idem.execute_idempotent(ctx, _tx_body)
+        try:
+            status_code, body = await self._idem.execute_idempotent(ctx, _tx_body)
+        except Exception:
+            await self._breaker.release_override_token(
+                ctx.governance_override_token,
+                batch_source=batch_source,
+                request_sha256=ctx.request_sha256,
+                idempotency_key=ctx.idempotency_key,
+            )
+            raise
         await self._breaker.finalize_override_token(
             ctx.governance_override_token,
             batch_source=batch_source,

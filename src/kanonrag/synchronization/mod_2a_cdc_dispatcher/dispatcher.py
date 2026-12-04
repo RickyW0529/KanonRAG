@@ -106,11 +106,12 @@ class Mod2ACdcDispatcher:
                 return 0
             safe_lsn = getattr(self._outbox_scanner, "safe_dispatched_lsn_hex", None)
             hb_lsn = (
-                max(self.latest_captured_lsn_hex, safe_lsn)
+                safe_lsn
                 if isinstance(safe_lsn, str)
                 else self.latest_captured_lsn_hex
             )
-            self.latest_captured_lsn_hex = hb_lsn
+            if hb_lsn != ZERO_LSN_HEX:
+                self.latest_captured_lsn_hex = max(self.latest_captured_lsn_hex, hb_lsn)
         else:
             flush_lsn = self._relational.current_flush_lsn_hex()
             hb_lsn = max(self.latest_captured_lsn_hex, flush_lsn)

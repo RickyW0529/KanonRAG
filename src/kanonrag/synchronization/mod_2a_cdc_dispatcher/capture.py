@@ -44,6 +44,7 @@ class OutboxGapBarrierScanner:
         self._cycle_stack: AsyncExitStack | None = None
         self._cycle_conn: asyncpg.Connection | None = None
         self._last_lock_acquired: bool = False
+        self._has_polled_since_leader: bool = False
         self._blocked_by_gap: bool = False
         self._hit_batch_limit: bool = False
         self.safe_dispatched_lsn_hex: str = ZERO_LSN_HEX
@@ -58,6 +59,7 @@ class OutboxGapBarrierScanner:
     def is_drained(self) -> bool:
         return (
             self.is_leader
+            and self._has_polled_since_leader
             and not self._blocked_by_gap
             and not self._hit_batch_limit
             and len(self._pending_positions) == 0
@@ -88,6 +90,7 @@ class OutboxGapBarrierScanner:
         self._leader_stack = stack
         self._leader_conn = conn
         self._last_lock_acquired = True
+        self._has_polled_since_leader = False
         # Reload committed cursor whenever leadership is newly acquired (#11/#24)
         self._cursor_loaded = False
         return True
@@ -133,6 +136,7 @@ class OutboxGapBarrierScanner:
         self._leader_conn = None
         self._leader_stack = None
         self._last_lock_acquired = False
+        self._has_polled_since_leader = False
         self._cursor_loaded = False
         self._pending_positions = []
         if stack is not None:
@@ -151,6 +155,7 @@ class OutboxGapBarrierScanner:
         self._leader_stack = None
         self._persistent_mode = False
         self._last_lock_acquired = False
+        self._has_polled_since_leader = False
         self._pending_positions = []
 
     @asynccontextmanager
@@ -242,6 +247,7 @@ class OutboxGapBarrierScanner:
                     limit,
                 )
                 if not rows:
+                    self._has_polled_since_leader = True
                     return []
 
                 self._hit_batch_limit = len(rows) >= limit
@@ -316,6 +322,7 @@ class OutboxGapBarrierScanner:
                     positions.append((scn, seq, env.lsn_hex))
 
                 self._pending_positions = positions
+                self._has_polled_since_leader = True
                 return accepted
         except Exception:
             await self._drop_broken_leader_session()
@@ -373,6 +380,7 @@ class PostgresLogicalSlotScanner:
         self._cycle_stack: AsyncExitStack | None = None
         self._cycle_conn: asyncpg.Connection | None = None
         self._last_lock_acquired: bool = False
+        self._has_polled_since_leader: bool = False
         self._hit_batch_limit: bool = False
         self.safe_dispatched_lsn_hex: str = ZERO_LSN_HEX
 
@@ -386,6 +394,7 @@ class PostgresLogicalSlotScanner:
     def is_drained(self) -> bool:
         return (
             self.is_leader
+            and self._has_polled_since_leader
             and not self._hit_batch_limit
             and len(self._pending_lsns) == 0
         )
@@ -416,6 +425,7 @@ class PostgresLogicalSlotScanner:
         self._leader_stack = stack
         self._leader_conn = conn
         self._last_lock_acquired = True
+        self._has_polled_since_leader = False
         return True
 
     async def enter_dispatch_cycle(self) -> bool:
@@ -457,6 +467,7 @@ class PostgresLogicalSlotScanner:
         self._leader_conn = None
         self._leader_stack = None
         self._last_lock_acquired = False
+        self._has_polled_since_leader = False
         self._pending_lsns = []
         if stack is not None:
             with suppress(Exception):
@@ -474,6 +485,7 @@ class PostgresLogicalSlotScanner:
         self._leader_stack = None
         self._persistent_mode = False
         self._last_lock_acquired = False
+        self._has_polled_since_leader = False
         self._pending_lsns = []
 
     @asynccontextmanager
@@ -526,6 +538,22 @@ class PostgresLogicalSlotScanner:
             if conn is not None:
                 await self._ensure_slot_on_conn(conn)
 
+    async def _sync_slot_confirmed_lsn(self, conn: asyncpg.Connection) -> None:
+        with suppress(Exception):
+            srows = await conn.fetch(
+                """
+                SELECT (SELECT timeline_id FROM pg_control_checkpoint()) AS tli,
+                       confirmed_flush_lsn::text AS lsn
+                FROM pg_replication_slots
+                WHERE slot_name = $1
+                """,
+                self._slot_name,
+            )
+            if srows and srows[0].get("lsn"):
+                tli = int(srows[0].get("tli") or 1)
+                c_hex = encode_lsn_hex(tli, str(srows[0]["lsn"]), 0)
+                self.safe_dispatched_lsn_hex = max(self.safe_dispatched_lsn_hex, c_hex)
+
     async def poll_ordered_batch(self, limit: int = 1000) -> list[CdcEventEnvelope]:
         self._pending_lsns = []
         self._trailing_non_cdc_lsn = None
@@ -542,6 +570,9 @@ class PostgresLogicalSlotScanner:
                     limit,
                 )
                 if not rows:
+                    if self.safe_dispatched_lsn_hex == ZERO_LSN_HEX:
+                        await self._sync_slot_confirmed_lsn(conn)
+                    self._has_polled_since_leader = True
                     return []
 
                 self._hit_batch_limit = len(rows) >= limit
@@ -588,10 +619,14 @@ class PostgresLogicalSlotScanner:
                         self._slot_name,
                         last_row_lsn,
                     )
+                    if not self._hit_batch_limit:
+                        await self._sync_slot_confirmed_lsn(conn)
+                    self._has_polled_since_leader = True
                     return []
 
                 pending_lsns[-1] = (last_row_lsn, pending_lsns[-1][1])
                 self._pending_lsns = pending_lsns
+                self._has_polled_since_leader = True
                 return envelopes
         except Exception:
             await self._drop_broken_leader_session()

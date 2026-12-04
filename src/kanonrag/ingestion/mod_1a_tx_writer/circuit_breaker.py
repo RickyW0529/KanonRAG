@@ -109,6 +109,35 @@ class SlidingWindowCircuitBreaker:
                 await consume_fn(digest, ttl)
         self._local_consumed_tokens[digest] = ("committed", idempotency_key, exp_bound)
 
+    async def release_override_token(
+        self,
+        override_token: str | None,
+        *,
+        batch_source: str,
+        request_sha256: str,
+        idempotency_key: str = "",
+        now: datetime | None = None,
+    ) -> None:
+        """Release a `PENDING:{idempotency_key}` reservation on `TX-MAIN` rollback without burning the nonce."""
+        if not override_token or not idempotency_key:
+            return
+        now_sec = int(now.timestamp()) if now is not None else int(time.time())
+        if not verify_governance_override_token(
+            override_token,
+            batch_source=batch_source,
+            secret=self._settings.governance_override_secret,
+            request_sha256=request_sha256,
+            now_sec=now_sec,
+        ):
+            return
+        digest, _, _ = self._token_digest_and_ttl(override_token, now_sec)
+        release_fn = getattr(self._cache, "release_override_token", None)
+        if callable(release_fn):
+            await release_fn(digest, idempotency_key)
+        prev = self._local_consumed_tokens.get(digest)
+        if prev is not None and prev[0] == "pending" and prev[1] == idempotency_key:
+            self._local_consumed_tokens.pop(digest, None)
+
     async def check_before_commit(
         self,
         batch_source: str,

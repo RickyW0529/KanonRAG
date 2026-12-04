@@ -105,8 +105,8 @@ def scrub_sensitive_text(text: str) -> str:
     n = len(runs)
 
     def _window_at(start_idx: int, prefix_len: int = 0) -> tuple[int, str, int, int] | None:
-        # Do not start mid-hyphenated-token (e.g. second piece of `2026-12-04`)
-        if start_idx > 0:
+        # Do not start mid-hyphenated-token (e.g. second piece of `2026-12-04`), unless separated by an alpha prefix (`Order-ID310104...`)
+        if prefix_len == 0 and start_idx > 0:
             prev_sep = text[runs[start_idx - 1][1] : runs[start_idx][0]]
             if _HYPHEN_ONLY_RE.match(prev_sep):
                 return None

@@ -4581,7 +4581,10 @@ async def test_p1_2_doc_parse_crash_before_ack_preserves_offset_and_recovers_sta
         ).encode(),
     )
 
-    from kanonrag.core.domain.models import DocumentRecord, StepJournalRecord
+    from kanonrag.core.domain.models import (
+        DocumentRecord,
+        StepJournalRecord,
+    )
 
     now = datetime.now(UTC)
     async with rt.storage.relational.transaction() as tx:
@@ -4702,3 +4705,672 @@ async def test_p1_2_doc_parse_crash_before_ack_preserves_offset_and_recovers_sta
     assert len(pg_stuck_sqls) == 1
     assert "d.ingest_status = 'PARSING'" in pg_stuck_sqls[0]
     assert "kb_ingestion_step_journal" in pg_stuck_sqls[0]
+
+
+@pytest.mark.asyncio
+async def test_review_round_chunkless_review_survival_legacy_evidence_and_override_rollback() -> None:
+    """Verify chunkless REVIEW_APPROVED baseline survival, legacy `__structured__` fail-closed masking, hyphen-letter cert scrub, and rollback token release."""
+    from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import CandidateFactInput
+    from kanonrag.ingestion.mod_1a_tx_writer.service import InternalIngestionCommitBatch
+    # 1. Hyphen-preceded letter-prefixed cert numbers MUST be scrubbed without false positives on dates
+    scrub_h = scrub_sensitive_text(
+        "工单-ID31010419850618291X 与 2026-No913100001234564821 及日期 2026-12-04"
+    )
+    assert "19850618" not in scrub_h
+    assert "12345648" not in scrub_h
+    assert "工单-ID310104********291X" in scrub_h
+    assert "2026-No913100********4821" in scrub_h
+    assert "2026-12-04" in scrub_h
+
+    cfg = KanonSettings(runtime_mode="standalone", write_breaker_coldstart_max_edges=1)
+    rt = KanonRuntime(settings=cfg)
+    app = create_app(runtime=rt)
+    pub_md = "第一章 公开披露\n\n第一条 甲公司对乙公司提供担保。\n".encode()
+    pub_uri = await rt.storage.objects.put_object("kb-raw-docs", "raw/rev_surv_pub.md", pub_md)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="rr-seed-ents"),
+            json={
+                "batch_source": "RR_SRC",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [
+                    {"entity_id": "ent_rr_c1", "entity_type": "Company", "canonical_name": "甲制造有限公司", "cert_no": "913100001234564821"},
+                    {"entity_id": "ent_rr_c2", "entity_type": "Company", "canonical_name": "乙物流有限公司", "cert_no": "913100009876543210"},
+                    {"entity_id": "ent_rr_p1", "entity_type": "Person", "canonical_name": "甲法人", "cert_no": "31010419850618291X"},
+                    {"entity_id": "ent_rr_p2", "entity_type": "Person", "canonical_name": "乙法人", "cert_no": "11010119900307123X"},
+                    {"entity_id": "ent_rr_p3", "entity_type": "Person", "canonical_name": "丙法人", "cert_no": "31010419800101291X"},
+                ],
+                "facts": [
+                    {"subj_entity_id": "ent_rr_p1", "obj_entity_id": "ent_rr_c1", "rel_type": "LEGAL_REP_OF", "valid_from": "2024-01-01"},
+                    {"subj_entity_id": "ent_rr_p2", "obj_entity_id": "ent_rr_c2", "rel_type": "LEGAL_REP_OF", "valid_from": "2024-01-01"},
+                ],
+            },
+        )
+
+        # 2. Chunkless `REVIEW_APPROVED` (`STRICT_ISOLATED` ORG_A) + `ORG_B` `PUBLIC_FULL` doc co-evidence ->
+        # superseding `ORG_B`'s doc MUST NOT orphan-close `ORG_A`'s approved fact and MUST restore `STRICT_ISOLATED`!
+        async with rt.storage.relational.transaction() as tx:
+            rev_item = await tx.enqueue_review(
+                doc_id=None,
+                chunk_id=None,
+                candidate_json={
+                    "subj_entity_id": "ent_rr_c1",
+                    "obj_entity_id": "ent_rr_c2",
+                    "rel_type": "GUARANTEES",
+                    "external_biz_key": "RR-REV-SURV",
+                    "rel_props": {"amount": 7700},
+                    "verbatim_quote": "ORG_A复核绝密纪要7700万",
+                    "authority_rank": 100,
+                    "valid_from": "2026-01-10",
+                    "effective_visibility_tier": "STRICT_ISOLATED",
+                    "owner_org_codes": ["ORG_A"],
+                    "effective_acl_roles": ["ROLE_SECRET_AUDIT"],
+                },
+                nli_score=0.96,
+                trigger_reason="MANUAL_ESCALATION",
+            )
+            rev_pub_hq = await tx.enqueue_review(
+                doc_id=None,
+                chunk_id=None,
+                candidate_json={
+                    "subj_entity_id": "ent_rr_c1",
+                    "obj_entity_id": "ent_rr_c2",
+                    "rel_type": "GUARANTEES",
+                    "external_biz_key": "RR-REV-NODOWNGRADE",
+                    "rel_props": {"amount": 8800},
+                    "authority_rank": 80,
+                    "valid_from": "2026-01-12",
+                    "effective_visibility_tier": "PUBLIC_FULL",
+                    "owner_org_codes": ["ORG_HQ"],
+                    "effective_acl_roles": ["ROLE_ANALYST"],
+                },
+                nli_score=0.95,
+                trigger_reason="MANUAL_ESCALATION",
+            )
+
+        assert (
+            await client.post(
+                "/v1/governance/reviews:decide",
+                headers=_headers("ORG_A", idem="rr-rev-1"),
+                json={"review_id": rev_item.review_id, "approve": True, "operator_id": "op_a", "reason": "ok"},
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/reviews:decide",
+                headers=_headers("ORG_HQ", idem="rr-rev-2"),
+                json={"review_id": rev_pub_hq.review_id, "approve": True, "operator_id": "op_hq", "reason": "ok"},
+            )
+        ).status_code == 200
+
+        # Subsequent STRICT_ISOLATED structured sync on `RR-REV-NODOWNGRADE` MUST NOT downgrade `PUBLIC_FULL`!
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_B", idem="rr-no-downgrade"),
+                json={
+                    "batch_source": "RR_B",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 100,
+                    "entities": [],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_rr_c1",
+                            "obj_entity_id": "ent_rr_c2",
+                            "rel_type": "GUARANTEES",
+                            "external_biz_key": "RR-REV-NODOWNGRADE",
+                            "rel_props": {"amount": 8800},
+                            "valid_from": "2026-01-12",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_B"],
+                            "effective_acl_roles": ["ROLE_ANALYST"],
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+
+        await client.post(
+            "/v1/ingestion/documents",
+            headers=_headers("ORG_B", idem="rr-pub-doc"),
+            json={
+                "doc_id": "doc_rr_pub",
+                "doc_title": "外部公开披露报告",
+                "masked_doc_title": "公开报告",
+                "doc_category": "REPORT",
+                "provenance_type": "REPORT_ORIGINAL",
+                "visibility_tier": "PUBLIC_FULL",
+                "org_code": "ORG_B",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-01-15",
+                "valid_from": "2026-01-15",
+                "content_uri": pub_uri,
+                "content_sha256": hashlib.sha256(pub_md).hexdigest(),
+            },
+        )
+        pub_cid = next(
+            c.chunk_id
+            for c in await rt.storage.relational.list_chunks_by_doc_ro("doc_rr_pub", active_only=True)
+            if c.chunk_type != "DIRECTORY_NODE"
+        )
+        await rt.mod_1a.commit_internal_ingestion_batch(
+            InternalIngestionCommitBatch(
+                doc_id="doc_rr_pub",
+                facts=[
+                    CandidateFactInput(
+                        subj_entity_id="ent_rr_c1",
+                        obj_entity_id="ent_rr_c2",
+                        rel_type="GUARANTEES",
+                        external_biz_key="RR-REV-SURV",
+                        rel_props={"amount": 7700},
+                        source_channel="DOC_EXTRACT",
+                        authority_rank=50,
+                        source_chunk_ids=[pub_cid],
+                        valid_from=date(2026, 1, 10),
+                        base_visibility_tier="PUBLIC_FULL",
+                        base_owner_org_codes=["ORG_B"],
+                        base_acl_roles=["ROLE_ANALYST"],
+                    )
+                ],
+            )
+        )
+        r_sup = await client.post(
+            "/v1/governance/versions:supersede",
+            headers=_headers("ORG_B", idem="rr-sup-pub-doc"),
+            json={
+                "old_doc_id": "doc_rr_pub",
+                "new_doc_id": None,
+                "effective_end_date": "2026-02-01",
+                "operator_id": "gov_b",
+                "reason": "retract_public_report",
+            },
+        )
+        assert r_sup.status_code == 200
+        assert r_sup.json()["closed_orphan_fact_count"] == 0
+        await rt.sync_once()
+
+        all_rr_facts = await rt.storage.relational.list_facts_for_entities_ro(["ent_rr_c1"], use_primary=True)
+        f_surv = next(f for f in all_rr_facts if f.external_biz_key == "RR-REV-SURV")
+        assert f_surv.valid_to is None
+        assert f_surv.effective_visibility_tier == "STRICT_ISOLATED"
+        assert f_surv.owner_org_codes == ["ORG_A"]
+        f_nodown = next(f for f in all_rr_facts if f.external_biz_key == "RR-REV-NODOWNGRADE")
+        assert f_nodown.effective_visibility_tier == "PUBLIC_FULL"
+
+        # 3. Legacy persisted row with bare `"__structured__"` lacking `visibility_tier` MUST fail closed!
+        f_nodown.chunk_evidence_map["__structured__"] = {
+            "verbatim_quote": "LEGACY_PRE_MIGRATION_SECRET_QUOTE",
+            "table_cell_ref": {"legacy_cell": "A1"},
+        }
+        rt.storage.relational.facts[f_nodown.fact_id] = f_nodown  # type: ignore[attr-defined]
+        r_leg = await client.post(
+            "/v1/query/evidence:retrieve",
+            headers=_headers("ORG_C", roles="ROLE_ANALYST"),
+            json={"query": "甲制造有限公司对外担保", "top_k_facts": 20},
+        )
+        assert "LEGACY_PRE_MIGRATION_SECRET_QUOTE" not in r_leg.text
+
+        # 4. P2-2: If TX-MAIN rolls back, `release_override_token` frees the single-use nonce so retrying with a NEW Idempotency-Key succeeds!
+        batch_ov = {
+            "batch_source": "RR_SRC",
+            "source_channel": "STRUCTURED_SYNC",
+            "default_authority_rank": 100,
+            "entities": [],
+            "facts": [
+                {"subj_entity_id": "ent_rr_p3", "obj_entity_id": "ent_rr_c1", "rel_type": "LEGAL_REP_OF", "valid_from": "2026-03-01"},
+                {"subj_entity_id": "ent_rr_p3", "obj_entity_id": "ent_rr_c2", "rel_type": "LEGAL_REP_OF", "valid_from": "2026-03-01"},
+            ],
+        }
+        tok_ov = sign_governance_override_token(
+            "RR_SRC",
+            cfg.governance_override_secret,
+            request_sha256=compute_request_sha256(batch_ov),
+            nonce="nonce_rr_new_idem",
+        )
+        orig_tx = rt.storage.relational.transaction
+        fail_first = True
+
+        @asynccontextmanager
+        async def _boom_once():
+            nonlocal fail_first
+            if fail_first:
+                fail_first = False
+                raise RuntimeError("transient connection drop inside TX-MAIN")
+            async with orig_tx() as t:
+                yield t
+
+        rt.storage.relational.transaction = _boom_once  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError):
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", idem="rr-ov-idem-1", override_token=tok_ov),
+                json=batch_ov,
+            )
+        rt.storage.relational.transaction = orig_tx  # type: ignore[method-assign]
+        # Retry with a BRAND-NEW Idempotency-Key (`rr-ov-idem-2`) MUST succeed!
+        r_ov_ok = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="rr-ov-idem-2", override_token=tok_ov),
+            json=batch_ov,
+        )
+        assert r_ov_ok.status_code == 200
+        # Subsequent replay with `rr-ov-idem-3` AFTER commit MUST be blocked (422)!
+        batch_ov_2 = {
+            **batch_ov,
+            "facts": [
+                {"subj_entity_id": "ent_rr_p1", "obj_entity_id": "ent_rr_c1", "rel_type": "LEGAL_REP_OF", "valid_from": "2026-04-01"},
+                {"subj_entity_id": "ent_rr_p2", "obj_entity_id": "ent_rr_c2", "rel_type": "LEGAL_REP_OF", "valid_from": "2026-04-01"},
+            ],
+        }
+        from kanonrag.core.domain.errors import KanonError
+
+        with pytest.raises(KanonError) as exc_ov:
+            await rt.mod_1a._breaker.check_before_commit(
+                batch_source="RR_SRC",
+                estimated_delta_edges=2,
+                override_token=tok_ov,
+                request_sha256=compute_request_sha256(batch_ov),
+                idempotency_key="rr-ov-idem-3",
+            )
+        assert exc_ov.value.http_status == 422
+        _ = batch_ov_2
+
+
+@pytest.mark.asyncio
+async def test_review_round_ddl_cursor_multitask_nack_kafka_bulk_cap_slot_sync_and_gw_read_custom_rel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DDL `scanner_id` SQL parity, multi-task nack rewind, Kafka bulk_cap & idle timestamp seek, slot confirmed_flush_lsn sync, and GW-READ custom rel sync."""
+    import importlib.resources
+    import json as _json_rr
+    import re
+    import sqlite3
+
+    from aiokafka import TopicPartition
+    from aiokafka.errors import CommitFailedError
+
+    # 1. Execute `postgres_schema.sql`'s `kb_outbox_consumer_cursor` DDL + `capture.py` UPSERT/SELECT against real sqlite3 SQL engine!
+    ddl_text = (
+        importlib.resources.files("kanonrag.storage.ddl")
+        .joinpath("postgres_schema.sql")
+        .read_text(encoding="utf-8")
+    )
+    m_ddl = re.search(
+        r"CREATE TABLE IF NOT EXISTS kb_outbox_consumer_cursor\s*\(.*?\);",
+        ddl_text,
+        flags=re.DOTALL,
+    )
+    assert m_ddl is not None
+    sqlite_ddl = m_ddl.group(0).replace("TIMESTAMPTZ", "TEXT").replace("now()", "CURRENT_TIMESTAMP")
+    sq = sqlite3.connect(":memory:")
+    sq.execute(sqlite_ddl)
+    sq.execute(
+        """
+        INSERT INTO kb_outbox_consumer_cursor (scanner_id, last_scn, last_seq, updated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT (scanner_id) DO UPDATE SET
+            last_scn = excluded.last_scn,
+            last_seq = excluded.last_seq
+        """,
+        ("default", 99, 3),
+    )
+    row_sq = sq.execute(
+        "SELECT last_scn, last_seq FROM kb_outbox_consumer_cursor WHERE scanner_id = ?",
+        ("default",),
+    ).fetchone()
+    assert row_sq == (99, 3)
+    sq.close()
+
+    # 2. Multi-task `nack_doc_parse_task` rewind (`[7, 8, 9]` where offset `7` crashes MUST seek to `7`, NEVER `9`!)
+    #    AND `CommitFailedError` during rebalance on `ack_doc_parse_task` MUST NOT abort subsequent tasks!
+    doc_tp = TopicPartition("kb.doc.parse.v1", 0)
+    sought_list: list[int] = []
+    commit_calls = 0
+
+    class _MDocMsg:
+        def __init__(self, offset: int, doc_id: str, sha: str, uri: str) -> None:
+            self.offset = offset
+            self.value = _json_rr.dumps(
+                {
+                    "doc_id": doc_id,
+                    "content_uri": uri,
+                    "content_sha256": sha,
+                    "doc_category": "POLICY",
+                    "provenance_type": "POLICY_ORIGINAL",
+                    "trace_id": f"tr_{doc_id}",
+                }
+            ).encode()
+
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    b_raw = "第一章 多任务回退\n\n第一条 验证偏移量回退。\n".encode()
+    b_sha = hashlib.sha256(b_raw).hexdigest()
+    b_uri = await rt.storage.objects.put_object("kb-raw-docs", "raw/mt.md", b_raw)
+    from kanonrag.core.domain.models import DocumentRecord, EntityRecord, FactRecord
+
+    now = datetime.now(UTC)
+    async with rt.storage.relational.transaction() as tx:
+        for did in ("doc_mt_7", "doc_mt_8", "doc_mt_9"):
+            await tx.upsert_document(
+                DocumentRecord(
+                    doc_id=did,
+                    doc_title=did,
+                    masked_doc_title=did,
+                    doc_no=None,
+                    doc_category="POLICY",
+                    provenance_type="POLICY_ORIGINAL",
+                    visibility_tier="PUBLIC_FULL",
+                    org_code="ORG_A",
+                    acl_roles=["ROLE_ANALYST"],
+                    ocr_confidence=1.0,
+                    ingest_status="QUEUED",
+                    publish_date=date(2026, 1, 1),
+                    valid_from=date(2026, 1, 1),
+                    valid_to=None,
+                    content_uri=b_uri,
+                    content_sha256=b_sha,
+                    ingested_at=now,
+                    invalidated_at=None,
+                )
+            )
+
+    mt_msgs = [
+        _MDocMsg(7, "doc_mt_7", b_sha, b_uri),
+        _MDocMsg(8, "doc_mt_8", b_sha, b_uri),
+        _MDocMsg(9, "doc_mt_9", b_sha, b_uri),
+    ]
+
+    class _MultiDocConsumer:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self.pos = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+        async def getmany(self, **_kw: Any) -> dict[Any, list[_MDocMsg]]:
+            sl = [m for m in mt_msgs if m.offset >= self.pos]
+            if sl:
+                self.pos = sl[-1].offset + 1
+                return {doc_tp: sl}
+            return {}
+
+        async def commit(self, offsets: dict[Any, int]) -> None:
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 1:
+                raise CommitFailedError("simulated rebalance mid-batch")
+
+        def seek(self, tp: Any, off: int) -> None:
+            sought_list.append(off)
+            self.pos = off
+
+    monkeypatch.setattr("kanonrag.storage.kafka_s3.production_bus.AIOKafkaConsumer", _MultiDocConsumer)
+    kbus_mt = KafkaEventBus("localhost:9092", num_partitions=2)
+    rt.mod_1b._bus = kbus_mt
+    orig_proc = rt.mod_1b.process_task
+    fail_7_once = True
+
+    async def _fail_7(task: dict[str, Any]) -> str:
+        nonlocal fail_7_once
+        if fail_7_once and task["doc_id"] == "doc_mt_7":
+            fail_7_once = False
+            raise RuntimeError("crash on first task of 3-task batch")
+        return await orig_proc(task)
+
+    rt.mod_1b.process_task = _fail_7  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await rt.mod_1b.drain_queue_once(max_tasks=10)
+    # Final consumer seek position MUST be offset 7 (NOT overwritten by 8 or 9)!
+    assert sought_list[-1] == 7
+    res_all_3 = await rt.mod_1b.drain_queue_once(max_tasks=10)
+    assert [d for d, _ in res_all_3] == ["doc_mt_7", "doc_mt_8", "doc_mt_9"]
+
+    # 3. Kafka `bulk_cap` non-starvation + `offsets_for_times` `{tp1: None}` `seek_to_end`
+    tp0 = TopicPartition("kb.cdc.events.v1", 0)
+    tp1 = TopicPartition("kb.cdc.events.v1", 1)
+    ended_tps: list[Any] = []
+    begun_tps: list[Any] = []
+
+    class _BulkMsg:
+        def __init__(self, off: int, lsn: str) -> None:
+            self.offset = off
+            self.value = _json_rr.dumps(
+                CdcEventEnvelope(f"ev_{off}", "HEARTBEAT", "0", 1, "0/1", 1, lsn, False, 1000, {}).to_dict()
+            ).encode()
+
+    class _BulkCdcConsumer:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self._assigned = {tp0, tp1}
+            self.calls = 0
+            self.sought: dict[Any, int] = {}
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+        def subscribe(self, *a: Any, **kw: Any) -> None:
+            return None
+
+        def assign(self, parts: list[Any]) -> None:
+            self._assigned = set(parts)
+
+        def assignment(self) -> set[Any]:
+            return self._assigned
+
+        async def getmany(self, *a: Any, max_records: int = 100, **_kw: Any) -> dict[Any, list[_BulkMsg]]:
+            self.calls += 1
+            lsn = encode_lsn_hex(1, "0/20", 1)
+            if self.calls == 1:
+                # Fill `bulk_cap` completely from tp0 alone!
+                return {tp0: [_BulkMsg(i, lsn) for i in range(max_records)]}
+            if self.calls == 2:
+                return {tp1: [_BulkMsg(0, lsn)]}
+            return {}
+
+        async def offsets_for_times(self, ts_map: dict[Any, int]) -> dict[Any, Any]:
+            class _OT:
+                offset = 55
+
+            return {tp0: _OT(), tp1: None}
+
+        def seek(self, tp: Any, off: int) -> None:
+            self.sought[tp] = off
+
+        async def seek_to_end(self, tp: Any) -> None:
+            ended_tps.append(tp)
+
+        async def seek_to_beginning(self, tp: Any) -> None:
+            begun_tps.append(tp)
+
+    monkeypatch.setattr("kanonrag.storage.kafka_s3.production_bus.AIOKafkaConsumer", _BulkCdcConsumer)
+    kbus_bulk = KafkaEventBus("localhost:9092", num_partitions=2)
+    b_p0 = await kbus_bulk.poll_cdc_partition("cg-vector-v1", 0, max_records=10)
+    assert len(b_p0) == 10
+    # Because call 1 hit `bulk_cap` (80 records), tp1 was NOT falsely marked empty!
+    b_p1 = await kbus_bulk.poll_cdc_partition("cg-vector-v1", 1, max_records=10)
+    assert len(b_p1) == 1
+
+    await kbus_bulk.reset_consumer_group_to_lsn(
+        "cg-vector-catchup-idle", encode_lsn_hex(1, "0/30", 1), snapshot_epoch_ms=20000
+    )
+    assert ended_tps == [tp1]
+    assert begun_tps == []
+    await kbus_bulk.close_consumer_group("cg-vector-catchup-idle")
+    assert "cg-vector-catchup-idle" not in kbus_bulk._cdc_group_consumers
+
+    # 4. `PostgresLogicalSlotScanner` restores `safe_dispatched_lsn_hex` from `confirmed_flush_lsn` when idle on restart
+    class _IdleSlotConn:
+        def is_closed(self) -> bool:
+            return False
+
+        async def execute(self, sql: str, *args: Any) -> str:
+            return "OK"
+
+        async def fetchval(self, sql: str, *args: Any) -> Any:
+            if "pg_try_advisory_lock" in sql:
+                return True
+            return None
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            if "pg_logical_slot_peek_changes" in sql:
+                return []
+            if "confirmed_flush_lsn" in sql:
+                return [{"tli": 1, "lsn": "0/700"}]
+            return []
+
+    class _IdleSlotPool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _IdleSlotConn()
+
+    slot_sc = PostgresLogicalSlotScanner(_IdleSlotPool())  # type: ignore[arg-type]
+    await slot_sc.start_leader_session()
+    assert slot_sc.is_drained is False  # Not drained before first poll!
+    assert await slot_sc.poll_ordered_batch() == []
+    assert slot_sc.is_drained is True
+    assert slot_sc.safe_dispatched_lsn_hex == encode_lsn_hex(1, "0/700", 0)
+    await slot_sc.close()
+
+    # 5. Separate `GW-READ` `Neo4jGraphStore` (`rel_types=None`) & `BucketReconciler` (after `is_active=False`) sync custom relations!
+    from kanonrag.storage.neo4j.graph_store import Neo4jGraphStore
+    from kanonrag.synchronization.mod_2c_reconciler.reconciler import BucketReconciler
+
+    neo_queries: list[str] = []
+
+    class _NeoDataRes:
+        async def data(self) -> list[dict[str, Any]]:
+            return []
+
+        async def single(self) -> dict[str, Any]:
+            return {"ok": 1}
+
+    class _NeoDrvSep:
+        @asynccontextmanager
+        async def session(self, **_kw: Any):
+            class _S:
+                async def run(self, cyp: str, **_p: Any) -> _NeoDataRes:
+                    neo_queries.append(cyp)
+                    return _NeoDataRes()
+
+            yield _S()
+
+    sep_neo = Neo4jGraphStore(_NeoDrvSep())  # type: ignore[arg-type]
+    sep_bundle = create_standalone_storage_bundle()
+    sep_bundle.graph = sep_neo
+    sep_bundle.relational.ontology_rules["CONTROLS_LEGACY"] = OntologySchemaRule(  # type: ignore[attr-defined]
+        ontology_version="v1.2",
+        rel_type="CONTROLS_LEGACY",
+        allowed_subj_types=["Company"],
+        allowed_obj_types=["Company"],
+        exclusivity_policy="NONE",
+        ppr_edge_weight=1.0,
+        extract_json_schema={"type": "object"},
+        nli_hypothesis_tpl="{subj_name}->{obj_name}",
+        is_active=True,
+    )
+    async with sep_bundle.relational.transaction() as tx:
+        await tx.insert_entity_if_absent(
+            EntityRecord("ent_sep_1", "Company", "独立网关企业", [], "h1", b"c1", "91****", "正常", "VERIFIED", None, 1, "0/1", 1, now, now)
+        )
+    sep_rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"), storage=sep_bundle)
+    now_ms = int(time.time() * 1000)
+    await sep_rt.retrieval.traverse_subgraph(
+        ReadRequestContext("tr_sep", "/v1/query/subgraph:traverse", "u", "ORG_A", ["ROLE_ANALYST"], now_ms, now_ms + 3000),
+        {"start_entity_ids": ["ent_sep_1"], "max_hops": 1},
+    )
+    assert any("CONTROLS_LEGACY" in q for q in neo_queries)
+
+    # Disable `CONTROLS_LEGACY` (`is_active=False`) on a fresh Neo4jGraphStore in restarted Worker -> reconciler STILL includes `CONTROLS_LEGACY`!
+    sep_bundle.relational.ontology_rules["CONTROLS_LEGACY"].is_active = False  # type: ignore[attr-defined]
+    restarted_neo = Neo4jGraphStore(_NeoDrvSep())  # type: ignore[arg-type]
+    neo_queries.clear()
+    await sep_bundle.cache.register_partition_epoch("graph", 0)
+    await sep_bundle.cache.advance_watermark("graph", 0, 1, encode_lsn_hex(1, "0/10", 1), total_partitions=1)
+    sep_bundle.relational._flush_lsn_hex = encode_lsn_hex(1, "0/10", 1)  # type: ignore[attr-defined]
+    rec_sep = BucketReconciler(
+        KanonSettings(runtime_mode="standalone", sync_cdc_partitions=1),
+        sep_bundle.relational,
+        restarted_neo,
+        sep_bundle.cache,
+        sep_rt.mod_2a,
+        sep_rt.community_builder,
+    )
+    await rec_sep.reconcile_single_bucket("GRAPH_FACT", 0)
+    assert any("CONTROLS_LEGACY" in q for q in neo_queries)
+
+    # 6. `query_reference_facts_for_entities` blocks unauthorized `CROSS_ORG_CLUE` reference facts in both stores,
+    #    and `outbox` mode `iter_snapshot_batches_for_backfill` encodes `snap_hex` with `ver_seq = 0xFFFFF`!
+    clue_ref_fact = FactRecord(
+        fact_id="fct_clue_ref_rr",
+        subj_entity_id="ent_pol_a",
+        obj_entity_id="ent_pol_b",
+        rel_type="REFERS_TO",
+        rel_sub_type="",
+        external_biz_key="",
+        exclusivity_mode="NONE",
+        rel_props={"obj_doc_id": "doc_secret_clue", "obj_chunk_ids": ["chk_sec_1"]},
+        source_channel="DOC_EXTRACT",
+        authority_rank=80,
+        source_chunk_ids=["chk_src_1"],
+        verbatim_quote="依照《线索制度》执行",
+        table_cell_ref=None,
+        confidence=1.0,
+        report_publish_date=date(2026, 1, 1),
+        valid_from=date(2026, 1, 1),
+        valid_to=None,
+        is_masked=False,
+        effective_visibility_tier="CROSS_ORG_CLUE",
+        owner_org_codes=["ORG_A"],
+        effective_acl_roles=["ROLE_ANALYST"],
+        ver_tli=1,
+        ver_lsn="0/10",
+        ver_seq=1,
+        ingested_at=now,
+        invalidated_at=None,
+    )
+    sep_bundle.relational.facts["fct_clue_ref_rr"] = clue_ref_fact  # type: ignore[attr-defined]
+    assert (
+        await sep_bundle.relational.query_reference_facts_for_entities(
+            ["ent_pol_a"], SecurityFilterPredicate("ORG_B", frozenset({"ROLE_ANALYST"}))
+        )
+        == []
+    )
+    assert (
+        len(
+            await sep_bundle.relational.query_reference_facts_for_entities(
+                ["ent_pol_a"], SecurityFilterPredicate("ORG_A", frozenset({"ROLE_ANALYST"}))
+            )
+        )
+        == 1
+    )
+
+    class _OutboxSnapConn:
+        @asynccontextmanager
+        async def transaction(self, **_kw: Any):
+            yield
+
+        async def fetchval(self, sql: str, *args: Any) -> Any:
+            if "kb_outbox_events" in sql:
+                return 10
+            return 0
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            return []
+
+    class _OutboxSnapPool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _OutboxSnapConn()
+
+    pg_ob_snap = PostgresRelationalStore(_OutboxSnapPool(), [], cdc_mode="outbox")  # type: ignore[arg-type]
+    ob_batches = [b async for b in pg_ob_snap.iter_snapshot_batches_for_backfill(page_size=10)]
+    assert ob_batches[0][1] == encode_lsn_hex(1, 10, 0xFFFFF)
+
+

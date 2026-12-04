@@ -42,6 +42,11 @@ class Neo4jGraphStore:
         self._database = database
         self._known_rel_types: set[str] = set(ALL_ACTIVE_REL_TYPES)
 
+    def register_known_rel_types(self, rel_types: Any) -> None:
+        for r in rel_types:
+            if isinstance(r, str) and is_safe_rel_type(r):
+                self._known_rel_types.add(r)
+
     def _active_rel_union_pattern(self) -> str:
         ordered = list(ALL_ACTIVE_REL_TYPES)
         for r in sorted(self._known_rel_types):

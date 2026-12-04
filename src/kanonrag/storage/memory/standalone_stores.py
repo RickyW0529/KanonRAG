@@ -602,6 +602,9 @@ class InMemoryRelationalStore:
     async def list_active_ontology_rules(self) -> dict[str, OntologySchemaRule]:
         return {k: copy.deepcopy(v) for k, v in self.ontology_rules.items() if v.is_active}
 
+    async def list_all_ontology_rel_types(self) -> list[str]:
+        return sorted(self.ontology_rules.keys())
+
     async def list_stuck_queued_documents(
         self,
         older_than: datetime,
@@ -1065,7 +1068,7 @@ class InMemoryRelationalStore:
             and not f.is_masked
             and f.rel_type in ("SUPPLEMENTS", "REFERS_TO")
             and (f.subj_entity_id in eset or f.obj_entity_id in eset)
-            and predicate.allow_graph_or_fact(
+            and predicate.auth_fact_full_detail(
                 f.effective_visibility_tier, f.owner_org_codes, f.effective_acl_roles
             )
         ]
@@ -1929,6 +1932,13 @@ class InMemoryStateCache:
         async with self._lock:
             pending_map.pop(token_digest, None)
             self.consumed_override_tokens[token_digest] = now_sec + max(1, int(ttl_seconds))
+
+    async def release_override_token(self, token_digest: str, idempotency_key: str) -> None:
+        pending_map: dict[str, tuple[str, int]] = getattr(self, "_pending_override_tokens", {})
+        async with self._lock:
+            prev = pending_map.get(token_digest)
+            if prev is not None and prev[0] == idempotency_key:
+                pending_map.pop(token_digest, None)
 
     async def get_outbox_cursor(self) -> tuple[int, int]:
         return self.outbox_cursor

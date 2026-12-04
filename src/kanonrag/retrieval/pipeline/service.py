@@ -43,6 +43,7 @@ class OnlineRetrievalPipeline:
     ) -> None:
         self._settings = settings
         self._relational = relational
+        self._graph = graph
         self._cache = cache
         self._spi = spi_client
         self.mod_3a = Mod3AQueryPlanner(settings, relational, cache)
@@ -51,9 +52,22 @@ class OnlineRetrievalPipeline:
         self.masking = VisibilityMaskingGuard(relational)
         self.audit = AuditAndSessionPostProcessor(settings, relational, cache)
 
+    async def _sync_graph_known_rel_types(self, *, include_inactive: bool = False) -> None:
+        reg_fn = getattr(self._graph, "register_known_rel_types", None)
+        if not callable(reg_fn):
+            return
+        if include_inactive:
+            list_all_fn = getattr(self._relational, "list_all_ontology_rel_types", None)
+            if callable(list_all_fn):
+                reg_fn(await list_all_fn())
+                return
+        active_rules = await self._relational.list_active_ontology_rules()
+        reg_fn(active_rules.keys())
+
     async def retrieve_evidence(
         self, ctx: ReadRequestContext, payload: dict[str, Any]
     ) -> dict[str, Any]:
+        await self._sync_graph_known_rel_types()
         plan = await self.mod_3a.build_evidence_query_plan(ctx, payload)
         raw_bundle = await self.mod_3b.recall_all_channels(ctx, plan)
         ranked = await self.mod_3c.rank_recall_bundle(ctx, plan, raw_bundle)
@@ -162,6 +176,7 @@ class OnlineRetrievalPipeline:
     ) -> dict[str, Any]:
         check_remaining_budget_or_503(ctx, self._settings)
         await self._validate_rel_types_or_400(payload.get("rel_types"), ctx.trace_id)
+        await self._sync_graph_known_rel_types()
         await bind_watermarks_and_replica(
             ctx, payload.get("min_watermark_lsn"), self._relational, self._cache
         )
@@ -298,6 +313,7 @@ class OnlineRetrievalPipeline:
     ) -> dict[str, Any]:
         check_remaining_budget_or_503(ctx, self._settings)
         await self._validate_rel_types_or_400(payload.get("rel_types"), ctx.trace_id)
+        await self._sync_graph_known_rel_types(include_inactive=True)
         await bind_watermarks_and_replica(
             ctx, payload.get("min_watermark_lsn"), self._relational, self._cache
         )

@@ -69,6 +69,14 @@ def intervals_overlap(
     return max(a_from, b_from) < min(a_end, b_end)
 
 
+def _has_chunkless_baseline_support(cand: CandidateFactInput) -> bool:
+    """Return True when candidate carries chunk-independent baseline support (`STRUCTURED_SYNC` or chunkless review)."""
+    return cand.source_channel == "STRUCTURED_SYNC" or (
+        not cand.source_chunk_ids
+        and cand.source_channel in ("REVIEW_APPROVED", "MANUAL_REVIEW")
+    )
+
+
 def _merge_chunk_evidence_maps(
     existing_map: dict[str, dict[str, Any]] | None,
     cand: CandidateFactInput,
@@ -486,7 +494,7 @@ async def apply_bitemporal_facts_in_tx(
                 cand.valid_from,
             )
             if existing is None:
-                is_struct = cand.source_channel == "STRUCTURED_SYNC"
+                is_struct = _has_chunkless_baseline_support(cand)
                 eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
                     source_channel=cand.source_channel,
                     base_tier=cand.base_visibility_tier,
@@ -555,7 +563,7 @@ async def apply_bitemporal_facts_in_tx(
                         merged_cids = sorted(set(existing.source_chunk_ids) | set(cand.source_chunk_ids))
                         all_chks = await tx.get_chunks_by_ids(merged_cids)
                         eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
-                            source_channel="STRUCTURED_SYNC" if has_struct else existing.source_channel,
+                            source_channel=existing.source_channel,
                             base_tier=eb_tier,
                             base_orgs=eb_orgs,
                             base_roles=eb_roles,
@@ -566,7 +574,7 @@ async def apply_bitemporal_facts_in_tx(
                             tx, subj_ent, obj_ent, (eff_tier, eff_orgs, eff_roles)
                         )
                         existing.has_structured_support = has_struct
-                        if has_struct:
+                        if existing.source_channel == "STRUCTURED_SYNC":
                             existing.source_channel = "STRUCTURED_SYNC"
                         existing.source_chunk_ids = merged_cids
                         existing.chunk_evidence_map = _merge_chunk_evidence_maps(
@@ -630,7 +638,7 @@ async def apply_bitemporal_facts_in_tx(
                     )
                     merged_cids = sorted(set(existing.source_chunk_ids) | set(cand.source_chunk_ids))
                     all_chks = await tx.get_chunks_by_ids(merged_cids)
-                    cand_is_struct = cand.source_channel == "STRUCTURED_SYNC"
+                    cand_is_struct = _has_chunkless_baseline_support(cand)
                     prev_is_struct = (
                         existing.has_structured_support
                         or existing.source_channel == "STRUCTURED_SYNC"
@@ -656,7 +664,14 @@ async def apply_bitemporal_facts_in_tx(
                         b_tier = None
                         b_orgs = []
                         b_roles = []
-                    eff_channel = "STRUCTURED_SYNC" if has_struct else cand.source_channel
+                    eff_channel = (
+                        "STRUCTURED_SYNC"
+                        if (
+                            cand.source_channel == "STRUCTURED_SYNC"
+                            or existing.source_channel == "STRUCTURED_SYNC"
+                        )
+                        else (existing.source_channel if prev_is_struct and not cand_is_struct else cand.source_channel)
+                    )
                     eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
                         source_channel=eff_channel,
                         base_tier=b_tier if b_tier is not None else cand.base_visibility_tier,
@@ -806,7 +821,8 @@ async def apply_bitemporal_facts_in_tx(
             )
             existing_ex.has_structured_support = has_struct_ex
             if has_struct_ex:
-                existing_ex.source_channel = "STRUCTURED_SYNC"
+                if existing_ex.source_channel == "STRUCTURED_SYNC":
+                    existing_ex.source_channel = "STRUCTURED_SYNC"
                 if not existing_ex.base_visibility_tier:
                     existing_ex.base_visibility_tier = existing_ex.effective_visibility_tier
                     existing_ex.base_owner_org_codes = list(existing_ex.owner_org_codes)
@@ -968,7 +984,7 @@ async def apply_bitemporal_facts_in_tx(
             | (set(prev_same.source_chunk_ids) if prev_same else set())
         )
         all_chks = await tx.get_chunks_by_ids(merged_cids)
-        cand_is_struct = cand.source_channel == "STRUCTURED_SYNC"
+        cand_is_struct = _has_chunkless_baseline_support(cand)
         prev_is_struct = bool(
             prev_same
             and (
@@ -997,7 +1013,18 @@ async def apply_bitemporal_facts_in_tx(
             b_tier_n = None
             b_orgs_n = []
             b_roles_n = []
-        eff_channel_n = "STRUCTURED_SYNC" if has_struct else cand.source_channel
+        eff_channel_n = (
+            "STRUCTURED_SYNC"
+            if (
+                cand.source_channel == "STRUCTURED_SYNC"
+                or (prev_same is not None and prev_same.source_channel == "STRUCTURED_SYNC")
+            )
+            else (
+                prev_same.source_channel
+                if (prev_is_struct and not cand_is_struct and prev_same is not None)
+                else cand.source_channel
+            )
+        )
         eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
             source_channel=eff_channel_n,
             base_tier=b_tier_n if b_tier_n is not None else cand.base_visibility_tier,

@@ -362,6 +362,11 @@ class BucketReconciler:
     ) -> dict[str, Any]:
         """Reconcile bucket `bucket_id` for `loop_kind` in {'GRAPH_FACT', 'VEC_CHUNK', 'VEC_ENTITY', 'VEC_FACT'}."""
         model_id = self._settings.active_embedding_model_id
+        if loop_kind == "GRAPH_FACT":
+            reg_fn = getattr(self._graph, "register_known_rel_types", None)
+            list_all_fn = getattr(self._relational, "list_all_ontology_rel_types", None)
+            if callable(reg_fn) and callable(list_all_fn):
+                reg_fn(await list_all_fn())
 
         async def _scan_pair(safe_g: str, safe_d: str) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]]]:
             if loop_kind == "GRAPH_FACT":

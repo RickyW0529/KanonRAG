@@ -331,8 +331,8 @@ class VectorModelSwitcher:
         self._transition(ModelSwitchStage.DELTA_CATCHUP)
         was_registered = new_model_id in self._vec_consumer.write_model_ids
         self._vec_consumer.register_write_model(new_model_id)
+        catchup_group = f"cg-vector-catchup-{new_model_id}"
         try:
-            catchup_group = f"cg-vector-catchup-{new_model_id}"
             reset_sig = inspect.signature(self._bus.reset_consumer_group_to_lsn)
             if "snapshot_epoch_ms" in reset_sig.parameters:
                 await self._bus.reset_consumer_group_to_lsn(
@@ -377,6 +377,10 @@ class VectorModelSwitcher:
             if not was_registered:
                 self._vec_consumer.unregister_write_model(new_model_id)
             raise
+        finally:
+            close_cg = getattr(self._bus, "close_consumer_group", None)
+            if callable(close_cg):
+                await close_cg(catchup_group)
 
         # Stage 5: ACTIVE_SERVING
         self._transition(ModelSwitchStage.ACTIVE_SERVING)

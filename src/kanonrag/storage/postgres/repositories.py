@@ -1181,6 +1181,27 @@ class PostgresRelationalStore:
         self._ontology_cache = (now_mono + 60.0, copy.deepcopy(out))
         return out
 
+    async def list_all_ontology_rel_types(self) -> list[str]:
+        all_cache: tuple[float, list[str]] | None = getattr(self, "_all_ontology_rels_cache", None)
+        now_mono = time.monotonic()
+        if all_cache is not None and now_mono < all_cache[0]:
+            return list(all_cache[1])
+        try:
+            async with self._read_pool().acquire() as conn:
+                rows = await conn.fetch("SELECT DISTINCT rel_type FROM kb_ontology_schemas")
+            rels = sorted(
+                {
+                    str(r["rel_type"])
+                    for r in rows
+                    if isinstance(r.get("rel_type"), str) and str(r["rel_type"])
+                }
+            )
+        except Exception:
+            active = await self.list_active_ontology_rules()
+            rels = sorted(active.keys())
+        self._all_ontology_rels_cache = (now_mono + 60.0, list(rels))
+        return rels
+
     async def list_stuck_queued_documents(
         self,
         older_than: datetime,
@@ -1912,8 +1933,8 @@ class PostgresRelationalStore:
                 WHERE valid_to IS NULL AND is_masked = FALSE
                   AND rel_type IN ('SUPPLEMENTS', 'REFERS_TO')
                   AND (subj_entity_id = ANY($1::varchar[]) OR obj_entity_id = ANY($1::varchar[]))
-                  AND (effective_visibility_tier IN ('PUBLIC_FULL', 'CROSS_ORG_CLUE')
-                       OR (effective_visibility_tier = 'STRICT_ISOLATED'
+                  AND (effective_visibility_tier = 'PUBLIC_FULL'
+                       OR (effective_visibility_tier IN ('CROSS_ORG_CLUE', 'STRICT_ISOLATED')
                            AND $2 = ANY(owner_org_codes)
                            AND effective_acl_roles && $3::text[]))
                 """,
@@ -2195,7 +2216,7 @@ class PostgresRelationalStore:
                     snap_hex = (
                         ZERO_LSN_HEX
                         if scn <= 0
-                        else encode_lsn_hex(1, int_to_pg_lsn(scn), 0)
+                        else encode_lsn_hex(1, int_to_pg_lsn(scn), 0xFFFFF)
                     )
                 else:
                     row = await conn.fetchrow(
@@ -2226,7 +2247,7 @@ class PostgresRelationalStore:
                     snap_hex = (
                         ZERO_LSN_HEX
                         if scn <= 0
-                        else encode_lsn_hex(1, int_to_pg_lsn(scn), 0)
+                        else encode_lsn_hex(1, int_to_pg_lsn(scn), 0xFFFFF)
                     )
                 else:
                     row = await conn.fetchrow(
@@ -2332,11 +2353,19 @@ class PostgresRelationalStore:
                         ep_map = {str(er["entity_id"]): _row_to_entity(er) for er in ep_rows}
                     pol_doc_ids = sorted(
                         {
-                            a.removeprefix("DOC_ID:")
-                            for e in ep_map.values()
-                            if e.entity_type in ("PolicyDoc", "Clause")
-                            for a in e.normalized_aliases
-                            if a.startswith("DOC_ID:") and a.removeprefix("DOC_ID:")
+                            *(
+                                a.removeprefix("DOC_ID:")
+                                for e in ep_map.values()
+                                if e.entity_type in ("PolicyDoc", "Clause")
+                                for a in e.normalized_aliases
+                                if a.startswith("DOC_ID:") and a.removeprefix("DOC_ID:")
+                            ),
+                            *(
+                                dv
+                                for f in facts_page
+                                for dk in ("subj_doc_id", "obj_doc_id")
+                                if isinstance((dv := (f.rel_props or {}).get(dk)), str) and dv
+                            ),
                         }
                     )
                     pol_docs_map: dict[str, DocumentRecord] = {}

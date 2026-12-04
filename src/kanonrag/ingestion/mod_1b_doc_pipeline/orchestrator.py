@@ -402,10 +402,14 @@ class Mod1BDocumentOrchestrator:
                 status = await self.process_task(t)
             except Exception:
                 if callable(nack_fn):
-                    for rem in tasks[idx:]:
+                    for rem in reversed(tasks[idx:]):
                         await nack_fn(rem)
                 raise
             if callable(ack_fn):
-                await ack_fn(t)
+                try:
+                    await ack_fn(t)
+                except Exception as ack_exc:
+                    if ack_exc.__class__.__name__ not in ("CommitFailedError", "IllegalStateError"):
+                        raise
             results.append((t["doc_id"], status))
         return results
