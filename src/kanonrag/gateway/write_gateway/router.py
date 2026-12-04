@@ -17,6 +17,7 @@ from kanonrag.gateway.write_gateway.schemas import (
     EdgesMaskRequest,
     EntitiesMergeRequest,
     FactsBatchRequest,
+    ReviewDecisionRequest,
     VersionsSupersedeRequest,
 )
 
@@ -129,6 +130,25 @@ def create_write_gateway_router() -> APIRouter:
         try:
             validated = _validate_write_model(EntitiesMergeRequest, raw_body, ctx.trace_id)
             status_code, resp = await rt.mod_1a.merge_or_split_entities(
+                ctx, validated.model_dump()
+            )
+            if rt.auto_sync_in_standalone:
+                await rt.sync_once()
+            log_desensitized_access(request, status_code)
+            return JSONResponse(
+                status_code=status_code, content=resp, headers={"X-Trace-Id": ctx.trace_id}
+            )
+        finally:
+            rt.rate_limiter.release(*ticket)
+
+    @router.post("/v1/governance/reviews:decide")
+    async def governance_decide_review(request: Request) -> JSONResponse:
+        rt = request.app.state.kanon_runtime
+        ctx, raw_body, ticket = await prepare_gateway_request(request, rt.settings, rt.rate_limiter)
+        assert isinstance(ctx, WriteRequestContext)
+        try:
+            validated = _validate_write_model(ReviewDecisionRequest, raw_body, ctx.trace_id)
+            status_code, resp = await rt.mod_1a.decide_review_ticket(
                 ctx, validated.model_dump()
             )
             if rt.auto_sync_in_standalone:

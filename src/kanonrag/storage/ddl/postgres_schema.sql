@@ -482,7 +482,14 @@ CREATE INDEX IF NOT EXISTS idx_kb_audit_caller_time ON kb_query_audit_log (calle
 CREATE INDEX IF NOT EXISTS idx_kb_audit_org_time    ON kb_query_audit_log (org_code, created_at DESC);
 
 -- Table 14: kb_outbox_events
-CREATE SEQUENCE IF NOT EXISTS seq_kb_outbox_scn AS BIGINT START WITH 1 INCREMENT BY 1 CACHE 64;
+CREATE SEQUENCE IF NOT EXISTS seq_kb_outbox_scn AS BIGINT START WITH 1 INCREMENT BY 1 CACHE 1;
+
+CREATE TABLE IF NOT EXISTS kb_outbox_consumer_cursor (
+    cursor_name         VARCHAR(32)     NOT NULL PRIMARY KEY,
+    last_scn            BIGINT          NOT NULL DEFAULT 0,
+    last_seq            INT             NOT NULL DEFAULT 0,
+    updated_at          TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
 
 CREATE TABLE IF NOT EXISTS kb_outbox_events (
     created_date        DATE            NOT NULL,

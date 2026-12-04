@@ -24,21 +24,50 @@ class SlidingWindowCircuitBreaker:
         self._settings = settings
         self._relational = relational
         self._cache = cache
-        self._local_consumed_tokens: dict[str, int] = {}
+        # digest -> (status: "pending" | "committed", idempotency_key, exp_epoch_sec)
+        self._local_consumed_tokens: dict[str, tuple[str, str, int]] = {}
 
     def recent_minute_keys(self, now: datetime | None = None) -> list[str]:
         anchor = now or datetime.now(UTC)
         win = self._settings.write_breaker_window_minutes
         return [(anchor - timedelta(minutes=i)).strftime("%Y%m%d%H%M") for i in range(win)]
 
-    async def _try_consume_token_once(self, token: str, now_sec: int) -> bool:
-        expired = [k for k, exp in self._local_consumed_tokens.items() if exp < now_sec]
+    def _evict_expired_local(self, now_sec: int) -> None:
+        expired = [k for k, (_, _, exp) in self._local_consumed_tokens.items() if exp < now_sec]
         for k in expired:
             self._local_consumed_tokens.pop(k, None)
-        parts = token.strip().split(".")
-        exp_sec = int(parts[2])
+
+    @staticmethod
+    def _token_digest_and_ttl(token: str, now_sec: int) -> tuple[str, int, int]:
+        clean = token.strip()
+        exp_sec = int(clean.split(".")[2])
         ttl = max(1, exp_sec - now_sec + 60)
-        digest = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+        return digest, ttl, exp_sec + 60
+
+    async def _try_reserve_or_consume_token(
+        self, token: str, now_sec: int, idempotency_key: str
+    ) -> bool:
+        self._evict_expired_local(now_sec)
+        digest, ttl, exp_bound = self._token_digest_and_ttl(token, now_sec)
+
+        if idempotency_key:
+            reserve_fn = getattr(self._cache, "reserve_override_token", None)
+            if callable(reserve_fn):
+                ok = await reserve_fn(digest, idempotency_key, ttl)
+                if not ok:
+                    return False
+                self._local_consumed_tokens[digest] = ("pending", idempotency_key, exp_bound)
+                return True
+            prev = self._local_consumed_tokens.get(digest)
+            if prev is not None:
+                prev_state, prev_idem, _ = prev
+                if prev_state == "committed" or prev_idem != idempotency_key:
+                    return False
+            self._local_consumed_tokens[digest] = ("pending", idempotency_key, exp_bound)
+            return True
+
+        # Direct call without idempotency_key: consume immediately
         consume_fn = getattr(self._cache, "consume_override_token_once", None)
         if callable(consume_fn):
             ok = await consume_fn(digest, ttl)
@@ -46,8 +75,39 @@ class SlidingWindowCircuitBreaker:
                 return False
         elif digest in self._local_consumed_tokens:
             return False
-        self._local_consumed_tokens[digest] = exp_sec + 60
+        self._local_consumed_tokens[digest] = ("committed", "", exp_bound)
         return True
+
+    async def finalize_override_token(
+        self,
+        override_token: str | None,
+        *,
+        batch_source: str,
+        request_sha256: str,
+        idempotency_key: str = "",
+        now: datetime | None = None,
+    ) -> None:
+        """Finalize single-use override token consumption ONLY after `TX-MAIN` commits (#22 / P2-2)."""
+        if not override_token:
+            return
+        now_sec = int(now.timestamp()) if now is not None else int(time.time())
+        if not verify_governance_override_token(
+            override_token,
+            batch_source=batch_source,
+            secret=self._settings.governance_override_secret,
+            request_sha256=request_sha256,
+            now_sec=now_sec,
+        ):
+            return
+        digest, ttl, exp_bound = self._token_digest_and_ttl(override_token, now_sec)
+        finalize_fn = getattr(self._cache, "finalize_override_token", None)
+        if callable(finalize_fn):
+            await finalize_fn(digest, ttl)
+        else:
+            consume_fn = getattr(self._cache, "consume_override_token_once", None)
+            if callable(consume_fn):
+                await consume_fn(digest, ttl)
+        self._local_consumed_tokens[digest] = ("committed", idempotency_key, exp_bound)
 
     async def check_before_commit(
         self,
@@ -57,6 +117,7 @@ class SlidingWindowCircuitBreaker:
         now: datetime | None = None,
         *,
         request_sha256: str = "",
+        idempotency_key: str = "",
     ) -> None:
         if estimated_delta_edges <= 0:
             return
@@ -69,7 +130,7 @@ class SlidingWindowCircuitBreaker:
             now_sec=now_sec,
         ):
             assert override_token is not None
-            if await self._try_consume_token_once(override_token, now_sec):
+            if await self._try_reserve_or_consume_token(override_token, now_sec, idempotency_key):
                 return
 
         active_total = await self._relational.count_active_facts()

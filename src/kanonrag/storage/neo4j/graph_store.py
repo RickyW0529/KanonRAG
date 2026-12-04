@@ -11,28 +11,43 @@ from neo4j import AsyncDriver, AsyncGraphDatabase
 
 from kanonrag.core.codecs.ids import compute_bucket_id
 from kanonrag.core.codecs.lsn import ZERO_LSN_HEX, decode_lsn_hex
-from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES
+from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES, is_safe_rel_type
 from kanonrag.core.domain.models import SecurityFilterPredicate
 from kanonrag.storage.ports.interfaces import GraphEdgeView
 
 _REL_UNION_PATTERN = "|".join(ALL_ACTIVE_REL_TYPES)
 
 
-def _validate_rel_types(rel_types: list[str] | None) -> list[str]:
+def _validate_rel_types(
+    rel_types: list[str] | None, known_rel_types: set[str] | None = None
+) -> list[str]:
     if not rel_types:
-        return list(ALL_ACTIVE_REL_TYPES)
-    valid = [r for r in rel_types if r in ALL_ACTIVE_REL_TYPES]
+        base = list(ALL_ACTIVE_REL_TYPES)
+        if known_rel_types:
+            for r in sorted(known_rel_types):
+                if r not in base and is_safe_rel_type(r):
+                    base.append(r)
+        return base
+    valid = [r for r in rel_types if is_safe_rel_type(r)]
     if not valid or len(valid) != len(rel_types):
         raise ValueError(f"Disallowed relation type in {rel_types!r}")
     return valid
 
 
 class Neo4jGraphStore:
-    """Production Neo4j 5.x driver maintaining 8 active native edge types + `:HIST_REL` archive layer."""
+    """Production Neo4j 5.x driver maintaining active native edge types + `:HIST_REL` archive layer."""
 
     def __init__(self, driver: AsyncDriver, database: str = "neo4j") -> None:
         self._driver = driver
         self._database = database
+        self._known_rel_types: set[str] = set(ALL_ACTIVE_REL_TYPES)
+
+    def _active_rel_union_pattern(self) -> str:
+        ordered = list(ALL_ACTIVE_REL_TYPES)
+        for r in sorted(self._known_rel_types):
+            if r not in ordered and is_safe_rel_type(r):
+                ordered.append(r)
+        return "|".join(ordered)
 
     @classmethod
     def from_credentials(
@@ -100,7 +115,8 @@ class Neo4jGraphStore:
     async def apply_fact_upsert(
         self, payload: dict[str, Any], lsn_hex: str, force_overwrite: bool = False
     ) -> bool:
-        rel_type = _validate_rel_types([payload["rel_type"]])[0]
+        rel_type = _validate_rel_types([payload["rel_type"]], self._known_rel_types)[0]
+        self._known_rel_types.add(rel_type)
         comp = decode_lsn_hex(lsn_hex)
         fact_id = payload["fact_id"]
         bucket_id = payload.get("bucket_id", compute_bucket_id(fact_id))
@@ -175,9 +191,10 @@ class Neo4jGraphStore:
 
         # Wildcard / phantom active edge cleanup when primary record does not exist (MOD-2C repair)
         if payload.get("rel_type") == "*" or "subj_entity_id" not in payload:
-            purge_cypher = """
-            OPTIONAL MATCH ()-[r_act {fact_id: $fact_id}]->() WHERE type(r_act) <> 'HIST_REL'
-            OPTIONAL MATCH ()-[r_hist:HIST_REL {fact_id: $fact_id}]->()
+            rel_union = self._active_rel_union_pattern()
+            purge_cypher = f"""
+            OPTIONAL MATCH ()-[r_act:{rel_union} {{fact_id: $fact_id}}]->()
+            OPTIONAL MATCH ()-[r_hist:HIST_REL {{fact_id: $fact_id}}]->()
             WITH r_act, r_hist,
                  CASE
                    WHEN r_act IS NOT NULL AND r_hist IS NOT NULL THEN
@@ -205,7 +222,8 @@ class Neo4jGraphStore:
                 rec = await res.single()
                 return rec is not None
 
-        rel_type = _validate_rel_types([payload["rel_type"]])[0]
+        rel_type = _validate_rel_types([payload["rel_type"]], self._known_rel_types)[0]
+        self._known_rel_types.add(rel_type)
         cypher = f"""
         MERGE (subj:Entity {{entity_id: $subj_entity_id}})
           ON CREATE SET subj.lsn_hex = $zero_lsn, subj.entity_status = 'PROVISIONAL'
@@ -278,12 +296,13 @@ class Neo4jGraphStore:
     async def get_active_degrees(self, entity_ids: list[str]) -> dict[str, int]:
         if not entity_ids:
             return {}
+        rel_union = self._active_rel_union_pattern()
         cypher = f"""
         UNWIND $seed_ids AS sid
         OPTIONAL MATCH (n:Entity {{entity_id: sid}})
         RETURN sid AS entity_id,
                CASE WHEN n IS NULL THEN 0
-                    ELSE COUNT {{ (n)-[:{_REL_UNION_PATTERN}]-() }}
+                    ELSE COUNT {{ (n)-[:{rel_union}]-() }}
                END AS active_degree
         """
         async with self._driver.session(database=self._database) as session:
@@ -326,7 +345,7 @@ class Neo4jGraphStore:
         supernode_degree_threshold: int = 2000,
         max_edges: int = 300,
     ) -> tuple[list[GraphEdgeView], set[str]]:
-        rels = _validate_rel_types(rel_types)
+        rels = _validate_rel_types(rel_types, self._known_rel_types)
         rel_pat = "|".join(rels)
         frontier = set(start_entity_ids)
         visited = set(start_entity_ids)
@@ -426,9 +445,10 @@ class Neo4jGraphStore:
     ) -> tuple[list[GraphEdgeView], set[str]]:
         if not peer_entity_ids or not hub_entity_ids:
             return [], set()
-        rels = _validate_rel_types(rel_types)
+        rels = _validate_rel_types(rel_types, self._known_rel_types)
         rel_pat = "|".join(rels)
         two_hop_union = ""
+        rel_union = self._active_rel_union_pattern()
         if max_hops >= 2:
             two_hop_union = f"""
           UNION ALL
@@ -437,7 +457,7 @@ class Neo4jGraphStore:
             AND hub.entity_id IN $hub_ids
             AND mid.entity_id <> peer.entity_id
             AND mid.entity_id <> hub.entity_id
-            AND COUNT {{ (mid)-[:{_REL_UNION_PATTERN}]-() }} < $deg_cap
+            AND COUNT {{ (mid)-[:{rel_union}]-() }} < $deg_cap
             AND (ra.effective_visibility_tier IN ['PUBLIC_FULL', 'CROSS_ORG_CLUE']
                  OR (ra.effective_visibility_tier = 'STRICT_ISOLATED'
                      AND $caller_org IN ra.owner_org_codes
@@ -507,7 +527,7 @@ class Neo4jGraphStore:
         predicate: SecurityFilterPredicate,
         limit: int = 50,
     ) -> list[GraphEdgeView]:
-        rels = _validate_rel_types(rel_types)
+        rels = _validate_rel_types(rel_types, self._known_rel_types)
         rel_pat = "|".join(rels)
         cypher = f"""
         MATCH (hub:Entity {{entity_id: $hub_id}})-[r:{rel_pat}]-(other:Entity)
@@ -551,7 +571,7 @@ class Neo4jGraphStore:
         rel_types: list[str] | None,
         predicate: SecurityFilterPredicate,
     ) -> list[str]:
-        rels = _validate_rel_types(rel_types)
+        rels = _validate_rel_types(rel_types, self._known_rel_types)
         rel_pat = "|".join(rels)
         cypher = f"""
         CALL {{
@@ -591,8 +611,9 @@ class Neo4jGraphStore:
     async def scan_active_edge_bucket_fingerprints(
         self, bucket_id: int, safe_lsn_hex: str
     ) -> dict[str, tuple[str, str]]:
+        rel_union = self._active_rel_union_pattern()
         cypher = f"""
-        MATCH (s:Entity)-[r:{_REL_UNION_PATTERN}]->(o:Entity)
+        MATCH (s:Entity)-[r:{rel_union}]->(o:Entity)
         WHERE r.bucket_id = $bucket_id AND r.lsn_hex <= $safe_lsn
         RETURN r.fact_id AS fact_id,
                s.entity_id AS subj_id,

@@ -12,7 +12,7 @@
 | `X-Org-Code` | 全部接口 | 是 | `^[A-Za-z0-9_-]{2,32}$`，标识调用方归属机构编码，缺失返回 `401` |
 | `X-Access-Roles` | 全部接口 | 是 | 逗号分隔角色列表（单角色 `^[A-Za-z0-9_:-]{2,64}$`），为空返回 `401` |
 | `X-Request-Deadline-Ms` | 全部接口 | 条件 | Unix 毫秒时间戳；未传时只读接口按 `recv_ms + 2000`、写入接口按 `recv_ms + 10000` 计算；入口剩余 `< 150ms` 直接返回 `503` |
-| `Idempotency-Key` | 5 个写入治理接口 | 是 | `^[A-Za-z0-9_.:-]{8,128}$`，缺失或越界返回 `400` |
+| `Idempotency-Key` | 6 个写入治理接口 | 是 | `^[A-Za-z0-9_.:-]{8,128}$`，缺失或越界返回 `400` |
 | `X-Trace-Id` | 全部接口 | 否 | `^[A-Za-z0-9_-]{16,64}$`，未传时服务端按 `"trc_" + uuid7_hex` 生成并回写响应头 |
 | `X-Governance-Override-Token` | `facts:batch` | 否 | 治理管理员签发的 `gov2` HMAC 临时放行令牌（绑定 `batch_source`、过期时间戳、规范化请求 `request_sha256` 与一次性 `nonce`），用于核查确认后单次跳过本批滑动窗比例熔断 |
 
@@ -107,6 +107,11 @@
 实体归并与可逆拆分。
 - **请求字段**：`action_type`（`MERGE` 或 `SPLIT`）、`source_entity_id`、`target_entity_id`（`MERGE` 必填）、`parent_merge_id`（`SPLIT` 必填）、`operator_id`、`reason`。
 - **响应字段**：`trace_id`、`lineage_id`、`commit_lsn`、`affected_fact_count`、`compressed_redirect_count`。
+
+### 4.6 `POST /v1/governance/reviews:decide`
+待复核事实工单审批与修正（`APPROVED` / `MODIFIED` / `REJECTED`）。
+- **请求字段**：`review_id`、`decision`（`APPROVED`、`MODIFIED` 或 `REJECTED`）、`modified_candidate`（`MODIFIED` 选填，必须为非空 JSON 对象）、`reviewer_id`、`review_note`。
+- **响应字段**：`trace_id`、`review_id`、`review_status`、`commit_lsn`。
 
 ---
 

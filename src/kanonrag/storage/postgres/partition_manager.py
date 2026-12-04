@@ -83,47 +83,52 @@ class PostgresPartitionManager:
                 f"PARTITION OF kb_graph_embeddings FOR VALUES IN ('{escaped_model}');"
             )
             if build_indexes:
-                await self.build_vector_partition_indexes(model_id)
+                await self._build_indexes_on_conn(conn, model_id)
         return chunk_part, graph_part
 
-    async def build_vector_partition_indexes(self, model_id: str) -> None:
+    @staticmethod
+    async def _build_indexes_on_conn(conn: asyncpg.Connection, model_id: str) -> None:
         sfx = sanitize_model_partition_suffix(model_id)
         chunk_part = f"kb_chunk_embeddings_{sfx}"
         graph_part = f"kb_graph_embeddings_{sfx}"
+        await conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_chunk_emb_{sfx}_hnsw_active "
+            f"ON {chunk_part} USING hnsw (embedding vector_cosine_ops) "
+            f"WITH (m = 16, ef_construction = 128) WHERE is_active = TRUE;"
+        )
+        await conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_chunk_emb_{sfx}_narrow_filter "
+            f"ON {chunk_part} (org_code, doc_category, visibility_tier) WHERE is_active = TRUE;"
+        )
+        await conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_chunk_emb_{sfx}_vis_cat "
+            f"ON {chunk_part} (visibility_tier, doc_category) WHERE is_active = TRUE;"
+        )
+        await conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_chunk_emb_{sfx}_bucket256 "
+            f"ON {chunk_part} ((get_byte(decode(md5(chunk_id), 'hex'), 0))) WHERE is_active = TRUE;"
+        )
+        await conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_graph_emb_{sfx}_entity_hnsw "
+            f"ON {graph_part} USING hnsw (embedding vector_cosine_ops) "
+            f"WITH (m = 16, ef_construction = 128) WHERE target_type = 'ENTITY' AND is_active = TRUE;"
+        )
+        await conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_graph_emb_{sfx}_fact_hnsw "
+            f"ON {graph_part} USING hnsw (embedding vector_cosine_ops) "
+            f"WITH (m = 16, ef_construction = 128) WHERE target_type = 'FACT' AND is_active = TRUE;"
+        )
+        await conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_graph_emb_{sfx}_bucket256 "
+            f"ON {graph_part} (target_type, (get_byte(decode(md5(target_id), 'hex'), 0))) WHERE is_active = TRUE;"
+        )
+        await conn.execute(f"ANALYZE {chunk_part};")
+        await conn.execute(f"ANALYZE {graph_part};")
+
+    async def build_vector_partition_indexes(self, model_id: str) -> None:
+        sanitize_model_partition_suffix(model_id)
         async with self._pool.acquire() as conn:
-            await conn.execute(
-                f"CREATE INDEX IF NOT EXISTS idx_chunk_emb_{sfx}_hnsw_active "
-                f"ON {chunk_part} USING hnsw (embedding vector_cosine_ops) "
-                f"WITH (m = 16, ef_construction = 128) WHERE is_active = TRUE;"
-            )
-            await conn.execute(
-                f"CREATE INDEX IF NOT EXISTS idx_chunk_emb_{sfx}_narrow_filter "
-                f"ON {chunk_part} (org_code, doc_category, visibility_tier) WHERE is_active = TRUE;"
-            )
-            await conn.execute(
-                f"CREATE INDEX IF NOT EXISTS idx_chunk_emb_{sfx}_vis_cat "
-                f"ON {chunk_part} (visibility_tier, doc_category) WHERE is_active = TRUE;"
-            )
-            await conn.execute(
-                f"CREATE INDEX IF NOT EXISTS idx_chunk_emb_{sfx}_bucket256 "
-                f"ON {chunk_part} ((get_byte(decode(md5(chunk_id), 'hex'), 0))) WHERE is_active = TRUE;"
-            )
-            await conn.execute(
-                f"CREATE INDEX IF NOT EXISTS idx_graph_emb_{sfx}_entity_hnsw "
-                f"ON {graph_part} USING hnsw (embedding vector_cosine_ops) "
-                f"WITH (m = 16, ef_construction = 128) WHERE target_type = 'ENTITY' AND is_active = TRUE;"
-            )
-            await conn.execute(
-                f"CREATE INDEX IF NOT EXISTS idx_graph_emb_{sfx}_fact_hnsw "
-                f"ON {graph_part} USING hnsw (embedding vector_cosine_ops) "
-                f"WITH (m = 16, ef_construction = 128) WHERE target_type = 'FACT' AND is_active = TRUE;"
-            )
-            await conn.execute(
-                f"CREATE INDEX IF NOT EXISTS idx_graph_emb_{sfx}_bucket256 "
-                f"ON {graph_part} (target_type, (get_byte(decode(md5(target_id), 'hex'), 0))) WHERE is_active = TRUE;"
-            )
-            await conn.execute(f"ANALYZE {chunk_part};")
-            await conn.execute(f"ANALYZE {graph_part};")
+            await self._build_indexes_on_conn(conn, model_id)
 
     async def drop_expired_daily_partitions(
         self,
@@ -203,10 +208,10 @@ class PostgresPartitionManager:
 
     async def detach_and_drop_vector_model_partitions(self, model_id: str) -> None:
         sfx = sanitize_model_partition_suffix(model_id)
-        for parent, part in (
-            ("kb_chunk_embeddings", f"kb_chunk_embeddings_{sfx}"),
-            ("kb_graph_embeddings", f"kb_graph_embeddings_{sfx}"),
-        ):
-            async with self._pool.acquire() as conn:
+        async with self._pool.acquire() as conn:
+            for parent, part in (
+                ("kb_chunk_embeddings", f"kb_chunk_embeddings_{sfx}"),
+                ("kb_graph_embeddings", f"kb_graph_embeddings_{sfx}"),
+            ):
                 await conn.execute(f"ALTER TABLE {parent} DETACH PARTITION {part} CONCURRENTLY;")
                 await conn.execute(f"DROP TABLE IF EXISTS {part};")

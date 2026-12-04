@@ -314,6 +314,10 @@ class KanonRuntime:
 
         while stop_event is None or not stop_event.is_set():
             try:
+                scanner = getattr(self.mod_2a, "_outbox_scanner", None)
+                start_leader = getattr(scanner, "start_leader_session", None)
+                if callable(start_leader):
+                    await start_leader()
                 now_ms = int(time.time() * 1000)
                 if (
                     last_partition_maint_ms == 0
@@ -378,11 +382,12 @@ def create_app(
         worker_task: asyncio.Task[None] | None = None
         if not explicit_runtime and cfg.runtime_mode == "production":
             prod_bundle, closables, cdc_scanner = await build_production_storage_bundle(cfg)
-            start_leader = getattr(cdc_scanner, "start_leader_session", None)
-            if callable(start_leader):
-                await start_leader()
             prod_rt = KanonRuntime(settings=cfg, storage=prod_bundle)
-            prod_rt.mod_2a.attach_outbox_scanner(cdc_scanner)
+            if enable_background_workers:
+                start_leader = getattr(cdc_scanner, "start_leader_session", None)
+                if callable(start_leader):
+                    await start_leader()
+                prod_rt.mod_2a.attach_outbox_scanner(cdc_scanner)
             app_inst.state.kanon_runtime = prod_rt
         if enable_background_workers:
             worker_task = asyncio.create_task(

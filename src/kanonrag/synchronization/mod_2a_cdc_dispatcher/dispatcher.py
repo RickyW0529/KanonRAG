@@ -71,42 +71,68 @@ class Mod2ACdcDispatcher:
     async def poll_and_dispatch_once(self, limit: int = 1000) -> int:
         """Poll CDC scanner (production) or in-memory outbox (standalone) and ack ONLY published events (#11/#24)."""
         if self._outbox_scanner is not None:
-            events = await self._outbox_scanner.poll_ordered_batch(limit=limit)
+            enter_fn = getattr(self._outbox_scanner, "enter_dispatch_cycle", None)
+            exit_fn = getattr(self._outbox_scanner, "exit_dispatch_cycle", None)
+            if callable(enter_fn):
+                acquired = await enter_fn()
+                if not acquired:
+                    return 0
             dispatched = 0
             ack_fn = getattr(self._outbox_scanner, "ack_dispatched", None)
             try:
-                for ev in events:
-                    await self.dispatch_envelope(ev)
-                    dispatched += 1
+                events = await self._outbox_scanner.poll_ordered_batch(limit=limit)
+                try:
+                    for ev in events:
+                        await self.dispatch_envelope(ev)
+                        dispatched += 1
+                finally:
+                    if dispatched > 0 and callable(ack_fn):
+                        await ack_fn(dispatched)
             finally:
-                if dispatched > 0 and callable(ack_fn):
-                    await ack_fn(dispatched)
-            flush_lsn = self._relational.current_flush_lsn_hex()
-            self.latest_captured_lsn_hex = max(self.latest_captured_lsn_hex, flush_lsn)
+                if callable(exit_fn):
+                    await exit_fn()
+            safe_lsn = getattr(self._outbox_scanner, "safe_dispatched_lsn_hex", None)
+            if isinstance(safe_lsn, str) and safe_lsn != ZERO_LSN_HEX:
+                self.latest_captured_lsn_hex = max(self.latest_captured_lsn_hex, safe_lsn)
             return dispatched
         return await self.drain_standalone_outbox()
 
     async def emit_idle_heartbeats(self, force_all: bool = False) -> int:
         """Inject HEARTBEAT on partitions idle >= `sync_idle_partition_heartbeat_ms` (200ms)."""
-        flush_lsn = self._relational.current_flush_lsn_hex()
-        self.latest_captured_lsn_hex = max(self.latest_captured_lsn_hex, flush_lsn)
-        if self.latest_captured_lsn_hex == ZERO_LSN_HEX:
+        if self._outbox_scanner is not None:
+            is_leader = getattr(self._outbox_scanner, "is_leader", True)
+            is_drained = getattr(self._outbox_scanner, "is_drained", True)
+            if not is_leader or not is_drained:
+                return 0
+            safe_lsn = getattr(self._outbox_scanner, "safe_dispatched_lsn_hex", None)
+            hb_lsn = (
+                max(self.latest_captured_lsn_hex, safe_lsn)
+                if isinstance(safe_lsn, str)
+                else self.latest_captured_lsn_hex
+            )
+            self.latest_captured_lsn_hex = hb_lsn
+        else:
+            flush_lsn = self._relational.current_flush_lsn_hex()
+            hb_lsn = max(self.latest_captured_lsn_hex, flush_lsn)
+            self.latest_captured_lsn_hex = hb_lsn
+
+        if hb_lsn == ZERO_LSN_HEX:
             return 0
 
         now_ms = int(time.time() * 1000)
         threshold = self._settings.sync_idle_partition_heartbeat_ms
-        comp_tli = int(self.latest_captured_lsn_hex[0:4], 16)
+        comp_tli = int(hb_lsn[0:4], 16)
         sent = 0
         for p in range(self._num_partitions):
             if force_all or (now_ms - self.last_sent_at_ms[p] >= threshold):
                 hb = CdcEventEnvelope(
-                    event_id=f"hb_{p}_{self.latest_captured_lsn_hex}",
+                    event_id=f"hb_{p}_{hb_lsn}",
                     event_type=CdcEventType.HEARTBEAT.value,
                     routing_key=str(p),
                     ver_tli=comp_tli,
                     ver_lsn="0/0",
                     ver_seq=0,
-                    lsn_hex=self.latest_captured_lsn_hex,
+                    lsn_hex=hb_lsn,
                     force_idempotent_overwrite=False,
                     emitted_at_ms=now_ms,
                     payload={},

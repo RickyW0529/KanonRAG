@@ -340,6 +340,160 @@ async def test_b01_coevidence_public_upgrade_masks_unauthorized_chunk_quote_and_
         assert vf_b_rev[0]["verbatim_quote"] is None
         assert vf_b_rev[0]["table_cell_ref"] is None
 
+        # 6. Dual STRUCTURED_SYNC co-evidence (P0-1): ORG_A STRICT_ISOLATED structured quote/cell
+        # + ORG_HQ PUBLIC_FULL structured batch without quote -> ORG_B NEVER sees ORG_A's quote/cell,
+        # while ORG_A (with ROLE_SECRET_AUDIT) still receives its confidential quote/cell!
+        r_s1 = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="b01-dual-struct-a"),
+            json={
+                "batch_source": "ORG_A_LEDGER",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_comp_huahai",
+                        "obj_entity_id": "ent_comp_yuanhang",
+                        "rel_type": "GUARANTEES",
+                        "external_biz_key": "G-B01-DUAL-STRUCT",
+                        "rel_props": {"amount": 3300},
+                        "verbatim_quote": "ORG_A双结构化绝密批注：内部风险缓释金3300万",
+                        "table_cell_ref": {"secret_ledger_row": 88},
+                        "valid_from": "2026-02-10",
+                        "effective_visibility_tier": "STRICT_ISOLATED",
+                        "owner_org_codes": ["ORG_A"],
+                        "effective_acl_roles": ["ROLE_SECRET_AUDIT"],
+                    }
+                ],
+            },
+        )
+        assert r_s1.status_code == 200
+        r_s2 = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_HQ", idem="b01-dual-struct-hq"),
+            json={
+                "batch_source": "HQ_PUB_SYNC",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_comp_huahai",
+                        "obj_entity_id": "ent_comp_yuanhang",
+                        "rel_type": "GUARANTEES",
+                        "external_biz_key": "G-B01-DUAL-STRUCT",
+                        "rel_props": {"amount": 3300},
+                        "valid_from": "2026-02-10",
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                        "owner_org_codes": ["ORG_HQ"],
+                        "effective_acl_roles": ["ROLE_ANALYST"],
+                    }
+                ],
+            },
+        )
+        assert r_s2.status_code == 200
+
+        # 7. REVIEW_APPROVED (chunk_id=None) + PUBLIC_FULL STRUCTURED_SYNC co-evidence (P0-1):
+        # Must NEVER hit a bare `0 == 0` fallback leaking ORG_A's manual review quote to ORG_B!
+        async with rt.storage.relational.transaction() as tx:
+            rev_sec = await tx.enqueue_review(
+                doc_id=None,
+                chunk_id=None,
+                candidate_json={
+                    "subj_entity_id": "ent_comp_huahai",
+                    "obj_entity_id": "ent_comp_yuanhang",
+                    "rel_type": "GUARANTEES",
+                    "external_biz_key": "G-B01-REV-COEV",
+                    "rel_props": {"amount": 4400},
+                    "verbatim_quote": "ORG_A人工复核绝密核查意见：禁止外传4400万",
+                    "table_cell_ref": {"review_sheet": "R44"},
+                    "valid_from": "2026-02-15",
+                    "effective_visibility_tier": "STRICT_ISOLATED",
+                    "owner_org_codes": ["ORG_A"],
+                    "effective_acl_roles": ["ROLE_SECRET_AUDIT"],
+                },
+                nli_score=0.95,
+                trigger_reason="MANUAL_ESCALATION",
+            )
+        r_rev_dec = await client.post(
+            "/v1/governance/reviews:decide",
+            headers=_headers("ORG_A", idem="b01-rev-approve"),
+            json={
+                "review_id": rev_sec.review_id,
+                "approve": True,
+                "operator_id": "auditor_a",
+                "reason": "verified_internal",
+            },
+        )
+        assert r_rev_dec.status_code == 200
+        r_rev_hq = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_HQ", idem="b01-rev-coev-hq"),
+            json={
+                "batch_source": "HQ_PUB_SYNC",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_comp_huahai",
+                        "obj_entity_id": "ent_comp_yuanhang",
+                        "rel_type": "GUARANTEES",
+                        "external_biz_key": "G-B01-REV-COEV",
+                        "rel_props": {"amount": 4400},
+                        "valid_from": "2026-02-15",
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                        "owner_org_codes": ["ORG_HQ"],
+                        "effective_acl_roles": ["ROLE_ANALYST"],
+                    }
+                ],
+            },
+        )
+        assert r_rev_hq.status_code == 200
+        await rt.sync_once()
+
+        r_b_p01 = await client.post(
+            "/v1/query/evidence:retrieve",
+            headers=_headers("ORG_B", roles="ROLE_ANALYST", caller="ext-b-p01"),
+            json={"query": "华海制造有限公司对外担保情况", "top_k_facts": 50},
+        )
+        assert r_b_p01.status_code == 200
+        b_dual = next(
+            f
+            for f in r_b_p01.json()["verified_facts"]
+            if f["rel_props"].get("amount") == 3300
+        )
+        assert b_dual["verbatim_quote"] is None
+        assert b_dual["table_cell_ref"] is None
+        b_revc = next(
+            f
+            for f in r_b_p01.json()["verified_facts"]
+            if f["rel_props"].get("amount") == 4400
+        )
+        assert b_revc["verbatim_quote"] is None
+        assert b_revc["table_cell_ref"] is None
+
+        r_a_p01 = await client.post(
+            "/v1/query/evidence:retrieve",
+            headers=_headers("ORG_A", roles="ROLE_ANALYST,ROLE_SECRET_AUDIT", caller="int-a-p01"),
+            json={"query": "华海制造有限公司对外担保情况", "top_k_facts": 50},
+        )
+        a_dual = next(
+            f
+            for f in r_a_p01.json()["verified_facts"]
+            if f["rel_props"].get("amount") == 3300
+        )
+        assert a_dual["verbatim_quote"] == "ORG_A双结构化绝密批注：内部风险缓释金3300万"
+        assert a_dual["table_cell_ref"] == {"secret_ledger_row": 88}
+        a_revc = next(
+            f
+            for f in r_a_p01.json()["verified_facts"]
+            if f["rel_props"].get("amount") == 4400
+        )
+        assert a_revc["verbatim_quote"] == "ORG_A人工复核绝密核查意见：禁止外传4400万"
+        assert a_revc["table_cell_ref"] == {"review_sheet": "R44"}
+
 
 @pytest.mark.asyncio
 async def test_b02_cross_org_clue_policy_and_clause_entities_mask_raw_doc_title_and_block_probe() -> None:
@@ -452,15 +606,74 @@ async def test_b02_cross_org_clue_policy_and_clause_entities_mask_raw_doc_title_
         assert probe_bundle.seed_candidates == {}
         rt.storage.relational.search_graph_embeddings = orig_search  # type: ignore[method-assign]
 
+        # Same-org PUBLIC_FULL doc referencing same-org CROSS_ORG_CLUE doc + SUPERSEDES (P0-3):
+        # Edge visibility must be capped to CROSS_ORG_CLUE, and Table 8 FACT semantic_text MUST use masked_title!
+        pub_ref_md = (
+            f"第一章 公开衔接规则\n\n第一条 依照《{secret_title}》（沪控〔2026〕77号）第一条执行。\n"
+        ).encode()
+        pub_ref_uri = await rt.storage.objects.put_object("kb-raw-docs", "raw/b02_pub_ref.md", pub_ref_md)
+        r_pub_ref = await client.post(
+            "/v1/ingestion/documents",
+            headers=_headers("ORG_A", idem="b02-pub-ref-clue"),
+            json={
+                "doc_id": "doc_b02_pub_ref",
+                "doc_title": "公开业务衔接通知",
+                "masked_doc_title": "公开通知",
+                "doc_no": "沪公〔2026〕88号",
+                "doc_category": "POLICY",
+                "provenance_type": "POLICY_ORIGINAL",
+                "visibility_tier": "PUBLIC_FULL",
+                "org_code": "ORG_A",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-02-10",
+                "valid_from": "2026-02-10",
+                "content_uri": pub_ref_uri,
+                "content_sha256": hashlib.sha256(pub_ref_md).hexdigest(),
+            },
+        )
+        assert r_pub_ref.status_code == 202
+
+        r_sup_clue = await client.post(
+            "/v1/governance/versions:supersede",
+            headers=_headers("ORG_A", idem="b02-sup-clue"),
+            json={
+                "old_doc_id": "doc_b02_clue2",
+                "new_doc_id": "doc_b02_pub_ref",
+                "effective_end_date": "2026-03-01",
+                "operator_id": "gov_a",
+                "reason": "replace_with_public_notice",
+            },
+        )
+        assert r_sup_clue.status_code == 200
+        await rt.sync_once()
+
+        for (tt, tid), grec in rt.storage.relational.graph_embeddings[mid].items():  # type: ignore[attr-defined]
+            if tt == "FACT" and grec.is_active:
+                assert secret_title not in grec.semantic_text
+                assert "doc_b02_clue" not in grec.semantic_text
+
+        pub_pol_eid = make_entity_id("PolicyDoc", doc_id="doc_b02_pub_ref")
+        sup_facts = [
+            f
+            for f in await rt.storage.relational.list_facts_for_entities_ro([pub_pol_eid], use_primary=True)
+            if f.rel_type == "SUPERSEDES"
+        ]
+        assert len(sup_facts) == 1
+        assert sup_facts[0].effective_visibility_tier == "CROSS_ORG_CLUE"
+        assert sup_facts[0].owner_org_codes == ["ORG_A"]
+
 
 @pytest.mark.asyncio
 async def test_b03_cross_doc_reference_isolates_other_org_strict_isolated_policy() -> None:
-    """Scenario (3) / Fix #3: External public doc mentioning ORG_A's STRICT_ISOLATED doc_no cannot bind its PolicyDoc/Clause."""
+    """Scenario (3) / Fix #3: Real _EXTERNAL_REF_RE verb ('依照《...》') blocks cross-org binding AND isolates same-org PUBLIC->STRICT edges + MOD-3C expansion."""
     rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
-    sec_doc_bytes = "第一章 绝密细则\n\n第一条 内部底线参数。\n".encode()
-    pub_doc_bytes = "第一章 公开指引\n\n第一条 参照《内部绝密风控细则》（密发〔2026〕99号）第一条执行。\n".encode()
+    sec_doc_bytes = "第一章 绝密细则\n\n第一条 内部底线参数9999。\n".encode()
+    # Use `依照《...》` which ACTUALLY matches `_EXTERNAL_REF_RE` (`详见|参见|依照|根据|按照|对`)!
+    pub_org_b_bytes = "第一章 公开指引\n\n第一条 依照《内部绝密风控细则》（密发〔2026〕99号）第一条执行。\n".encode()
+    pub_org_a_bytes = "第一章 本机构公开总则\n\n第一条 依照《内部绝密风控细则》（密发〔2026〕99号）第一条执行。\n".encode()
     u1 = await rt.storage.objects.put_object("kb-raw-docs", "raw/b03_sec.md", sec_doc_bytes)
-    u2 = await rt.storage.objects.put_object("kb-raw-docs", "raw/b03_pub.md", pub_doc_bytes)
+    u2 = await rt.storage.objects.put_object("kb-raw-docs", "raw/b03_pub_b.md", pub_org_b_bytes)
+    u3 = await rt.storage.objects.put_object("kb-raw-docs", "raw/b03_pub_a.md", pub_org_a_bytes)
 
     app = create_app(runtime=rt)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
@@ -499,15 +712,116 @@ async def test_b03_cross_doc_reference_isolates_other_org_strict_isolated_policy
                 "publish_date": "2026-02-01",
                 "valid_from": "2026-02-01",
                 "content_uri": u2,
-                "content_sha256": hashlib.sha256(pub_doc_bytes).hexdigest(),
+                "content_sha256": hashlib.sha256(pub_org_b_bytes).hexdigest(),
             },
         )
+        await client.post(
+            "/v1/ingestion/documents",
+            headers=_headers("ORG_A", idem="b03-pub-same-org"),
+            json={
+                "doc_id": "doc_b03_pub_a",
+                "doc_title": "本行公开通用总则",
+                "masked_doc_title": "本行总则",
+                "doc_no": "公发〔2026〕2号",
+                "doc_category": "POLICY",
+                "provenance_type": "POLICY_ORIGINAL",
+                "visibility_tier": "PUBLIC_FULL",
+                "org_code": "ORG_A",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-02-02",
+                "valid_from": "2026-02-02",
+                "content_uri": u3,
+                "content_sha256": hashlib.sha256(pub_org_a_bytes).hexdigest(),
+            },
+        )
+        await rt.sync_once()
 
-    sec_pol_eid = make_entity_id("PolicyDoc", doc_id="doc_b03_sec")
-    async with rt.storage.relational.transaction() as tx:
-        sec_facts = await tx.list_facts_for_entity(sec_pol_eid)
-    # ORG_B's public document must NEVER attach a REFERS_TO / SUPPLEMENTS edge onto ORG_A's STRICT_ISOLATED PolicyDoc!
-    assert all("ORG_B" not in f.owner_org_codes for f in sec_facts)
+        sec_pol_eid = make_entity_id("PolicyDoc", doc_id="doc_b03_sec")
+        sec_cls_eid = next(
+            e.entity_id
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+            if e.entity_type == "Clause" and "DOC_ID:doc_b03_sec" in e.normalized_aliases
+        )
+        org_b_cls_eid = next(
+            e.entity_id
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+            if e.entity_type == "Clause" and "DOC_ID:doc_b03_pub" in e.normalized_aliases
+        )
+        org_a_pub_cls_eid = next(
+            e.entity_id
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+            if e.entity_type == "Clause" and "DOC_ID:doc_b03_pub_a" in e.normalized_aliases
+        )
+
+        # 1. Prove `_EXTERNAL_REF_RE` ACTUALLY matched ORG_B's `依照《...》` text and routed to an isolated PROVISIONAL entity!
+        org_b_ref_facts = await rt.storage.relational.list_facts_for_entities_ro(
+            [org_b_cls_eid], use_primary=True
+        )
+        assert len(org_b_ref_facts) == 1
+        assert org_b_ref_facts[0].rel_type == "REFERS_TO"
+        assert org_b_ref_facts[0].obj_entity_id not in {sec_pol_eid, sec_cls_eid}
+        assert rt.storage.relational.entities[org_b_ref_facts[0].obj_entity_id].entity_status == "PROVISIONAL"  # type: ignore[attr-defined]
+
+        # 2. Same-org ORG_A `PUBLIC_FULL -> STRICT_ISOLATED` reference edge MUST inherit `STRICT_ISOLATED` + `ROLE_SECRET_AUDIT`!
+        org_a_ref_facts = await rt.storage.relational.list_facts_for_entities_ro(
+            [org_a_pub_cls_eid], use_primary=True
+        )
+        assert len(org_a_ref_facts) == 1
+        assert org_a_ref_facts[0].obj_entity_id == sec_cls_eid
+        assert org_a_ref_facts[0].effective_visibility_tier == "STRICT_ISOLATED"
+        assert org_a_ref_facts[0].owner_org_codes == ["ORG_A"]
+        assert org_a_ref_facts[0].effective_acl_roles == ["ROLE_SECRET_AUDIT"]
+
+        # 3. External ORG_B traversing or running `documents:hybrid` (`MOD-3C` reference expansion) NEVER sees the STRICT_ISOLATED edge or chunks!
+        r_trav_b = await client.post(
+            "/v1/query/subgraph:traverse",
+            headers=_headers("ORG_B", roles="ROLE_ANALYST"),
+            json={"start_entity_ids": [org_a_pub_cls_eid], "max_hops": 2},
+        )
+        assert r_trav_b.status_code == 200
+        assert r_trav_b.json()["verified_edges"] == []
+        assert r_trav_b.json()["cross_org_clue_edges"] == []
+        assert "doc_b03_sec" not in r_trav_b.text
+
+        r_hyb_b = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=_headers("ORG_B", roles="ROLE_ANALYST"),
+            json={"query": "本行公开通用总则 公发〔2026〕2号", "expand_references": True},
+        )
+        assert r_hyb_b.status_code == 200
+        assert all(c["doc_id"] != "doc_b03_sec" for c in r_hyb_b.json()["chunks"])
+
+        # Authorized ORG_A with ROLE_SECRET_AUDIT DOES expand into `doc_b03_sec`!
+        r_hyb_a = await client.post(
+            "/v1/query/documents:hybrid",
+            headers=_headers("ORG_A", roles="ROLE_ANALYST,ROLE_SECRET_AUDIT"),
+            json={"query": "本行公开通用总则 公发〔2026〕2号", "expand_references": True},
+        )
+        assert r_hyb_a.status_code == 200
+        assert any(c["doc_id"] == "doc_b03_sec" for c in r_hyb_a.json()["chunks"])
+
+        # Verify `PostgresRelationalStore.query_reference_facts_for_entities` SQL also pushes down SecurityFilterPredicate!
+        pg_captured: list[tuple[str, tuple[Any, ...]]] = []
+
+        class _RefConn:
+            async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+                pg_captured.append((sql, args))
+                return []
+
+        class _RefPool:
+            @asynccontextmanager
+            async def acquire(self):
+                yield _RefConn()
+
+        pg_rel = PostgresRelationalStore(_RefPool(), [])  # type: ignore[arg-type]
+        await pg_rel.query_reference_facts_for_entities(
+            [org_a_pub_cls_eid], SecurityFilterPredicate("ORG_B", frozenset({"ROLE_ANALYST"}))
+        )
+        assert len(pg_captured) == 1
+        assert "STRICT_ISOLATED" in pg_captured[0][0]
+        assert "owner_org_codes" in pg_captured[0][0]
+        assert "effective_acl_roles" in pg_captured[0][0]
+        assert pg_captured[0][1][1] == "ORG_B"
 
 
 @pytest.mark.asyncio
@@ -781,6 +1095,50 @@ async def test_b07_governance_override_token_enforces_expiry_request_sha256_and_
             )
         assert exc_replay.value.http_status == 422
 
+        # 5. P2-2: If TX-MAIN rolls back AFTER `check_before_commit`, retrying with the SAME `Idempotency-Key`
+        # still honors the single-use override token, and only finalizes consumption after commit!
+        batch_retry = {
+            "batch_source": "SRC_B07",
+            "source_channel": "STRUCTURED_SYNC",
+            "default_authority_rank": 100,
+            "entities": [],
+            "facts": [
+                {"subj_entity_id": "ent_p1", "obj_entity_id": "ent_c1", "rel_type": "LEGAL_REP_OF", "valid_from": "2026-01-01"},
+                {"subj_entity_id": "ent_p2", "obj_entity_id": "ent_c2", "rel_type": "LEGAL_REP_OF", "valid_from": "2026-01-01"},
+            ],
+        }
+        sha_retry = compute_request_sha256(batch_retry)
+        retry_tok = sign_governance_override_token(
+            "SRC_B07", cfg.governance_override_secret, request_sha256=sha_retry, nonce="nonce_b07_rollback_safe"
+        )
+        orig_tx_fn = rt.storage.relational.transaction
+        fail_once = True
+
+        @asynccontextmanager
+        async def _fail_first_tx():
+            nonlocal fail_once
+            if fail_once:
+                fail_once = False
+                raise RuntimeError("simulated transient DB failure before TX-MAIN commit")
+            async with orig_tx_fn() as tx:
+                yield tx
+
+        rt.storage.relational.transaction = _fail_first_tx  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError):
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", idem="b07-same-idem-retry", override_token=retry_tok),
+                json=batch_retry,
+            )
+        rt.storage.relational.transaction = orig_tx_fn  # type: ignore[method-assign]
+        # Same Idempotency-Key retry MUST succeed because `retry_tok` was only reserved, not finalized!
+        r_retry_ok = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="b07-same-idem-retry", override_token=retry_tok),
+            json=batch_retry,
+        )
+        assert r_retry_ok.status_code == 200
+
 
 def test_b08_gw_read_strips_cert_aes_key_and_production_forbids_default_weak_keys() -> None:
     """Scenario (8) / Fix #23: GW-READ wipes AES decryption key; production mode rejects hardcoded defaults."""
@@ -840,6 +1198,16 @@ def test_b09_audit_log_scrubs_spaced_hyphenated_and_fullwidth_cert_numbers() -> 
     assert "20260101" in tricky_num_date
     assert "1990" not in tricky_num_date and "0307123X" not in tricky_num_date
     assert "110101********123X" in tricky_num_date
+
+    # Adjacent ASCII/fullwidth letter prefixes ("ID310104...", "No913100...", "CodeN13100...") MUST also be scrubbed (#31 / P1-4b)!
+    glued_letters = scrub_sensitive_text(
+        "查询ID31010419850618291X与No913100001234564821及CodeN13100001234564821的授信记录"
+    )
+    assert "19850618" not in glued_letters
+    assert "12345648" not in glued_letters
+    assert "查询ID310104********291X" in glued_letters
+    assert "No913100********4821" in glued_letters
+    assert "CodeN13100********4821" in glued_letters
 
 
 @pytest.mark.asyncio
@@ -1525,8 +1893,9 @@ async def test_b19_exclusive_s0_update_preserves_public_base_visibility_without_
 
 @pytest.mark.asyncio
 async def test_b20_circuit_breaker_ignores_s0_idempotent_repush_and_s1_suppressed_low_rank_facts() -> None:
-    """Scenario (20) / Fix #8: Zero-change S-0 repush & S-1 suppressed low-rank records do NOT trip circuit breaker."""
-    cfg = KanonSettings(runtime_mode="standalone", ingest_circuit_breaker_coldstart_max_edges=1)
+    """Scenario (20) / Fix #8: Zero-change S-0 repush & S-1 suppressed low-rank records do NOT trip circuit breaker; Redis keys share one CRC16 slot."""
+    cfg = KanonSettings(runtime_mode="standalone", write_breaker_coldstart_max_edges=1)
+    assert cfg.write_breaker_coldstart_max_edges == 1
     rt = KanonRuntime(settings=cfg)
     app = create_app(runtime=rt)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
@@ -1568,6 +1937,82 @@ async def test_b20_circuit_breaker_ignores_s0_idempotent_repush_and_s1_suppresse
         )
         assert r_repush.status_code == 200
         assert r_repush.json()["suppressed_to_review_count"] == 2
+
+        # Prove `write_breaker_coldstart_max_edges=1` IS genuinely active: replacing 2 active edges with rank=100 trips 422!
+        r_trip = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="b20-real-trip"),
+            json={
+                "batch_source": "CB_B20",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [],
+                "facts": [
+                    {"subj_entity_id": "ent_b20_p3", "obj_entity_id": "ent_b20_c1", "rel_type": "LEGAL_REP_OF", "valid_from": "2025-06-01", "authority_rank": 100},
+                    {"subj_entity_id": "ent_b20_p3", "obj_entity_id": "ent_b20_c2", "rel_type": "LEGAL_REP_OF", "valid_from": "2025-06-01", "authority_rank": 100},
+                ],
+            },
+        )
+        assert r_trip.status_code == 422
+        assert r_trip.json()["error"]["code"] == "CIRCUIT_BREAKER_TRIPPED"
+
+    # P1-6: Verify RedisStateStore uses `{batch_source}` Hash Tag so all 60 minute buckets hash to ONE Redis Cluster CRC16 slot!
+    from kanonrag.storage.redis_cache.state_store import RedisStateStore
+
+    def _redis_cluster_slot(key: str) -> int:
+        # Redis Cluster CRC16-XMODEM over `{tag}` if non-empty tag between first `{` and next `}`, else full key
+        lb = key.find("{")
+        if lb != -1:
+            rb = key.find("}", lb + 1)
+            if rb != -1 and rb > lb + 1:
+                key = key[lb + 1 : rb]
+        crc = 0
+        for b in key.encode("utf-8"):
+            crc ^= b << 8
+            for _ in range(8):
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
+        return crc % 16384
+
+    captured_mget_keys: list[str] = []
+    captured_incr_keys: list[str] = []
+
+    class _FakePipe:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a: object) -> None:
+            return None
+
+        def incrby(self, k: str, d: int) -> None:
+            captured_incr_keys.append(k)
+
+        def expire(self, k: str, ttl: int) -> None:
+            return None
+
+        async def execute(self) -> list[int]:
+            return [3, 1]
+
+    class _FakeRedis:
+        def register_script(self, s: str) -> Any:
+            return s
+
+        async def mget(self, keys: list[str]) -> list[str | None]:
+            captured_mget_keys.extend(keys)
+            return ["1"] * len(keys)
+
+        def pipeline(self, transaction: bool = False) -> _FakePipe:
+            return _FakePipe()
+
+    rstore = RedisStateStore(_FakeRedis())  # type: ignore[arg-type]
+    mkeys = rt.mod_1a._breaker.recent_minute_keys()
+    assert len(mkeys) == 60
+    total_w = await rstore.get_breaker_window_sum("CB_B20", mkeys)
+    assert total_w == 60
+    await rstore.incr_breaker_bucket("CB_B20", mkeys[0], 3)
+    assert all("{CB_B20}" in k for k in captured_mget_keys)
+    assert captured_incr_keys == [f"breaker:chg:{{CB_B20}}:{mkeys[0]}"]
+    slots = {_redis_cluster_slot(k) for k in [*captured_mget_keys, *captured_incr_keys]}
+    assert len(slots) == 1
 
 
 @pytest.mark.asyncio
@@ -1967,6 +2412,83 @@ async def test_b25_facts_batch_uncertified_new_entity_forced_to_provisional_stat
     assert len(found) == 1
     assert found[0].entity_status == "PROVISIONAL"
 
+    # 3. P1-4a: Custom `entity_id` WITHOUT `cert_no` (even if caller passes `entity_status='VERIFIED'`)
+    # AND re-upserting an existing `PROVISIONAL` entity WITHOUT `cert_no` MUST stay `PROVISIONAL`!
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client2:
+        r_custom = await client2.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="b25-custom-nocert"),
+            json={
+                "batch_source": "EXT_FEED",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 80,
+                "entities": [
+                    {
+                        "entity_id": "ent_custom_nocert_co",
+                        "entity_type": "Company",
+                        "canonical_name": "无证自定义编码商行",
+                        "entity_status": "VERIFIED",
+                    },
+                    {
+                        "entity_id": "ent_custom_nocert_person",
+                        "entity_type": "Person",
+                        "canonical_name": "无证自定义自然人",
+                    },
+                    {
+                        "entity_id": "ent_ver_bank",
+                        "entity_type": "Company",
+                        "canonical_name": "授信银行有限公司",
+                        "risk_status": "关注",
+                    },
+                ],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_custom_nocert_person",
+                        "obj_entity_id": "ent_custom_nocert_co",
+                        "rel_type": "LEGAL_REP_OF",
+                        "valid_from": "2025-02-01",
+                    }
+                ],
+            },
+        )
+        assert r_custom.status_code == 200
+        # Attempt to promote existing PROVISIONAL `ent_custom_nocert_co` to VERIFIED without `cert_no`
+        r_promote = await client2.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="b25-promote-attempt"),
+            json={
+                "batch_source": "EXT_FEED",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 80,
+                "entities": [
+                    {
+                        "entity_id": "ent_custom_nocert_co",
+                        "entity_type": "Company",
+                        "canonical_name": "无证自定义编码商行",
+                        "entity_status": "VERIFIED",
+                    }
+                ],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_custom_nocert_co",
+                        "obj_entity_id": "ent_ver_bank",
+                        "rel_type": "GUARANTEES",
+                        "valid_from": "2025-03-01",
+                    }
+                ],
+            },
+        )
+        assert r_promote.status_code == 200
+
+    emap25 = await rt.storage.relational.get_entities_by_ids(
+        ["ent_custom_nocert_co", "ent_custom_nocert_person", "ent_ver_bank"], use_primary=True
+    )
+    assert emap25["ent_custom_nocert_co"].entity_status == "PROVISIONAL"
+    assert emap25["ent_custom_nocert_person"].entity_status == "PROVISIONAL"
+    # Existing VERIFIED entity WITH cert_no_hmac (`ent_ver_bank`) retains VERIFIED on cert-less attribute update!
+    assert emap25["ent_ver_bank"].entity_status == "VERIFIED"
+    assert emap25["ent_ver_bank"].risk_status == "关注"
+
 
 @pytest.mark.asyncio
 async def test_b26_long_punctuationless_clause_hard_split_and_external_clause_alias_prefix() -> None:
@@ -2030,15 +2552,12 @@ async def test_b26_long_punctuationless_clause_hard_split_and_external_clause_al
 
 @pytest.mark.asyncio
 async def test_b27_review_ticket_rejects_duplicate_decision_under_new_idempotency_key() -> None:
-    """Scenario (27) / Fix #35: Non-PENDING review ticket rejects second approval with 409 conflict."""
+    """Scenario (27) / Fix #35: Non-PENDING review ticket rejects second decision under new Idempotency-Key via HTTP gateway with 422."""
     rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
-    from kanonrag.core.domain.errors import KanonError
+    app = create_app(runtime=rt)
     from kanonrag.core.domain.models import DocumentRecord
-    from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import TxOpCounter
-    from kanonrag.ingestion.mod_1a_tx_writer.governance import execute_review_decision_in_tx
 
     now = datetime.now(UTC)
-    rules = await rt.storage.relational.list_active_ontology_rules()
     async with rt.storage.relational.transaction() as tx:
         await tx.upsert_document(
             DocumentRecord(
@@ -2065,34 +2584,58 @@ async def test_b27_review_ticket_rejects_duplicate_decision_under_new_idempotenc
         rev = await tx.enqueue_review(
             doc_id="doc_b27",
             chunk_id=None,
-            candidate_json={"subj_name": "公司A", "subj_type": "Company", "obj_name": "公司B", "obj_type": "Company", "rel_type": "GUARANTEES"},
+            candidate_json={
+                "subj_name": "公司A",
+                "subj_type": "Company",
+                "obj_name": "公司B",
+                "obj_type": "Company",
+                "rel_type": "GUARANTEES",
+            },
             nli_score=0.71,
             trigger_reason="NLI_GRAY_ZONE",
         )
-        st1 = await execute_review_decision_in_tx(
-            tx,
-            TxOpCounter(),
-            review_id=rev.review_id,
-            approve=False,
-            ontology_rules=rules,
-            tx_now=now,
-            cert_hmac_key=rt.settings.cert_hmac_key,
-            cert_aes_key=rt.settings.cert_aes_key,
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        r1 = await client.post(
+            "/v1/governance/reviews:decide",
+            headers=_headers("ORG_A", idem="idem-b27-first"),
+            json={
+                "review_id": rev.review_id,
+                "approve": False,
+                "operator_id": "gov_1",
+                "reason": "insufficient_evidence",
+            },
         )
-        assert st1.value == "REJECTED"
-        with pytest.raises(KanonError) as exc_info:
-            await execute_review_decision_in_tx(
-                tx,
-                TxOpCounter(),
-                review_id=rev.review_id,
-                approve=True,
-                ontology_rules=rules,
-                tx_now=now,
-                cert_hmac_key=rt.settings.cert_hmac_key,
-                cert_aes_key=rt.settings.cert_aes_key,
-            )
-        assert exc_info.value.code.value == "DOMAIN_CONSTRAINT_VIOLATION"
-        assert exc_info.value.http_status == 422
+        assert r1.status_code == 200
+        assert r1.json()["status"] == "REJECTED"
+
+        # Same Idempotency-Key replays cached 200 response
+        r1_replay = await client.post(
+            "/v1/governance/reviews:decide",
+            headers=_headers("ORG_A", idem="idem-b27-first"),
+            json={
+                "review_id": rev.review_id,
+                "approve": False,
+                "operator_id": "gov_1",
+                "reason": "insufficient_evidence",
+            },
+        )
+        assert r1_replay.status_code == 200
+        assert r1_replay.json()["status"] == "REJECTED"
+
+        # Duplicate decision under a NEW Idempotency-Key MUST be rejected at HTTP gateway with 422!
+        r2 = await client.post(
+            "/v1/governance/reviews:decide",
+            headers=_headers("ORG_A", idem="idem-b27-second"),
+            json={
+                "review_id": rev.review_id,
+                "approve": True,
+                "operator_id": "gov_2",
+                "reason": "late_override_attempt",
+            },
+        )
+        assert r2.status_code == 422
+        assert r2.json()["error"]["code"] == "DOMAIN_CONSTRAINT_VIOLATION"
 
 
 # ==============================================================================
@@ -2365,6 +2908,115 @@ async def test_b31_kafka_event_bus_manual_commit_dynamic_subscribe_and_rebalance
     assert len(created_consumers[-1].sought) == 4
     assert created_consumers[-1].sought[0][1] == 12
 
+    # P1-1a: >200 historical `< min_lsn` records on a catchup partition MUST NOT return `[]` early!
+    import json as _json
+
+    old_lsn = encode_lsn_hex(1, "0/5", 1)
+    snap_min_lsn = encode_lsn_hex(1, "0/50", 1)
+    new_lsn_1 = encode_lsn_hex(1, "0/51", 1)
+    new_lsn_2 = encode_lsn_hex(1, "0/52", 1)
+    stream_msgs = [
+        _FakeMsg(
+            i,
+            _json.dumps(
+                CdcEventEnvelope(
+                    f"old_{i}",
+                    "HEARTBEAT",
+                    "0",
+                    1,
+                    "0/5",
+                    1,
+                    old_lsn,
+                    False,
+                    1000,
+                    {},
+                ).to_dict()
+            ).encode(),
+        )
+        for i in range(450)
+    ] + [
+        _FakeMsg(
+            450,
+            _json.dumps(
+                CdcEventEnvelope(
+                    "delta_1",
+                    "ENTITY_UPSERT",
+                    "ent_d1",
+                    1,
+                    "0/51",
+                    1,
+                    new_lsn_1,
+                    False,
+                    2000,
+                    {"entity_id": "ent_d1", "entity_type": "Company", "canonical_name": "D1", "entity_status": "VERIFIED"},
+                ).to_dict()
+            ).encode(),
+        ),
+        _FakeMsg(
+            451,
+            _json.dumps(
+                CdcEventEnvelope(
+                    "delta_2",
+                    "ENTITY_UPSERT",
+                    "ent_d2",
+                    1,
+                    "0/52",
+                    1,
+                    new_lsn_2,
+                    False,
+                    2001,
+                    {"entity_id": "ent_d2", "entity_type": "Company", "canonical_name": "D2", "entity_status": "VERIFIED"},
+                ).to_dict()
+            ).encode(),
+        ),
+    ]
+    catchup_c = created_consumers[-1]
+    cu_cursor = 0
+
+    async def _catchup_getmany(tp_arg: Any = None, max_records: int = 200, **_kw: Any) -> dict[Any, list[_FakeMsg]]:
+        nonlocal cu_cursor
+        if tp_arg is not None and tp_arg.partition != 0:
+            return {}
+        chunk = stream_msgs[cu_cursor : cu_cursor + max_records]
+        cu_cursor += len(chunk)
+        return {tp_arg: chunk} if chunk else {}
+
+    catchup_c.getmany = _catchup_getmany  # type: ignore[method-assign]
+    await bus.reset_consumer_group_to_lsn("cg-vector-catchup-v2", snap_min_lsn)
+    cu_batch = await bus.poll_cdc_partition("cg-vector-catchup-v2", 0, max_records=200)
+    assert [e.event_id for e in cu_batch] == ["delta_1", "delta_2"]
+    assert await bus.poll_cdc_partition("cg-vector-catchup-v2", 0, max_records=200) == []
+
+    # P1-1b: 64-partition normal consumer group sweep performs ONE bulk `getmany` instead of 64 x 25ms serial polls!
+    bulk_getmany_calls = 0
+
+    class _Bulk64Consumer(_FakeConsumer):
+        def subscribe(self, topics: list[str], listener: Any = None) -> None:
+            self.listener = listener
+            self._assigned = {TopicPartition(topics[0], p) for p in range(64)}
+
+        async def getmany(self, tp: Any = None, **_kw: Any) -> dict[Any, list[_FakeMsg]]:
+            nonlocal bulk_getmany_calls
+            bulk_getmany_calls += 1
+            if bulk_getmany_calls == 1:
+                ev63 = CdcEventEnvelope(
+                    "e63", "HEARTBEAT", "63", 1, "0/60", 1, encode_lsn_hex(1, "0/60", 1), False, 3000, {}
+                )
+                return {TopicPartition("kb.cdc.events.v1", 63): [_FakeMsg(0, _json.dumps(ev63.to_dict()).encode())]}
+            return {}
+
+    monkeypatch.setattr("kanonrag.storage.kafka_s3.production_bus.AIOKafkaConsumer", _Bulk64Consumer)
+    bus64 = KafkaEventBus("localhost:9092", num_partitions=64)
+    got_63 = []
+    for pid in range(64):
+        res_p = await bus64.poll_cdc_partition("cg-vector-v1", pid, max_records=100)
+        if pid == 63:
+            got_63 = res_p
+        else:
+            assert res_p == []
+    assert len(got_63) == 1 and got_63[0].event_id == "e63"
+    assert bulk_getmany_calls == 1
+
 
 @pytest.mark.asyncio
 async def test_b32_reconciler_enforces_5s_quiet_cutoff_lsn_and_zero_replica_replay_guard() -> None:
@@ -2468,7 +3120,7 @@ async def test_b34_vector_model_switcher_paginates_backfill_registers_dual_write
     rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
     app = create_app(runtime=rt)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
-        await client.post(
+        r_seed = await client.post(
             "/v1/ingestion/facts:batch",
             headers=_headers("ORG_A", idem="b34-seed"),
             json={
@@ -2476,12 +3128,20 @@ async def test_b34_vector_model_switcher_paginates_backfill_registers_dual_write
                 "source_channel": "STRUCTURED_SYNC",
                 "default_authority_rank": 100,
                 "entities": [
-                    {"entity_id": "ent_b34_1", "entity_type": "Company", "canonical_name": "换模企业一"},
-                    {"entity_id": "ent_b34_2", "entity_type": "Company", "canonical_name": "换模企业二"},
+                    {"entity_id": "ent_b34_1", "entity_type": "Company", "canonical_name": "换模企业一", "cert_no": "913100001234564821"},
+                    {"entity_id": "ent_b34_2", "entity_type": "Company", "canonical_name": "换模企业二", "cert_no": "913101009876548832"},
                 ],
-                "facts": [],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_b34_1",
+                        "obj_entity_id": "ent_b34_2",
+                        "rel_type": "GUARANTEES",
+                        "valid_from": "2025-01-01",
+                    }
+                ],
             },
         )
+        assert r_seed.status_code == 200
     await rt.sync_once()
 
     observed_dual_write_during_catchup = False
@@ -2498,6 +3158,233 @@ async def test_b34_vector_model_switcher_paginates_backfill_registers_dual_write
     out = await switcher.switch_to_model("emb-zh-v2", backfill_page_size=1)
     assert observed_dual_write_during_catchup is True
     assert out["active_model_id"] == "emb-zh-v2"
+
+    # P1-5 & P1-1: Drive `VectorModelSwitcher` over `PostgresRelationalStore` (primary + replica) + `KafkaEventBus`
+    # with >200 `< snap_lsn` historical events + post-snapshot delta event, verifying:
+    # 1) Stage 1 creates empty partitions (`build_indexes=False`), Stage 3 builds HNSW indexes AFTER Stage 2 backfill;
+    # 2) Stage 2 reads ONLY from primary in `REPEATABLE READ` `readonly=True` (zero replica reads during backfill, zero `FOR UPDATE`);
+    # 3) Single-connection `create_vector_model_partitions(..., build_indexes=True)` never deadlocks a 1-conn pool;
+    # 4) Outbox SCN watermark parity (`CACHE 1` + committed `MAX(commit_scn)` on primary & replica).
+    assert "CACHE 1" in ddl_sql
+
+    pm_1conn_acquires = 0
+
+    class _SingleConnPool:
+        def __init__(self) -> None:
+            self._sem = asyncio.Semaphore(1)
+
+        @asynccontextmanager
+        async def acquire(self):
+            nonlocal pm_1conn_acquires
+            await asyncio.wait_for(self._sem.acquire(), timeout=0.3)
+            pm_1conn_acquires += 1
+            try:
+                yield _PmConn()
+            finally:
+                self._sem.release()
+
+    pm_single = PostgresPartitionManager(_SingleConnPool())  # type: ignore[arg-type]
+    await pm_single.create_vector_model_partitions("emb-single-conn", build_indexes=True)
+    assert pm_1conn_acquires == 1
+
+    pg_ops: list[tuple[str, str]] = []
+    replica_reads_during_stage2 = 0
+    upserted_graph_models: list[str] = []
+    snap_hex_pg = encode_lsn_hex(1, "0/00000100", 0)
+    delta_hex_pg = encode_lsn_hex(1, "0/00000105", 1)
+
+    ent_row_pg = {
+        "entity_id": "ent_pg_prov",
+        "entity_type": "Company",
+        "canonical_name": "主库快照待核验企业",
+        "normalized_aliases": [],
+        "cert_no_hmac": None,
+        "cert_no_cipher": None,
+        "cert_no_masked": None,
+        "risk_status": "正常",
+        "entity_status": "PROVISIONAL",
+        "merged_into_id": None,
+        "ver_tli": 1,
+        "ver_lsn": "0/90",
+        "ver_seq": 1,
+        "created_at": datetime.now(UTC),
+        "updated_at": datetime.now(UTC),
+    }
+
+    class _PgSwitchConn:
+        def __init__(self, role: str) -> None:
+            self.role = role
+
+        @asynccontextmanager
+        async def transaction(self, **kwargs: Any):
+            pg_ops.append((self.role, f"TX:{kwargs}"))
+            yield
+
+        async def execute(self, sql: str, *args: Any) -> str:
+            pg_ops.append((self.role, sql.strip()))
+            if "INSERT INTO kb_graph_embeddings" in sql:
+                upserted_graph_models.append(str(args[0]))
+            return "INSERT 0 1"
+
+        async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+            pg_ops.append((self.role, sql.strip()))
+            if "pg_control_checkpoint" in sql:
+                return {"timeline_id": 1, "lsn": "0/100"}
+            return None
+
+        async def fetchval(self, sql: str, *args: Any) -> Any:
+            pg_ops.append((self.role, sql.strip()))
+            if "kb_outbox_events" in sql:
+                return 42
+            return 0
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            nonlocal replica_reads_during_stage2
+            assert "FOR UPDATE" not in sql, f"Unexpected FOR UPDATE in read-only switch/reconcile SQL: {sql}"
+            pg_ops.append((self.role, sql.strip()))
+            if self.role == "replica" and pg_switcher.current_stage and pg_switcher.current_stage.value == "SNAPSHOT_BACKFILL":
+                replica_reads_during_stage2 += 1
+            if "FROM kb_entities" in sql and "entity_id > $1" in sql:
+                return [ent_row_pg] if args[0] == "" else []
+            if "FROM kb_entities WHERE entity_id = ANY" in sql:
+                return [ent_row_pg] if "ent_pg_prov" in (args[0] or []) else []
+            return []
+
+    class _PgSwitchPool:
+        def __init__(self, role: str) -> None:
+            self.role = role
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield _PgSwitchConn(self.role)
+
+    pg_store_sw = PostgresRelationalStore(
+        _PgSwitchPool("primary"),  # type: ignore[arg-type]
+        [_PgSwitchPool("replica")],  # type: ignore[arg-type]
+        cdc_mode="pg_logical",
+    )
+    pg_settings = KanonSettings(runtime_mode="standalone", sync_cdc_partitions=2, sync_reconcile_bucket_count=4)
+    pg_bus = create_standalone_storage_bundle(num_partitions=2)
+
+    # Also test KafkaEventBus catchup with 250 `< snap_lsn` events + 1 `>= snap_lsn` event inside VectorModelSwitcher!
+    import json as _json2
+
+    class _SwMsg:
+        def __init__(self, offset: int, value: bytes) -> None:
+            self.offset = offset
+            self.value = value
+
+    old_sw_lsn = encode_lsn_hex(1, "0/00000010", 1)
+    p0_msgs = [
+        _SwMsg(
+            i,
+            _json2.dumps(
+                CdcEventEnvelope(f"sw_old_{i}", "HEARTBEAT", "0", 1, "0/10", 1, old_sw_lsn, False, 1000, {}).to_dict()
+            ).encode(),
+        )
+        for i in range(250)
+    ] + [
+        _SwMsg(
+            250,
+            _json2.dumps(
+                CdcEventEnvelope(
+                    "sw_delta_new",
+                    "ENTITY_UPSERT",
+                    "ent_pg_delta",
+                    1,
+                    "0/105",
+                    1,
+                    delta_hex_pg,
+                    False,
+                    2000,
+                    {
+                        "entity_id": "ent_pg_delta",
+                        "entity_type": "Company",
+                        "canonical_name": "增量追赶企业",
+                        "entity_status": "VERIFIED",
+                    },
+                ).to_dict()
+            ).encode(),
+        )
+    ]
+
+    class _SwCatchupConsumer:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self._assigned: set[Any] = set()
+            self._pos = {0: 0, 1: 0}
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+        def assign(self, parts: list[Any]) -> None:
+            self._assigned = set(parts)
+
+        def assignment(self) -> set[Any]:
+            return self._assigned
+
+        async def seek_to_beginning(self, tp: Any) -> None:
+            self._pos[tp.partition] = 0
+
+        def seek(self, tp: Any, off: int) -> None:
+            self._pos[tp.partition] = off
+
+        async def offsets_for_times(self, ts_map: dict[Any, int]) -> dict[Any, Any]:
+            return {}
+
+        async def getmany(self, tp: Any = None, max_records: int = 200, **_kw: Any) -> dict[Any, list[_SwMsg]]:
+            if tp is None or tp.partition != 0:
+                return {}
+            cur = self._pos[0]
+            sl = p0_msgs[cur : cur + max_records]
+            self._pos[0] = cur + len(sl)
+            return {tp: sl} if sl else {}
+
+    orig_aiokafka_c = __import__(
+        "kanonrag.storage.kafka_s3.production_bus", fromlist=["AIOKafkaConsumer"]
+    ).AIOKafkaConsumer
+    __import__(
+        "kanonrag.storage.kafka_s3.production_bus", fromlist=["AIOKafkaConsumer"]
+    ).AIOKafkaConsumer = _SwCatchupConsumer
+    try:
+        kbus_sw = KafkaEventBus("localhost:9092", num_partitions=2)
+        wm_ctrl = WatermarkController(pg_settings, pg_bus.cache)
+        from kanonrag.synchronization.mod_2b_view_sync.vector_consumer import DualVectorConsumer
+        from kanonrag.synchronization.mod_2c_reconciler.reconciler import BucketReconciler
+
+        vcons_sw = DualVectorConsumer(pg_settings, kbus_sw, pg_store_sw, rt.spi_client, wm_ctrl)
+        disp_sw = Mod2ACdcDispatcher(pg_settings, pg_store_sw, kbus_sw)
+        comm_sw = TopicCommunityBuilder(pg_store_sw)
+        rec_sw = BucketReconciler(pg_settings, pg_store_sw, pg_bus.graph, pg_bus.cache, disp_sw, comm_sw)
+        pg_switcher = VectorModelSwitcher(pg_settings, pg_store_sw, kbus_sw, rt.spi_client, vcons_sw, rec_sw)
+        sw_res = await pg_switcher.switch_to_model("emb-pg-v3", backfill_page_size=1)
+    finally:
+        __import__(
+            "kanonrag.storage.kafka_s3.production_bus", fromlist=["AIOKafkaConsumer"]
+        ).AIOKafkaConsumer = orig_aiokafka_c
+
+    assert sw_res["snapshot_lsn_hex"] == snap_hex_pg
+    assert replica_reads_during_stage2 == 0
+    # Stage 1 PARTITION OF precedes Stage 2 INSERT INTO kb_graph_embeddings, which precedes Stage 3 USING hnsw!
+    sql_seq = [s for _, s in pg_ops]
+    part_idx = next(i for i, s in enumerate(sql_seq) if "PARTITION OF kb_chunk_embeddings" in s)
+    backfill_idx = next(i for i, s in enumerate(sql_seq) if "INSERT INTO kb_graph_embeddings" in s)
+    hnsw_idx = next(i for i, s in enumerate(sql_seq) if "USING hnsw" in s)
+    assert part_idx < backfill_idx < hnsw_idx
+    # Both Stage 2 snapshot entity (`ent_pg_prov`) AND Stage 4 post-250-old-events delta (`ent_pg_delta`) were embedded!
+    assert upserted_graph_models.count("emb-pg-v3") == 2
+
+    # Verify outbox SCN parity between primary and replica (`MAX(commit_scn) == 42` -> identical LSN!)
+    pg_outbox_store = PostgresRelationalStore(
+        _PgSwitchPool("primary"),  # type: ignore[arg-type]
+        [_PgSwitchPool("replica")],  # type: ignore[arg-type]
+        cdc_mode="outbox",
+    )
+    await pg_outbox_store.refresh_lsn_watermarks(min_interval_ms=0)
+    assert pg_outbox_store.current_flush_lsn_hex() == pg_outbox_store.replica_replay_lsn_hex()
+    assert pg_outbox_store.current_flush_lsn_hex() != ZERO_LSN_HEX
 
 
 @pytest.mark.asyncio
@@ -2554,9 +3441,26 @@ async def test_b35_leiden_auto_triggers_at_2000_staged_chunks_and_weights_cross_
     builder = TopicCommunityBuilder(rt.storage.relational, auto_recompute_staging_threshold=2)
     assert TopicCommunityBuilder(rt.storage.relational)._auto_recompute_threshold == 2000
     await rt.storage.relational.replace_communities_for_category("POLICY", [])
-    async with rt.storage.relational.transaction() as tx:
-        c1 = next(c for c in await tx.list_chunks_by_doc("doc_b35_1") if c.chunk_type == "CLAUSE_BODY")
-        c2 = next(c for c in await tx.list_chunks_by_doc("doc_b35_2") if c.chunk_type == "CLAUSE_BODY")
+    c1 = next(
+        c
+        for c in await rt.storage.relational.list_chunks_by_doc_ro("doc_b35_1")
+        if c.chunk_type == "CLAUSE_BODY"
+    )
+    c2 = next(
+        c
+        for c in await rt.storage.relational.list_chunks_by_doc_ro("doc_b35_2")
+        if c.chunk_type == "CLAUSE_BODY"
+    )
+
+    observed_leiden_weights: list[list[float]] = []
+    orig_run_leiden = builder._run_leiden_partition
+
+    def _spy_leiden(num_nodes: int, edges: list[tuple[int, int]], weights: list[float], gamma: float) -> list[list[int]]:
+        observed_leiden_weights.append(list(weights))
+        return orig_run_leiden(num_nodes, edges, weights, gamma)
+
+    builder._run_leiden_partition = _spy_leiden  # type: ignore[method-assign]
+    rt.storage.relational.last_tx_ops_log.clear()  # type: ignore[attr-defined]
 
     lsn = encode_lsn_hex(1, "0/500", 1)
     await builder.mount_chunk_incremental(
@@ -2567,8 +3471,104 @@ async def test_b35_leiden_auto_triggers_at_2000_staged_chunks_and_weights_cross_
         {"chunk_id": c2.chunk_id, "chunk_type": c2.chunk_type, "doc_category": "POLICY", "section_path": "乙", "tsv_tokens": c2.tsv_tokens},
         lsn,
     )
+    # P1-5: `mount_chunk_incremental` did NOT open a write transaction!
+    assert rt.storage.relational.last_tx_ops_log == []  # type: ignore[attr-defined]
+    # P2-1: Cross-doc `SUPPLEMENTS`/`REFERS_TO` chunk-to-chunk edge weight MUST be `1.0` per SPEC-006 §3.2!
+    assert len(observed_leiden_weights) >= 1
+    assert 1.0 in observed_leiden_weights[0]
+    assert all(w <= 2.0 for w in observed_leiden_weights[0])
+    # Only two chunks (0, 1) and PolicyDoc/Clause entities exist; the direct chunk (0, 1) edge weight must be 1.0!
     l1_comms = await rt.storage.relational.list_active_communities(doc_category="POLICY", level=1)
     assert any(c1.chunk_id in cm.member_chunk_ids and c2.chunk_id in cm.member_chunk_ids for cm in l1_comms)
+
+    # Verify exact `1.0` weight on `(chunk_1, chunk_2)` when no shared entity edge exists + P2-1 dynamic ontology + P2-3 Neo4j union index
+    rt.storage.relational.ontology_rules["CONTROLS_ACTUAL"] = OntologySchemaRule(  # type: ignore[attr-defined]
+        ontology_version="v1.1",
+        rel_type="CONTROLS_ACTUAL",
+        allowed_subj_types=["Person", "Company"],
+        allowed_obj_types=["Company"],
+        exclusivity_policy="TARGET_EXCLUSIVE",
+        ppr_edge_weight=1.0,
+        extract_json_schema={"type": "object"},
+        nli_hypothesis_tpl="{subj_name}实际控制{obj_name}。",
+        is_active=True,
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client2:
+        r_dyn = await client2.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", idem="b35-dyn-rel"),
+            json={
+                "batch_source": "DW",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [
+                    {"entity_id": "ent_b35_ctrl_p", "entity_type": "Person", "canonical_name": "实控人张某", "cert_no": "31010419800101291X"},
+                    {"entity_id": "ent_b35_ctrl_c", "entity_type": "Company", "canonical_name": "被控实业有限公司", "cert_no": "913100001234564821"},
+                ],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_b35_ctrl_p",
+                        "obj_entity_id": "ent_b35_ctrl_c",
+                        "rel_type": "CONTROLS_ACTUAL",
+                        "valid_from": "2026-01-01",
+                    }
+                ],
+            },
+        )
+        assert r_dyn.status_code == 200
+        await rt.sync_once()
+        r_trav_dyn = await client2.post(
+            "/v1/query/subgraph:traverse",
+            headers=_headers("ORG_A"),
+            json={"start_entity_ids": ["ent_b35_ctrl_p"], "max_hops": 1, "rel_types": ["CONTROLS_ACTUAL"]},
+        )
+        assert r_trav_dyn.status_code == 200
+        assert len(r_trav_dyn.json()["verified_edges"]) == 1
+        assert r_trav_dyn.json()["verified_edges"][0]["rel_type"] == "CONTROLS_ACTUAL"
+
+        # Cypher injection in `rel_types` is rejected at schema validation (400)!
+        r_inj = await client2.post(
+            "/v1/query/subgraph:traverse",
+            headers=_headers("ORG_A"),
+            json={"start_entity_ids": ["ent_b35_ctrl_p"], "max_hops": 1, "rel_types": ["LEGAL_REP_OF]->() DETACH DELETE n //"]},
+        )
+        assert r_inj.status_code == 400
+
+    # P2-3: Neo4j wildcard active-edge purge MUST specify relationship union `:LEGAL_REP_OF|...|CONTROLS_ACTUAL` to hit indexes!
+    from kanonrag.storage.neo4j.graph_store import Neo4jGraphStore
+
+    neo_cyphers: list[str] = []
+
+    class _NeoRes35:
+        async def single(self) -> dict[str, Any]:
+            return {"ok": 1}
+
+    class _NeoDrv35:
+        @asynccontextmanager
+        async def session(self, **_kw: Any):
+            class _S:
+                async def run(self, cyp: str, **_p: Any) -> _NeoRes35:
+                    neo_cyphers.append(cyp)
+                    return _NeoRes35()
+
+            yield _S()
+
+    neo_store = Neo4jGraphStore(_NeoDrv35())  # type: ignore[arg-type]
+    await neo_store.apply_fact_upsert(
+        {
+            "fact_id": "fct_dyn_35",
+            "subj_entity_id": "ent_b35_ctrl_p",
+            "obj_entity_id": "ent_b35_ctrl_c",
+            "rel_type": "CONTROLS_ACTUAL",
+            "valid_from": "2026-01-01",
+            "effective_visibility_tier": "PUBLIC_FULL",
+        },
+        encode_lsn_hex(1, "0/600", 1),
+    )
+    await neo_store.apply_fact_archive({"fact_id": "fct_dyn_35", "rel_type": "*"}, encode_lsn_hex(1, "0/601", 1))
+    assert "OPTIONAL MATCH ()-[r_act:LEGAL_REP_OF|" in neo_cyphers[-1]
+    assert "CONTROLS_ACTUAL" in neo_cyphers[-1]
+    assert "OPTIONAL MATCH ()-[r_act {fact_id: $fact_id}]->()" not in neo_cyphers[-1]
 
 
 # ==============================================================================
@@ -2603,17 +3603,23 @@ async def test_b36_redis_append_session_failure_and_slow_audit_db_do_not_fail_or
         # Non-blocking background audit flush returns well before the 350ms slow DB insert!
         assert elapsed_ms < 250.0
 
-    # GW-WRITE `/healthz` returns 200 even when Redis `ping()` returns False
+    # GW-WRITE `/healthz` returns 200 even when Redis `get_dual_watermarks()` (the REAL method called by `/healthz`!) raises!
     w_rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone", gateway_role="write"))
+    wm_probe_calls = 0
 
-    async def _dead_redis_ping() -> bool:
+    async def _dead_get_dual_watermarks() -> tuple[str, str]:
+        nonlocal wm_probe_calls
+        wm_probe_calls += 1
         raise ConnectionError("Redis unreachable")
 
-    w_rt.storage.cache.ping = _dead_redis_ping  # type: ignore[method-assign]
+    w_rt.storage.cache.get_dual_watermarks = _dead_get_dual_watermarks  # type: ignore[method-assign]
     w_app = create_app(runtime=w_rt)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=w_app), base_url="http://w") as wclient:
         rh = await wclient.get("/healthz")
         assert rh.status_code == 200
+        assert wm_probe_calls == 1
+        assert rh.json()["graph_lsn"] == ZERO_LSN_HEX
+        assert rh.json()["doc_lsn"] == ZERO_LSN_HEX
 
 
 @pytest.mark.asyncio
@@ -2695,6 +3701,46 @@ async def test_b37_audit_spillover_replay_preserves_concurrent_appends_without_l
     mp_tids = {lg.trace_id for lg in await mem.relational.list_audit_logs(limit=100)}
     expected_mp = {f"mpA_{i}" for i in range(15)} | {f"mpB_{i}" for i in range(15)}
     assert expected_mp.issubset(mp_tids)
+
+    # P1-3: Dual concurrent `replay_spillover_to_db` coroutines (across two separate processor instances!)
+    # + concurrent mid-flight appends MUST produce ZERO duplicate DB insert attempts and ZERO lost lines!
+    spill_dual = tmp_path / "audit_dual_replay.jsonl"
+    cfg_dual = KanonSettings(runtime_mode="standalone", audit_spillover_path=str(spill_dual))
+    mem_dual = create_standalone_storage_bundle()
+    replayer_1 = AuditAndSessionPostProcessor(cfg_dual, mem_dual.relational, mem_dual.cache)
+    replayer_2 = AuditAndSessionPostProcessor(cfg_dual, mem_dual.relational, mem_dual.cache)
+
+    for i in range(20):
+        replayer_1._spillover_to_disk(_mk_rec(f"dual_init_{i}"))
+
+    raw_inserted_trace_ids: list[str] = []
+    orig_dual_insert = mem_dual.relational.insert_audit_logs
+    append_counter = 0
+
+    async def _slow_dual_insert(batch: list[AuditLogRecord]) -> None:
+        nonlocal append_counter
+        raw_inserted_trace_ids.extend(r.trace_id for r in batch)
+        await asyncio.sleep(0.03)
+        if append_counter < 5:
+            replayer_2._spillover_to_disk(_mk_rec(f"dual_live_{append_counter}"))
+            append_counter += 1
+        await orig_dual_insert(batch)
+
+    mem_dual.relational.insert_audit_logs = _slow_dual_insert  # type: ignore[method-assign]
+    c1_cnt, c2_cnt = await asyncio.gather(
+        replayer_1.replay_spillover_to_db(max_items=12),
+        replayer_2.replay_spillover_to_db(max_items=12),
+    )
+    assert c1_cnt + c2_cnt >= 20
+    while spill_dual.exists():
+        await asyncio.gather(
+            replayer_1.replay_spillover_to_db(max_items=10),
+            replayer_2.replay_spillover_to_db(max_items=10),
+        )
+    expected_dual = {f"dual_init_{i}" for i in range(20)} | {f"dual_live_{j}" for j in range(append_counter)}
+    # ZERO duplicate DB writes across concurrent replayers AND ZERO lost lines!
+    assert len(raw_inserted_trace_ids) == len(set(raw_inserted_trace_ids))
+    assert set(raw_inserted_trace_ids) == expected_dual
 
 
 @pytest.mark.asyncio
@@ -3179,3 +4225,480 @@ async def test_b42_followup_recall_caps_clue_detection_within_80ms_backfills_par
         )
         assert r_timeout.status_code == 200
         assert "FOLLOWUP_RECALL" in r_timeout.json()["degraded_operators"]
+
+
+# ==============================================================================
+# Group 6: Dedicated Regression Suites for P0-2, P0-4, and P1-2
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_p0_2_gateway_never_grabs_cdc_leader_lock_and_multi_worker_holds_session_lock_across_ack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0-2 (#11/#24): GW-READ/GW-WRITE never acquire PG advisory locks; `_run_worker_cli` & `serve --with-workers` hold persistent session locks across Kafka publish & ack."""
+    from kanonrag.cli import _run_worker_cli
+
+    held_locks: dict[int, int] = {}
+    outbox_rows = [
+        {
+            "created_date": date.today(),
+            "event_id": 1,
+            "commit_scn": 1,
+            "tx_op_seq": 1,
+            "routing_key": "ent_lock_1",
+            "event_type": "ENTITY_UPSERT",
+            "payload": {
+                "entity_id": "ent_lock_1",
+                "entity_type": "Company",
+                "canonical_name": "锁测试企业一",
+                "entity_status": "VERIFIED",
+            },
+        },
+        {
+            "created_date": date.today(),
+            "event_id": 2,
+            "commit_scn": 2,
+            "tx_op_seq": 1,
+            "routing_key": "ent_lock_2",
+            "event_type": "ENTITY_UPSERT",
+            "payload": {
+                "entity_id": "ent_lock_2",
+                "entity_type": "Company",
+                "canonical_name": "锁测试企业二",
+                "entity_status": "VERIFIED",
+            },
+        },
+    ]
+    cursor_db: dict[str, tuple[int, int]] = {}
+
+    class _AdvisoryConn:
+        _next_pid = 100
+
+        def __init__(self) -> None:
+            _AdvisoryConn._next_pid += 1
+            self.pid = _AdvisoryConn._next_pid
+            self.closed = False
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def fetchval(self, sql: str, *args: Any) -> Any:
+            if "pg_try_advisory_lock" in sql:
+                lk = int(args[0])
+                owner = held_locks.get(lk)
+                if owner is None or owner == self.pid:
+                    held_locks[lk] = self.pid
+                    return True
+                return False
+            if "pg_stat_activity" in sql:
+                return None
+            return None
+
+        async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+            if "FROM kb_outbox_consumer_cursor" in sql:
+                sid = str(args[0])
+                if sid in cursor_db:
+                    return {"last_scn": cursor_db[sid][0], "last_seq": cursor_db[sid][1]}
+            return None
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            if "FROM kb_outbox_events" in sql:
+                last_scn, last_seq, lim = int(args[0]), int(args[1]), int(args[2])
+                return [
+                    r
+                    for r in outbox_rows
+                    if (r["commit_scn"], r["tx_op_seq"]) > (last_scn, last_seq)
+                ][:lim]
+            return []
+
+        async def execute(self, sql: str, *args: Any) -> str:
+            if "pg_advisory_unlock" in sql:
+                lk = int(args[0])
+                if held_locks.get(lk) == self.pid:
+                    held_locks.pop(lk, None)
+            elif "INSERT INTO kb_outbox_consumer_cursor" in sql:
+                cursor_db[str(args[0])] = (int(args[1]), int(args[2]))
+            return "OK"
+
+    class _AdvisoryPool:
+        @asynccontextmanager
+        async def acquire(self):
+            c = _AdvisoryConn()
+            try:
+                yield c
+            finally:
+                c.closed = True
+                for lk, owner in list(held_locks.items()):
+                    if owner == c.pid:
+                        held_locks.pop(lk, None)
+
+    pool = _AdvisoryPool()
+
+    # 1. Verify production GW-READ / GW-WRITE (`enable_background_workers=False`) NEVER grab the advisory lock!
+    prod_cfg = KanonSettings(
+        runtime_mode="production",
+        gateway_role="write",
+        sync_cdc_partitions=4,
+        kms_cert_hmac_key_hex="22" * 32,
+        kms_cert_aes_key_hex="33" * 32,
+        governance_override_secret="prod-secret-p02-xyz",
+    )
+
+    async def _fake_build_prod(cfg: KanonSettings):
+        b = create_standalone_storage_bundle(num_partitions=cfg.sync_cdc_partitions)
+        sc = OutboxGapBarrierScanner(pool)  # type: ignore[arg-type]
+        return b, [sc], sc
+
+    monkeypatch.setattr("kanonrag.app.build_production_storage_bundle", _fake_build_prod)
+    monkeypatch.setattr("kanonrag.cli.build_production_storage_bundle", _fake_build_prod)
+    monkeypatch.setattr("kanonrag.app.DualModelConnectionPools", lambda _url: None)
+
+    gw_app = create_app(settings=prod_cfg, enable_background_workers=False)
+    async with gw_app.router.lifespan_context(gw_app):
+        # While GW-WRITE is alive and serving, lock 90481002 MUST be completely free!
+        assert held_locks == {}
+        # A standalone CLI worker running concurrently while GW-WRITE is up MUST acquire leadership & drain events!
+        worker_summary = await _run_worker_cli(prod_cfg, once=True)
+        assert worker_summary is not None
+        assert int(worker_summary["cdc_dispatched"]) == 2
+    assert held_locks == {}
+    cursor_db.clear()
+
+    # 2. Verify two concurrent workers with slow Kafka publishing NEVER double-pull or prematurely unlock before `ack_dispatched`!
+    shared_bus = create_standalone_storage_bundle(num_partitions=4)
+    published_ids: list[str] = []
+    orig_pub = shared_bus.bus.publish_cdc_event
+
+    async def _slow_kafka_pub(pid: int, env: CdcEventEnvelope) -> None:
+        # Yield to event loop BEFORE ack_dispatched so Worker 2 runs mid-flight!
+        await asyncio.sleep(0.03)
+        if env.event_type != "HEARTBEAT":
+            published_ids.append(env.routing_key)
+        await orig_pub(pid, env)
+
+    shared_bus.bus.publish_cdc_event = _slow_kafka_pub  # type: ignore[method-assign]
+    sc_1 = OutboxGapBarrierScanner(pool, state_cache=shared_bus.cache)  # type: ignore[arg-type]
+    sc_2 = OutboxGapBarrierScanner(pool, state_cache=shared_bus.cache)  # type: ignore[arg-type]
+    assert await sc_1.start_leader_session() is True
+    assert await sc_2.start_leader_session() is False
+
+    w_cfg = KanonSettings(runtime_mode="standalone", sync_cdc_partitions=4)
+    disp_1 = Mod2ACdcDispatcher(w_cfg, shared_bus.relational, shared_bus.bus, outbox_scanner=sc_1)
+    disp_2 = Mod2ACdcDispatcher(w_cfg, shared_bus.relational, shared_bus.bus, outbox_scanner=sc_2)
+
+    d1, d2 = await asyncio.gather(
+        disp_1.poll_and_dispatch_once(limit=10),
+        disp_2.poll_and_dispatch_once(limit=10),
+    )
+    assert (d1, d2) == (2, 0)
+    assert published_ids == ["ent_lock_1", "ent_lock_2"]
+    # Non-leader disp_2 MUST emit 0 heartbeats!
+    assert await disp_2.emit_idle_heartbeats(force_all=True) == 0
+    await sc_1.close()
+    await sc_2.close()
+
+
+@pytest.mark.asyncio
+async def test_p0_4_idle_heartbeats_never_advance_past_uncommitted_gap_or_undrained_backlog() -> None:
+    """P0-4 (#11/#24/#26/#29): `emit_idle_heartbeats` pauses during `<3000ms` gap wait or undrained batch limit, and uses `safe_dispatched_lsn_hex` rather than primary `current_flush_lsn_hex()`."""
+    gap_active = True
+    outbox_rows: list[dict[str, Any]] = [
+        {
+            "created_date": date.today(),
+            "event_id": 1,
+            "commit_scn": 1,
+            "tx_op_seq": 1,
+            "routing_key": "ent_1",
+            "event_type": "ENTITY_UPSERT",
+            "payload": {"entity_id": "ent_1"},
+        },
+        # SCN=2 is still uncommitted in an active PG transaction; SCN=3 committed early!
+        {
+            "created_date": date.today(),
+            "event_id": 3,
+            "commit_scn": 3,
+            "tx_op_seq": 1,
+            "routing_key": "ent_3",
+            "event_type": "ENTITY_UPSERT",
+            "payload": {"entity_id": "ent_3"},
+        },
+    ]
+
+    class _GapConn:
+        def is_closed(self) -> bool:
+            return False
+
+        async def fetchval(self, sql: str, *args: Any) -> Any:
+            if "pg_try_advisory_lock" in sql:
+                return True
+            if "pg_stat_activity" in sql:
+                return 1 if gap_active else None
+            return None
+
+        async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+            return None
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            last_scn, last_seq, lim = int(args[0]), int(args[1]), int(args[2])
+            rows = [
+                r
+                for r in sorted(outbox_rows, key=lambda x: (x["commit_scn"], x["tx_op_seq"]))
+                if (r["commit_scn"], r["tx_op_seq"]) > (last_scn, last_seq)
+            ]
+            return rows[:lim]
+
+        async def execute(self, sql: str, *args: Any) -> str:
+            return "OK"
+
+    class _GapPool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _GapConn()
+
+    bundle = create_standalone_storage_bundle(num_partitions=4)
+    # Simulate primary `current_flush_lsn_hex()` WAY ahead at SCN=50!
+    inflated_primary_lsn = encode_lsn_hex(1, 50, 0xFFFFF)
+    bundle.relational._flush_lsn_hex = inflated_primary_lsn  # type: ignore[attr-defined]
+
+    scanner = OutboxGapBarrierScanner(_GapPool(), gap_timeout_ms=3000, state_cache=bundle.cache)  # type: ignore[arg-type]
+    await scanner.start_leader_session()
+    cfg = KanonSettings(runtime_mode="standalone", sync_cdc_partitions=4)
+    disp = Mod2ACdcDispatcher(cfg, bundle.relational, bundle.bus, outbox_scanner=scanner)
+
+    # 1. Poll 1: SCN=1 is dispatched, then scanner hits `<3000ms` gap at SCN=2 -> `is_drained` MUST be False!
+    d1 = await disp.poll_and_dispatch_once(limit=10)
+    assert d1 == 1
+    assert scanner.is_drained is False
+    # `emit_idle_heartbeats` MUST return 0 and NEVER broadcast `inflated_primary_lsn`!
+    assert await disp.emit_idle_heartbeats(force_all=True) == 0
+
+    # 2. SCN=2 commits + SCN=4, 5 arrive -> poll with `limit=2` dispatches SCN=2, 3 (`len(rows) == limit` -> backlog remains!)
+    gap_active = False
+    outbox_rows.extend(
+        [
+            {"created_date": date.today(), "event_id": 2, "commit_scn": 2, "tx_op_seq": 1, "routing_key": "ent_2", "event_type": "ENTITY_UPSERT", "payload": {"entity_id": "ent_2"}},
+            {"created_date": date.today(), "event_id": 4, "commit_scn": 4, "tx_op_seq": 1, "routing_key": "ent_4", "event_type": "ENTITY_UPSERT", "payload": {"entity_id": "ent_4"}},
+            {"created_date": date.today(), "event_id": 5, "commit_scn": 5, "tx_op_seq": 1, "routing_key": "ent_5", "event_type": "ENTITY_UPSERT", "payload": {"entity_id": "ent_5"}},
+        ]
+    )
+    d2 = await disp.poll_and_dispatch_once(limit=2)
+    assert d2 == 2
+    assert scanner.is_drained is False
+    assert await disp.emit_idle_heartbeats(force_all=True) == 0
+
+    # 3. Drain remaining SCN=4, 5 with `limit=10` (`len(rows)=2 < 10`, no gap, acked -> `is_drained == True`!)
+    d3 = await disp.poll_and_dispatch_once(limit=10)
+    assert d3 == 2
+    assert scanner.is_drained is True
+    hb_sent = await disp.emit_idle_heartbeats(force_all=True)
+    assert hb_sent == 4
+    expected_safe_lsn = encode_lsn_hex(1, 5, 1)
+    assert scanner.safe_dispatched_lsn_hex == expected_safe_lsn
+    for p in range(4):
+        last_ev = bundle.bus.partitions[p][-1]  # type: ignore[attr-defined]
+        assert last_ev.event_type == "HEARTBEAT"
+        # Heartbeat MUST carry `safe_dispatched_lsn_hex` (SCN=5), NEVER `inflated_primary_lsn` (SCN=50)!
+        assert last_ev.lsn_hex == expected_safe_lsn
+        assert last_ev.lsn_hex < inflated_primary_lsn
+    await scanner.close()
+
+
+@pytest.mark.asyncio
+async def test_p1_2_doc_parse_crash_before_ack_preserves_offset_and_recovers_stalled_parsing_docs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2 (#9/#16/#19): `poll_doc_parse_tasks` never commits before `ack_doc_parse_task`; stalled `PARSING` docs (>10min) are recovered."""
+    import json as _json3
+
+    from aiokafka import TopicPartition
+
+    class _DocMsg:
+        def __init__(self, offset: int, value: bytes) -> None:
+            self.offset = offset
+            self.value = value
+
+    doc_tp = TopicPartition("kb.doc.parse.v1", 0)
+    committed_offsets: list[dict[Any, int]] = []
+    sought_offsets: list[tuple[Any, int]] = []
+    doc_stream = [
+        _DocMsg(
+            7,
+            _json3.dumps(
+                {
+                    "doc_id": "doc_p12_crash",
+                    "content_uri": "s3://kb-raw-docs/raw/p12.md",
+                    "content_sha256": "",
+                    "doc_category": "POLICY",
+                    "provenance_type": "POLICY_ORIGINAL",
+                    "trace_id": "tr_p12",
+                }
+            ).encode(),
+        )
+    ]
+
+    class _DocConsumer:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self._pos = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+        async def getmany(self, **_kw: Any) -> dict[Any, list[_DocMsg]]:
+            if self._pos >= len(doc_stream):
+                return {}
+            m = doc_stream[self._pos]
+            self._pos += 1
+            return {doc_tp: [m]}
+
+        async def commit(self, offsets: dict[Any, int]) -> None:
+            committed_offsets.append(offsets)
+
+        def seek(self, tp: Any, off: int) -> None:
+            sought_offsets.append((tp, off))
+            self._pos = 0
+
+    monkeypatch.setattr("kanonrag.storage.kafka_s3.production_bus.AIOKafkaConsumer", _DocConsumer)
+
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    md_bytes = "第一章 崩溃恢复规范\n\n第一条 严禁提前提交偏移量。\n".encode()
+    md_sha = hashlib.sha256(md_bytes).hexdigest()
+    md_uri = await rt.storage.objects.put_object("kb-raw-docs", "raw/p12.md", md_bytes)
+    doc_stream[0] = _DocMsg(
+        7,
+        _json3.dumps(
+            {
+                "doc_id": "doc_p12_crash",
+                "content_uri": md_uri,
+                "content_sha256": md_sha,
+                "doc_category": "POLICY",
+                "provenance_type": "POLICY_ORIGINAL",
+                "trace_id": "tr_p12",
+            }
+        ).encode(),
+    )
+
+    from kanonrag.core.domain.models import DocumentRecord, StepJournalRecord
+
+    now = datetime.now(UTC)
+    async with rt.storage.relational.transaction() as tx:
+        await tx.upsert_document(
+            DocumentRecord(
+                doc_id="doc_p12_crash",
+                doc_title="崩溃恢复测试制度",
+                masked_doc_title="测试制度",
+                doc_no="崩发〔2026〕1号",
+                doc_category="POLICY",
+                provenance_type="POLICY_ORIGINAL",
+                visibility_tier="PUBLIC_FULL",
+                org_code="ORG_A",
+                acl_roles=["ROLE_ANALYST"],
+                ocr_confidence=1.0,
+                ingest_status="QUEUED",
+                publish_date=date(2026, 1, 1),
+                valid_from=date(2026, 1, 1),
+                valid_to=None,
+                content_uri=md_uri,
+                content_sha256=md_sha,
+                ingested_at=now,
+                invalidated_at=None,
+            )
+        )
+
+    kbus = KafkaEventBus("localhost:9092", num_partitions=4)
+    rt.mod_1b._bus = kbus
+    orig_extract = rt.spi_client.extract_offline
+    crash_first = True
+
+    async def _crash_mid_parsing(*a: Any, **kw: Any) -> list[dict[str, Any]]:
+        nonlocal crash_first
+        if crash_first:
+            crash_first = False
+            raise RuntimeError("worker OOM crash mid-PARSING")
+        return await orig_extract(*a, **kw)
+
+    rt.spi_client.extract_offline = _crash_mid_parsing  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await rt.mod_1b.drain_queue_once()
+
+    # Document entered PARSING, crashed in Stage 3, and Kafka offset was NEVER committed!
+    assert rt.storage.relational.documents["doc_p12_crash"].ingest_status == "PARSING"  # type: ignore[attr-defined]
+    assert committed_offsets == []
+    assert sought_offsets == [(doc_tp, 7)]
+
+    # Retry `drain_queue_once()` -> resumes from Stage 3, completes INDEXED, and NOW commits `{doc_tp: 8}`!
+    res_retry = await rt.mod_1b.drain_queue_once()
+    assert res_retry == [("doc_p12_crash", "INDEXED")]
+    assert committed_offsets == [{doc_tp: 8}]
+
+    # Also verify `requeue_stuck_documents` recovers stalled `PARSING` (>10min) while sparing active `PARSING` (1min ago)!
+    stale_ts = datetime.now(UTC) - timedelta(minutes=15)
+    fresh_ts = datetime.now(UTC) - timedelta(minutes=1)
+    async with rt.storage.relational.transaction() as tx:
+        for did, ts in (("doc_p12_stale_parsing", stale_ts), ("doc_p12_fresh_parsing", fresh_ts)):
+            await tx.upsert_document(
+                DocumentRecord(
+                    doc_id=did,
+                    doc_title=did,
+                    masked_doc_title=did,
+                    doc_no=None,
+                    doc_category="POLICY",
+                    provenance_type="POLICY_ORIGINAL",
+                    visibility_tier="PUBLIC_FULL",
+                    org_code="ORG_A",
+                    acl_roles=["ROLE_ANALYST"],
+                    ocr_confidence=1.0,
+                    ingest_status="PARSING",
+                    publish_date=date(2026, 1, 1),
+                    valid_from=date(2026, 1, 1),
+                    valid_to=None,
+                    content_uri=md_uri,
+                    content_sha256=md_sha,
+                    ingested_at=ts,
+                    invalidated_at=None,
+                )
+            )
+            await tx.upsert_step_journal(
+                StepJournalRecord(
+                    doc_id=did,
+                    step_name="SOURCE_CHECK",
+                    content_sha256=md_sha,
+                    step_status="SUCCEEDED",
+                    artifact_payload={},
+                    updated_at=ts,
+                )
+            )
+
+    mem_bus = create_standalone_storage_bundle().bus
+    rt.mod_1b._bus = mem_bus
+    recovered = await rt.mod_1b.requeue_stuck_documents(
+        max_age_seconds=120, parsing_max_age_seconds=600
+    )
+    assert recovered == 1
+    polled_requeued = await mem_bus.poll_doc_parse_tasks()
+    assert [t["doc_id"] for t in polled_requeued] == ["doc_p12_stale_parsing"]
+
+    # Verify PostgresRelationalStore SQL includes `ingest_status = 'PARSING'` and `kb_ingestion_step_journal` check
+    pg_stuck_sqls: list[str] = []
+
+    class _StuckConn:
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            pg_stuck_sqls.append(sql)
+            return []
+
+    class _StuckPool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _StuckConn()
+
+    pg_stuck_store = PostgresRelationalStore(_StuckPool(), [])  # type: ignore[arg-type]
+    await pg_stuck_store.list_stuck_queued_documents(
+        datetime.now(UTC) - timedelta(minutes=2),
+        parsing_older_than=datetime.now(UTC) - timedelta(minutes=10),
+    )
+    assert len(pg_stuck_sqls) == 1
+    assert "d.ingest_status = 'PARSING'" in pg_stuck_sqls[0]
+    assert "kb_ingestion_step_journal" in pg_stuck_sqls[0]

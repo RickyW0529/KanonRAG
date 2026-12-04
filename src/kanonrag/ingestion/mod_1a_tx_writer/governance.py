@@ -36,7 +36,9 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     apply_bitemporal_facts_in_tx,
     build_entity_cdc_envelope,
     build_fact_cdc_envelope,
+    cap_visibility_by_policy_endpoints,
     derive_entity_visibility,
+    intersect_document_visibility,
     intervals_overlap,
     resolve_tx_merge_chain,
 )
@@ -221,6 +223,7 @@ async def execute_supersede_in_tx(
             await tx.upsert_entity(ent_locked)
             await tx.emit_cdc_event(env_ent)
 
+        sup_tier, sup_orgs, sup_roles = intersect_document_visibility(new_doc, old_doc)
         await apply_bitemporal_facts_in_tx(
             tx,
             op_counter,
@@ -233,9 +236,9 @@ async def execute_supersede_in_tx(
                     authority_rank=80,
                     valid_from=effective_end_date,
                     valid_to=None,
-                    base_visibility_tier=new_doc.visibility_tier,
-                    base_owner_org_codes=[new_doc.org_code],
-                    base_acl_roles=list(new_doc.acl_roles),
+                    base_visibility_tier=sup_tier,
+                    base_owner_org_codes=sup_orgs,
+                    base_acl_roles=sup_roles,
                 )
             ],
             locked_ents,
@@ -273,6 +276,9 @@ async def execute_supersede_in_tx(
                     base_roles=f.base_acl_roles,
                     active_chunks=active_surviving,
                     has_structured_support=has_structured,
+                )
+                eff_tier, eff_orgs, eff_roles = await cap_visibility_by_policy_endpoints(
+                    tx, s_ent, o_ent, (eff_tier, eff_orgs, eff_roles)
                 )
                 f.effective_visibility_tier = eff_tier
                 f.owner_org_codes = eff_orgs
@@ -1191,9 +1197,13 @@ async def execute_review_decision_in_tx(
             overlaps = [e for e in scope if intervals_overlap(vf, vt, e.valid_from, e.valid_to)]
             rank = max([rank, 100, *(e.authority_rank for e in overlaps)])
 
-    base_tier = doc.visibility_tier if doc else VisibilityTier.PUBLIC_FULL.value
-    base_orgs = [doc.org_code] if doc else []
-    base_roles = list(doc.acl_roles) if doc else []
+    base_tier = (
+        doc.visibility_tier
+        if doc
+        else str(cand.get("effective_visibility_tier") or VisibilityTier.PUBLIC_FULL.value)
+    )
+    base_orgs = [doc.org_code] if doc else list(cand.get("owner_org_codes") or [])
+    base_roles = list(doc.acl_roles) if doc else list(cand.get("effective_acl_roles") or [])
 
     await apply_bitemporal_facts_in_tx(
         tx,

@@ -22,7 +22,7 @@ from kanonrag.core.codecs.lsn import (
     int_to_pg_lsn,
     validate_lsn_hex,
 )
-from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES
+from kanonrag.core.domain.enums import is_safe_rel_type
 from kanonrag.core.domain.errors import ErrorCode, KanonError
 from kanonrag.core.domain.models import (
     DEFAULT_ONTOLOGY_RULES,
@@ -603,13 +603,25 @@ class InMemoryRelationalStore:
         return {k: copy.deepcopy(v) for k, v in self.ontology_rules.items() if v.is_active}
 
     async def list_stuck_queued_documents(
-        self, older_than: datetime, limit: int = 100
+        self,
+        older_than: datetime,
+        limit: int = 100,
+        *,
+        parsing_older_than: datetime | None = None,
     ) -> list[DocumentRecord]:
-        stuck = [
-            copy.deepcopy(d)
-            for d in self.documents.values()
-            if d.ingest_status == "QUEUED" and d.ingested_at <= older_than
-        ]
+        stuck: list[DocumentRecord] = []
+        for d in self.documents.values():
+            if d.ingest_status == "QUEUED" and d.ingested_at <= older_than:
+                stuck.append(copy.deepcopy(d))
+            elif parsing_older_than is not None and d.ingest_status == "PARSING":
+                j_times = [
+                    rec.updated_at
+                    for (jdid, _, jsha), rec in self.step_journals.items()
+                    if jdid == d.doc_id and jsha == d.content_sha256
+                ]
+                last_upd = max(j_times) if j_times else d.ingested_at
+                if last_upd <= parsing_older_than:
+                    stuck.append(copy.deepcopy(d))
         stuck.sort(key=lambda d: d.ingested_at)
         return stuck[:limit]
 
@@ -639,7 +651,13 @@ class InMemoryRelationalStore:
             record
         )
 
-    async def ensure_embedding_model_partition(self, model_id: str) -> None:
+    async def ensure_embedding_model_partition(
+        self, model_id: str, *, build_indexes: bool = True
+    ) -> None:
+        self.chunk_embeddings.setdefault(model_id, {})
+        self.graph_embeddings.setdefault(model_id, {})
+
+    async def build_embedding_model_indexes(self, model_id: str) -> None:
         self.chunk_embeddings.setdefault(model_id, {})
         self.graph_embeddings.setdefault(model_id, {})
 
@@ -848,7 +866,7 @@ class InMemoryRelationalStore:
         return scored[:limit]
 
     async def find_entity_by_cert_hmac_ro(
-        self, entity_type: str, cert_no_hmac: str
+        self, entity_type: str, cert_no_hmac: str, *, use_primary: bool = False
     ) -> EntityRecord | None:
         matches = [
             copy.deepcopy(e)
@@ -861,7 +879,7 @@ class InMemoryRelationalStore:
         return matches[0]
 
     async def find_entities_by_name_or_alias_ro(
-        self, entity_type: str, norm_name: str
+        self, entity_type: str, norm_name: str, *, use_primary: bool = False
     ) -> list[EntityRecord]:
         return [
             copy.deepcopy(e)
@@ -872,7 +890,7 @@ class InMemoryRelationalStore:
         ]
 
     async def list_chunks_by_doc_ro(
-        self, doc_id: str, active_only: bool = True
+        self, doc_id: str, active_only: bool = True, *, use_primary: bool = False
     ) -> list[ChunkRecord]:
         return [
             copy.deepcopy(c)
@@ -880,7 +898,9 @@ class InMemoryRelationalStore:
             if c.doc_id == doc_id and (not active_only or c.is_active)
         ]
 
-    async def find_documents_by_no_or_title_ro(self, token: str) -> list[DocumentRecord]:
+    async def find_documents_by_no_or_title_ro(
+        self, token: str, *, use_primary: bool = False
+    ) -> list[DocumentRecord]:
         return [
             copy.deepcopy(d)
             for d in self.documents.values()
@@ -888,7 +908,7 @@ class InMemoryRelationalStore:
         ]
 
     async def resolve_entity_chain(
-        self, entity_id: str, max_hops: int = 8
+        self, entity_id: str, max_hops: int = 8, *, use_primary: bool = False
     ) -> tuple[EntityRecord | None, str | None]:
         cur_id = entity_id
         redirected_from: str | None = None
@@ -912,6 +932,30 @@ class InMemoryRelationalStore:
             code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
             message=f"Entity merge chain exceeded {max_hops} hops",
         )
+
+    async def list_facts_for_entities_ro(
+        self, entity_ids: list[str], *, use_primary: bool = False
+    ) -> list[FactRecord]:
+        eset = set(entity_ids)
+        if not eset:
+            return []
+        return [
+            copy.deepcopy(f)
+            for f in self.facts.values()
+            if f.subj_entity_id in eset or f.obj_entity_id in eset
+        ]
+
+    async def list_active_facts_referencing_chunks_ro(
+        self, chunk_ids: list[str], *, use_primary: bool = False
+    ) -> list[FactRecord]:
+        cset = set(chunk_ids)
+        if not cset:
+            return []
+        return [
+            copy.deepcopy(f)
+            for f in self.facts.values()
+            if f.valid_to is None and bool(cset.intersection(f.source_chunk_ids))
+        ]
 
     async def find_active_1_to_2_hop_org_matches(
         self,
@@ -1009,7 +1053,7 @@ class InMemoryRelationalStore:
         return results
 
     async def query_reference_facts_for_entities(
-        self, clause_or_doc_entity_ids: list[str]
+        self, clause_or_doc_entity_ids: list[str], predicate: SecurityFilterPredicate
     ) -> list[FactRecord]:
         eset = set(clause_or_doc_entity_ids)
         if not eset:
@@ -1021,6 +1065,9 @@ class InMemoryRelationalStore:
             and not f.is_masked
             and f.rel_type in ("SUPPLEMENTS", "REFERS_TO")
             and (f.subj_entity_id in eset or f.obj_entity_id in eset)
+            and predicate.allow_graph_or_fact(
+                f.effective_visibility_tier, f.owner_org_codes, f.effective_acl_roles
+            )
         ]
 
     async def search_chunks_lexical(
@@ -1180,7 +1227,9 @@ class InMemoryRelationalStore:
     async def get_chunks_map(self, chunk_ids: list[str]) -> dict[str, ChunkRecord]:
         return {cid: copy.deepcopy(self.chunks[cid]) for cid in chunk_ids if cid in self.chunks}
 
-    async def get_documents_map(self, doc_ids: list[str]) -> dict[str, DocumentRecord]:
+    async def get_documents_map(
+        self, doc_ids: list[str], *, use_primary: bool = False
+    ) -> dict[str, DocumentRecord]:
         return {
             did: copy.deepcopy(self.documents[did]) for did in doc_ids if did in self.documents
         }
@@ -1201,8 +1250,8 @@ class InMemoryRelationalStore:
 
     async def iter_snapshot_batches_for_backfill(
         self, page_size: int = 500
-    ) -> AsyncIterator[tuple[str, str, list[Any]]]:
-        """Yield bounded cursor pages `(kind, snap_lsn, batch)` to avoid full-table OOM (#25)."""
+    ) -> AsyncIterator[tuple[str, str, list[Any], dict[str, Any]]]:
+        """Yield bounded cursor pages `(kind, snap_lsn, batch, aux)` to avoid full-table OOM (#25)."""
         step = max(1, int(page_size))
         async with self._lock:
             snap_lsn = self._flush_lsn_hex
@@ -1214,15 +1263,63 @@ class InMemoryRelationalStore:
                 if f.valid_to is None and not f.is_masked
             )
             c_snap = {cid: copy.deepcopy(self.chunks[cid]) for cid in c_ids}
-            e_snap = {eid: copy.deepcopy(self.entities[eid]) for eid in e_ids}
+            all_e_snap = {eid: copy.deepcopy(e) for eid, e in self.entities.items()}
+            e_snap = {eid: all_e_snap[eid] for eid in e_ids}
+            all_f_snap = [copy.deepcopy(f) for f in self.facts.values()]
             f_snap = {fid: copy.deepcopy(self.facts[fid]) for fid in f_ids}
-        yield "META", snap_lsn, []
+            d_snap = {did: copy.deepcopy(d) for did, d in self.documents.items()}
+        yield "META", snap_lsn, [], {}
         for i in range(0, len(c_ids), step):
-            yield "CHUNK", snap_lsn, [c_snap[cid] for cid in c_ids[i : i + step]]
+            yield "CHUNK", snap_lsn, [c_snap[cid] for cid in c_ids[i : i + step]], {}
         for i in range(0, len(e_ids), step):
-            yield "ENTITY", snap_lsn, [e_snap[eid] for eid in e_ids[i : i + step]]
+            epage = [e_snap[eid] for eid in e_ids[i : i + step]]
+            edids = {
+                a.removeprefix("DOC_ID:")
+                for e in epage
+                for a in e.normalized_aliases
+                if a.startswith("DOC_ID:") and a.removeprefix("DOC_ID:")
+            }
+            edocs = {did: d_snap[did] for did in edids if did in d_snap}
+            prov_set = {e.entity_id for e in epage if e.entity_status == "PROVISIONAL"}
+            f_by_ent: dict[str, list[FactRecord]] = {}
+            if prov_set:
+                for pf in all_f_snap:
+                    if pf.subj_entity_id in prov_set:
+                        f_by_ent.setdefault(pf.subj_entity_id, []).append(pf)
+                    if pf.obj_entity_id in prov_set and pf.obj_entity_id != pf.subj_entity_id:
+                        f_by_ent.setdefault(pf.obj_entity_id, []).append(pf)
+            yield "ENTITY", snap_lsn, epage, {"docs_map": edocs, "facts_by_ent": f_by_ent}
         for i in range(0, len(f_ids), step):
-            yield "FACT", snap_lsn, [f_snap[fid] for fid in f_ids[i : i + step]]
+            fpage = [f_snap[fid] for fid in f_ids[i : i + step]]
+            ep_ids = {f.subj_entity_id for f in fpage} | {f.obj_entity_id for f in fpage}
+            ep_map = {eid: all_e_snap[eid] for eid in ep_ids if eid in all_e_snap}
+            pdids = {
+                a.removeprefix("DOC_ID:")
+                for e in ep_map.values()
+                if e.entity_type in ("PolicyDoc", "Clause")
+                for a in e.normalized_aliases
+                if a.startswith("DOC_ID:") and a.removeprefix("DOC_ID:")
+            }
+            pdocs = {did: d_snap[did] for did in pdids if did in d_snap}
+            yield "FACT", snap_lsn, fpage, {"ent_map": ep_map, "docs_map": pdocs}
+
+    async def iter_active_business_chunks(
+        self, page_size: int = 500
+    ) -> AsyncIterator[list[ChunkRecord]]:
+        step = max(1, int(page_size))
+        c_ids = sorted(
+            cid
+            for cid, c in self.chunks.items()
+            if c.is_active and c.chunk_type != "DIRECTORY_NODE"
+        )
+        for i in range(0, len(c_ids), step):
+            batch = [
+                copy.deepcopy(self.chunks[cid])
+                for cid in c_ids[i : i + step]
+                if cid in self.chunks and self.chunks[cid].is_active
+            ]
+            if batch:
+                yield batch
 
     async def list_snapshot_for_leiden(
         self, doc_category: str
@@ -1325,7 +1422,12 @@ class InMemoryRelationalStore:
         return None
 
     async def insert_audit_logs(self, logs: list[AuditLogRecord]) -> None:
-        self.audit_logs.extend(copy.deepcopy(logs))
+        existing_keys = {(x.created_at, x.trace_id) for x in self.audit_logs}
+        for item in logs:
+            key = (item.created_at, item.trace_id)
+            if key not in existing_keys:
+                existing_keys.add(key)
+                self.audit_logs.append(copy.deepcopy(item))
 
     async def list_audit_logs(self, limit: int = 100) -> list[AuditLogRecord]:
         await asyncio.sleep(0)
@@ -1384,7 +1486,7 @@ class InMemoryGraphStore:
     async def apply_fact_upsert(
         self, payload: dict[str, Any], lsn_hex: str, force_overwrite: bool = False
     ) -> bool:
-        if payload["rel_type"] not in ALL_ACTIVE_REL_TYPES:
+        if not is_safe_rel_type(payload["rel_type"]):
             raise ValueError(f"Invalid active rel_type: {payload['rel_type']}")
         fid = payload["fact_id"]
         max_lsn = self._max_stored_edge_lsn(fid)
@@ -1484,7 +1586,12 @@ class InMemoryGraphStore:
         supernode_degree_threshold: int = 2000,
         max_edges: int = 300,
     ) -> tuple[list[GraphEdgeView], set[str]]:
-        allowed_rels = set(rel_types) if rel_types else set(ALL_ACTIVE_REL_TYPES)
+        if rel_types:
+            if any(not is_safe_rel_type(r) for r in rel_types):
+                raise ValueError(f"Disallowed relation type in {rel_types!r}")
+            allowed_rels: set[str] | None = set(rel_types)
+        else:
+            allowed_rels = None
         frontier = set(start_entity_ids)
         visited = set(start_entity_ids)
         collected: dict[str, GraphEdgeView] = {}
@@ -1505,7 +1612,7 @@ class InMemoryGraphStore:
 
             next_frontier: set[str] = set()
             for edge in self.active_edges.values():
-                if edge.rel_type not in allowed_rels:
+                if allowed_rels is not None and edge.rel_type not in allowed_rels:
                     continue
                 if not predicate.allow_graph_or_fact(
                     edge.effective_visibility_tier,
@@ -1553,14 +1660,19 @@ class InMemoryGraphStore:
     ) -> tuple[list[GraphEdgeView], set[str]]:
         if not peer_entity_ids or not hub_entity_ids:
             return [], set()
-        allowed_rels = set(rel_types) if rel_types else set(ALL_ACTIVE_REL_TYPES)
+        if rel_types:
+            if any(not is_safe_rel_type(r) for r in rel_types):
+                raise ValueError(f"Disallowed relation type in {rel_types!r}")
+            allowed_rels: set[str] | None = set(rel_types)
+        else:
+            allowed_rels = None
         peers = set(peer_entity_ids[:50])
         hubs = set(hub_entity_ids)
 
         visible_edges = [
             e
             for e in self.active_edges.values()
-            if e.rel_type in allowed_rels
+            if (allowed_rels is None or e.rel_type in allowed_rels)
             and predicate.allow_graph_or_fact(
                 e.effective_visibility_tier, e.owner_org_codes, e.effective_acl_roles
             )
@@ -1629,12 +1741,17 @@ class InMemoryGraphStore:
         predicate: SecurityFilterPredicate,
         limit: int = 50,
     ) -> list[GraphEdgeView]:
-        allowed_rels = set(rel_types) if rel_types else set(ALL_ACTIVE_REL_TYPES)
+        if rel_types:
+            if any(not is_safe_rel_type(r) for r in rel_types):
+                raise ValueError(f"Disallowed relation type in {rel_types!r}")
+            allowed_rels: set[str] | None = set(rel_types)
+        else:
+            allowed_rels = None
         cands = [
             copy.deepcopy(e)
             for e in self.active_edges.values()
             if (e.subj_entity_id == hub_entity_id or e.obj_entity_id == hub_entity_id)
-            and e.rel_type in allowed_rels
+            and (allowed_rels is None or e.rel_type in allowed_rels)
             and predicate.allow_graph_or_fact(
                 e.effective_visibility_tier, e.owner_org_codes, e.effective_acl_roles
             )
@@ -1650,12 +1767,17 @@ class InMemoryGraphStore:
         predicate: SecurityFilterPredicate,
     ) -> list[str]:
         sset = set(seed_entity_ids)
-        allowed_rels = set(rel_types) if rel_types else set(ALL_ACTIVE_REL_TYPES)
+        if rel_types:
+            if any(not is_safe_rel_type(r) for r in rel_types):
+                raise ValueError(f"Disallowed relation type in {rel_types!r}")
+            allowed_rels: set[str] | None = set(rel_types)
+        else:
+            allowed_rels = None
         fids: set[str] = set()
         for edge in (*self.active_edges.values(), *self.hist_edges.values()):
             if edge.subj_entity_id not in sset and edge.obj_entity_id not in sset:
                 continue
-            if edge.rel_type not in allowed_rels:
+            if allowed_rels is not None and edge.rel_type not in allowed_rels:
                 continue
             if edge.valid_from > as_of_valid_date:
                 continue
@@ -1778,6 +1900,36 @@ class InMemoryStateCache:
             self.consumed_override_tokens[token_digest] = now_sec + max(1, int(ttl_seconds))
             return True
 
+    async def reserve_override_token(
+        self, token_digest: str, idempotency_key: str, ttl_seconds: int = 3600
+    ) -> bool:
+        now_sec = int(time.time())
+        pending_map: dict[str, tuple[str, int]] = getattr(self, "_pending_override_tokens", {})
+        self._pending_override_tokens = pending_map
+        async with self._lock:
+            expired = [k for k, exp in self.consumed_override_tokens.items() if exp <= now_sec]
+            for k in expired:
+                self.consumed_override_tokens.pop(k, None)
+            exp_pend = [k for k, (_, exp) in pending_map.items() if exp <= now_sec]
+            for k in exp_pend:
+                pending_map.pop(k, None)
+            if token_digest in self.consumed_override_tokens:
+                return False
+            prev = pending_map.get(token_digest)
+            if prev is not None and prev[0] != idempotency_key:
+                return False
+            pending_map[token_digest] = (idempotency_key, now_sec + max(1, int(ttl_seconds)))
+            return True
+
+    async def finalize_override_token(
+        self, token_digest: str, ttl_seconds: int = 3600
+    ) -> None:
+        now_sec = int(time.time())
+        pending_map: dict[str, tuple[str, int]] = getattr(self, "_pending_override_tokens", {})
+        async with self._lock:
+            pending_map.pop(token_digest, None)
+            self.consumed_override_tokens[token_digest] = now_sec + max(1, int(ttl_seconds))
+
     async def get_outbox_cursor(self) -> tuple[int, int]:
         return self.outbox_cursor
 
@@ -1822,6 +1974,9 @@ class InMemoryEventBus:
         self.acked_offsets: dict[tuple[str, int], int] = {}
         self.doc_parse_queue: list[dict[str, Any]] = []
         self._doc_cursor = 0
+        self._doc_acked_indices: set[int] = set()
+        self._doc_task_obj_to_idx: dict[int, int] = {}
+        self._doc_docid_to_indices: dict[str, list[int]] = {}
 
     async def publish_cdc_event(self, partition_id: int, envelope: CdcEventEnvelope) -> None:
         env_copy = copy.deepcopy(envelope)
@@ -1858,10 +2013,48 @@ class InMemoryEventBus:
     async def publish_doc_parse_task(self, task: dict[str, Any]) -> None:
         self.doc_parse_queue.append(copy.deepcopy(task))
 
+    def _pop_doc_queue_idx(self, task: dict[str, Any]) -> int | None:
+        idx = self._doc_task_obj_to_idx.pop(id(task), None)
+        doc_id = str(task.get("doc_id", ""))
+        id_list = self._doc_docid_to_indices.get(doc_id)
+        if idx is not None:
+            if id_list and idx in id_list:
+                id_list.remove(idx)
+                if not id_list:
+                    self._doc_docid_to_indices.pop(doc_id, None)
+            return idx
+        if id_list:
+            popped = id_list.pop(0)
+            if not id_list:
+                self._doc_docid_to_indices.pop(doc_id, None)
+            for obj_key, mapped_idx in list(self._doc_task_obj_to_idx.items()):
+                if mapped_idx == popped:
+                    self._doc_task_obj_to_idx.pop(obj_key, None)
+            return popped
+        return None
+
     async def poll_doc_parse_tasks(self, max_records: int = 10) -> list[dict[str, Any]]:
-        batch = self.doc_parse_queue[self._doc_cursor : self._doc_cursor + max_records]
-        self._doc_cursor += len(batch)
-        return [copy.deepcopy(t) for t in batch]
+        out: list[dict[str, Any]] = []
+        while self._doc_cursor < len(self.doc_parse_queue) and len(out) < max_records:
+            idx = self._doc_cursor
+            self._doc_cursor += 1
+            if idx in self._doc_acked_indices:
+                continue
+            item = copy.deepcopy(self.doc_parse_queue[idx])
+            self._doc_task_obj_to_idx[id(item)] = idx
+            self._doc_docid_to_indices.setdefault(str(item.get("doc_id", "")), []).append(idx)
+            out.append(item)
+        return out
+
+    async def ack_doc_parse_task(self, task: dict[str, Any]) -> None:
+        idx = self._pop_doc_queue_idx(task)
+        if idx is not None:
+            self._doc_acked_indices.add(idx)
+
+    async def nack_doc_parse_task(self, task: dict[str, Any]) -> None:
+        idx = self._pop_doc_queue_idx(task)
+        if idx is not None and idx < self._doc_cursor:
+            self._doc_cursor = idx
 
 
 class InMemoryObjectStore:

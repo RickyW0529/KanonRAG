@@ -12,10 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from kanonrag.core.codecs.crypto import normalize_cert_no
 from kanonrag.core.codecs.ids import parse_and_validate_s3_uri
 from kanonrag.core.domain.enums import (
-    ALL_ACTIVE_REL_TYPES,
     DocCategory,
     ProvenanceType,
     VisibilityTier,
+    is_safe_rel_type,
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -30,7 +30,6 @@ _GENERIC_STEMS = frozenset({"企业", "公司", "客户", "机构", "商业银�
 _ALLOWED_CATS = {c.value for c in DocCategory}
 _ALLOWED_PROVS = {p.value for p in ProvenanceType}
 _ALLOWED_VIS = {v.value for v in VisibilityTier}
-_ALLOWED_RELS = set(ALL_ACTIVE_REL_TYPES)
 
 
 def _extract_sensitive_stems(text: str) -> list[str]:
@@ -180,15 +179,18 @@ class BatchEntityInput(BaseModel):
             self.entity_id and self.entity_id.strip()
         ):
             raise ValueError(f"entity_id is required when entity_type is {self.entity_type!r}")
-        is_uncertified_new_or_prov = self.cert_no is None and (
-            not self.entity_id or self.entity_id.startswith("ent_prov_")
-        )
-        if is_uncertified_new_or_prov and self.entity_type in ("Company", "Person"):
-            if self.entity_status == "VERIFIED":
-                raise ValueError(
-                    "Uncertified entity without canonical entity_id must have entity_status='PROVISIONAL'"
-                )
-            self.entity_status = "PROVISIONAL"
+        if self.entity_type in ("Company", "Person"):
+            is_uncertified_new_or_prov = self.cert_no is None and (
+                not self.entity_id or self.entity_id.startswith("ent_prov_")
+            )
+            if is_uncertified_new_or_prov:
+                if self.entity_status == "VERIFIED":
+                    raise ValueError(
+                        "Uncertified entity without canonical entity_id must have entity_status='PROVISIONAL'"
+                    )
+                self.entity_status = "PROVISIONAL"
+            elif self.cert_no is not None and self.entity_status is None:
+                self.entity_status = "VERIFIED"
         elif self.entity_status is None:
             self.entity_status = "VERIFIED"
         return self
@@ -231,7 +233,7 @@ class BatchFactInput(BaseModel):
     @field_validator("rel_type")
     @classmethod
     def _chk_rel(cls, v: str) -> str:
-        if v not in _ALLOWED_RELS:
+        if not is_safe_rel_type(v):
             raise ValueError(f"Invalid rel_type: {v}")
         return v
 
@@ -317,3 +319,12 @@ class EntitiesMergeRequest(BaseModel):
         if self.action_type == "SPLIT" and self.parent_merge_id is None:
             raise ValueError("parent_merge_id is required when action_type == 'SPLIT'")
         return self
+
+
+class ReviewDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    review_id: int = Field(ge=1)
+    approve: bool
+    operator_id: str = Field(min_length=1, max_length=64)
+    reason: str = Field(min_length=1, max_length=256)

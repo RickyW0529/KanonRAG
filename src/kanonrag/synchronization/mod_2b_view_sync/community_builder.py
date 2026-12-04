@@ -78,13 +78,14 @@ class TopicCommunityBuilder:
         top_tokens = list(payload.get("tsv_tokens") or [])[:10]
         k_chk = set(top_tokens)
 
-        # Find entities linked to this chunk via active facts
+        # Find entities linked to this chunk via active facts (read-only without FOR UPDATE, #36)
         e_chk: set[str] = set()
-        async with self._relational.transaction() as tx:
-            rel_facts = await tx.list_active_facts_referencing_chunks([chunk_id])
-            for f in rel_facts:
-                e_chk.add(f.subj_entity_id)
-                e_chk.add(f.obj_entity_id)
+        rel_facts = await self._relational.list_active_facts_referencing_chunks_ro(
+            [chunk_id], use_primary=True
+        )
+        for f in rel_facts:
+            e_chk.add(f.subj_entity_id)
+            e_chk.add(f.obj_entity_id)
 
         l2_communities = await self._relational.list_active_communities(
             doc_category=doc_cat, level=2
@@ -336,7 +337,7 @@ class TopicCommunityBuilder:
                 for oc in obj_cids:
                     ou_idx = idx_of.get(("CHUNK", oc))
                     if ou_idx is not None:
-                        _add_edge(su_idx, ou_idx, 2.0)
+                        _add_edge(su_idx, ou_idx, 1.0)
 
         edges_list = list(edge_weights.keys())
         weights_list = [edge_weights[k] for k in edges_list]

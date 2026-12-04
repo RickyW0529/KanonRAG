@@ -113,8 +113,8 @@ class Mod1BDocumentOrchestrator:
         )
 
     async def _load_doc(self, doc_id: str) -> DocumentRecord | None:
-        async with self._relational.transaction() as tx:
-            return await tx.get_document(doc_id)
+        dmap = await self._relational.get_documents_map([doc_id], use_primary=True)
+        return dmap.get(doc_id)
 
     async def process_task(self, task: dict[str, Any]) -> str:
         """Process a single `kb.doc.parse.v1` task, resuming from the first non-SUCCEEDED step."""
@@ -358,14 +358,25 @@ class Mod1BDocumentOrchestrator:
         return IngestStatus.INDEXED.value
 
     async def requeue_stuck_documents(
-        self, *, max_age_seconds: int = 120, limit: int = 50
+        self,
+        *,
+        max_age_seconds: int = 120,
+        parsing_max_age_seconds: int = 600,
+        limit: int = 50,
     ) -> int:
-        """Scan documents stuck in `QUEUED` longer than `2min` and republish to `kb.doc.parse.v1` (#19)."""
+        """Scan documents stuck in `QUEUED` (> 2min) or stalled `PARSING` (> 10min) and republish (#19)."""
         list_stuck = getattr(self._relational, "list_stuck_queued_documents", None)
         if not callable(list_stuck):
             return 0
-        cutoff = datetime.now(UTC) - timedelta(seconds=max_age_seconds)
-        stuck_docs = await list_stuck(cutoff, limit=limit)
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(seconds=max_age_seconds)
+        parsing_cutoff = now - timedelta(seconds=parsing_max_age_seconds)
+        try:
+            stuck_docs = await list_stuck(
+                cutoff, limit=limit, parsing_older_than=parsing_cutoff
+            )
+        except TypeError:
+            stuck_docs = await list_stuck(cutoff, limit=limit)
         republished = 0
         for d in stuck_docs:
             await self._bus.publish_doc_parse_task(
@@ -384,7 +395,17 @@ class Mod1BDocumentOrchestrator:
     async def drain_queue_once(self, max_tasks: int = 20) -> list[tuple[str, str]]:
         tasks = await self._bus.poll_doc_parse_tasks(max_records=max_tasks)
         results: list[tuple[str, str]] = []
-        for t in tasks:
-            status = await self.process_task(t)
+        ack_fn = getattr(self._bus, "ack_doc_parse_task", None)
+        nack_fn = getattr(self._bus, "nack_doc_parse_task", None)
+        for idx, t in enumerate(tasks):
+            try:
+                status = await self.process_task(t)
+            except Exception:
+                if callable(nack_fn):
+                    for rem in tasks[idx:]:
+                        await nack_fn(rem)
+                raise
+            if callable(ack_fn):
+                await ack_fn(t)
             results.append((t["doc_id"], status))
         return results

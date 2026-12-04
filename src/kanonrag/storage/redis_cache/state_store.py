@@ -116,14 +116,15 @@ class RedisStateStore:
     async def get_breaker_window_sum(self, batch_source: str, minute_keys: list[str]) -> int:
         if not minute_keys:
             return 0
-        redis_keys = [f"breaker:chg:{batch_source}:{mk}" for mk in minute_keys]
+        # Use `{batch_source}` Redis Cluster Hash Tag so all 60 minute buckets share one CRC16 slot (#8/#22)
+        redis_keys = [f"breaker:chg:{{{batch_source}}}:{mk}" for mk in minute_keys]
         vals = await self._redis.mget(redis_keys)
         return sum(int(v) for v in vals if v is not None)
 
     async def incr_breaker_bucket(
         self, batch_source: str, minute_key: str, delta: int, ttl_seconds: int = 3900
     ) -> int:
-        rkey = f"breaker:chg:{batch_source}:{minute_key}"
+        rkey = f"breaker:chg:{{{batch_source}}}:{minute_key}"
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.incrby(rkey, delta)
             pipe.expire(rkey, ttl_seconds)
@@ -136,6 +137,27 @@ class RedisStateStore:
         rkey = f"gov:override:used:{token_digest}"
         ok = await self._redis.set(rkey, "1", nx=True, ex=max(1, int(ttl_seconds)))
         return bool(ok)
+
+    async def reserve_override_token(
+        self, token_digest: str, idempotency_key: str, ttl_seconds: int = 3600
+    ) -> bool:
+        rkey = f"gov:override:used:{token_digest}"
+        ttl = max(1, int(ttl_seconds))
+        pend_val = f"PENDING:{idempotency_key}"
+        ok = await self._redis.set(rkey, pend_val, nx=True, ex=ttl)
+        if ok:
+            return True
+        cur = await self._redis.get(rkey)
+        if cur == pend_val:
+            await self._redis.expire(rkey, ttl)
+            return True
+        return False
+
+    async def finalize_override_token(
+        self, token_digest: str, ttl_seconds: int = 3600
+    ) -> None:
+        rkey = f"gov:override:used:{token_digest}"
+        await self._redis.set(rkey, "1", ex=max(1, int(ttl_seconds)))
 
     async def get_outbox_cursor(self) -> tuple[int, int]:
         raw = await self._redis.get("cdc:outbox:cursor")

@@ -232,6 +232,9 @@ async def _run_worker_cli(cfg: KanonSettings, *, once: bool) -> dict[str, int | 
     closables: list[object] = []
     if cfg.runtime_mode == "production":
         bundle, closables, cdc_scanner = await build_production_storage_bundle(cfg)
+        start_leader = getattr(cdc_scanner, "start_leader_session", None)
+        if callable(start_leader):
+            await start_leader()
         rt = KanonRuntime(settings=cfg, storage=bundle)
         rt.mod_2a.attach_outbox_scanner(cdc_scanner)
     else:

@@ -7,7 +7,8 @@ from typing import Any
 
 from kanonrag.adapters.model_spi.client import ModelSPIClient
 from kanonrag.core.config.settings import KanonSettings
-from kanonrag.core.domain.enums import QueryMode
+from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES, QueryMode
+from kanonrag.core.domain.errors import ErrorCode, KanonError
 from kanonrag.core.domain.models import RawRecallBundle, ReadRequestContext
 from kanonrag.retrieval.mod_3a_query_planner.planner import (
     Mod3AQueryPlanner,
@@ -138,10 +139,29 @@ class OnlineRetrievalPipeline:
         )
         return resp
 
+    async def _validate_rel_types_or_400(
+        self, rel_types: list[str] | None, trace_id: str
+    ) -> None:
+        if not rel_types:
+            return
+        builtin = set(ALL_ACTIVE_REL_TYPES)
+        unknown = [r for r in rel_types if r not in builtin]
+        if not unknown:
+            return
+        active_rules = await self._relational.list_active_ontology_rules()
+        disallowed = [r for r in unknown if r not in active_rules]
+        if disallowed:
+            raise KanonError(
+                code=ErrorCode.INVALID_ARGUMENT,
+                message=f"Unsupported or inactive rel_types: {disallowed}",
+                trace_id=trace_id,
+            )
+
     async def traverse_subgraph(
         self, ctx: ReadRequestContext, payload: dict[str, Any]
     ) -> dict[str, Any]:
         check_remaining_budget_or_503(ctx, self._settings)
+        await self._validate_rel_types_or_400(payload.get("rel_types"), ctx.trace_id)
         await bind_watermarks_and_replica(
             ctx, payload.get("min_watermark_lsn"), self._relational, self._cache
         )
@@ -277,6 +297,7 @@ class OnlineRetrievalPipeline:
         self, ctx: ReadRequestContext, payload: dict[str, Any]
     ) -> dict[str, Any]:
         check_remaining_budget_or_503(ctx, self._settings)
+        await self._validate_rel_types_or_400(payload.get("rel_types"), ctx.trace_id)
         await bind_watermarks_and_replica(
             ctx, payload.get("min_watermark_lsn"), self._relational, self._cache
         )

@@ -9,16 +9,72 @@ from kanonrag.adapters.model_spi.client import ModelSPIClient
 from kanonrag.core.codecs.ids import jcs_canonicalize
 from kanonrag.core.codecs.lsn import decode_lsn_hex
 from kanonrag.core.config.settings import KanonSettings
-from kanonrag.core.domain.enums import CdcEventType
+from kanonrag.core.domain.enums import CdcEventType, EntityType, VisibilityTier
 from kanonrag.core.domain.models import (
     CdcEventEnvelope,
     ChunkEmbeddingRecord,
+    DocumentRecord,
+    EntityRecord,
     GraphEmbeddingRecord,
+    SecurityFilterPredicate,
 )
+from kanonrag.retrieval.mod_3d_rerank_guard.masking import sanitize_policy_entity_for_caller
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
 from kanonrag.synchronization.mod_2c_reconciler.watermark import WatermarkController
 
 CONSUMER_GROUP_VECTOR = "cg-vector-v1"
+_CROSS_ORG_BASELINE_PRED = SecurityFilterPredicate("", frozenset())
+
+
+def desensitize_fact_for_semantic_index(
+    *,
+    subj_id: str,
+    obj_id: str,
+    subj_name: str,
+    obj_name: str,
+    rel_props: dict[str, Any],
+    fact_visibility_tier: str,
+    ent_map: dict[str, EntityRecord],
+    docs_map: dict[str, DocumentRecord],
+) -> tuple[str, str, dict[str, Any]]:
+    """Mask `CROSS_ORG_CLUE` policy endpoint titles & internal doc/chunk IDs in Table 8 `FACT` text (#2/#3)."""
+    safe_s = subj_name
+    safe_o = obj_name
+    s_ent = ent_map.get(subj_id)
+    if s_ent is not None and s_ent.entity_type in (
+        EntityType.POLICY_DOC.value,
+        EntityType.CLAUSE.value,
+    ):
+        san_s = sanitize_policy_entity_for_caller(s_ent, docs_map, _CROSS_ORG_BASELINE_PRED)
+        if san_s is not None:
+            safe_s = san_s.canonical_name
+    o_ent = ent_map.get(obj_id)
+    if o_ent is not None and o_ent.entity_type in (
+        EntityType.POLICY_DOC.value,
+        EntityType.CLAUSE.value,
+    ):
+        san_o = sanitize_policy_entity_for_caller(o_ent, docs_map, _CROSS_ORG_BASELINE_PRED)
+        if san_o is not None:
+            safe_o = san_o.canonical_name
+
+    safe_props = dict(rel_props)
+    if fact_visibility_tier in (
+        VisibilityTier.PUBLIC_FULL.value,
+        VisibilityTier.CROSS_ORG_CLUE.value,
+    ):
+        odid = safe_props.get("obj_doc_id")
+        if isinstance(odid, str) and odid:
+            odoc = docs_map.get(odid)
+            if odoc is None or odoc.visibility_tier != VisibilityTier.PUBLIC_FULL.value:
+                safe_props.pop("obj_doc_id", None)
+                safe_props.pop("obj_chunk_ids", None)
+        sdid = safe_props.get("subj_doc_id")
+        if isinstance(sdid, str) and sdid:
+            sdoc = docs_map.get(sdid)
+            if sdoc is None or sdoc.visibility_tier != VisibilityTier.PUBLIC_FULL.value:
+                safe_props.pop("subj_doc_id", None)
+                safe_props.pop("subj_chunk_id", None)
+    return safe_s, safe_o, safe_props
 
 
 def format_entity_semantic_text(
@@ -108,6 +164,45 @@ class DualVectorConsumer:
             else:
                 flat.append(env)
 
+        # Pre-load policy endpoint metadata for any FACT_UPSERT events so CROSS_ORG_CLUE titles never leak into Table 8
+        fact_ep_ids: list[str] = []
+        fact_prop_doc_ids: list[str] = []
+        for env in flat:
+            if env.event_type == CdcEventType.FACT_UPSERT.value:
+                fp = env.payload
+                fact_ep_ids.extend([fp["subj_entity_id"], fp["obj_entity_id"]])
+                rprops = fp.get("rel_props") or {}
+                for dk in ("subj_doc_id", "obj_doc_id"):
+                    dv = rprops.get(dk)
+                    if isinstance(dv, str) and dv:
+                        fact_prop_doc_ids.append(dv)
+        fact_ent_map: dict[str, EntityRecord] = (
+            await self._relational.get_entities_by_ids(
+                list(dict.fromkeys(fact_ep_ids)), use_primary=True
+            )
+            if fact_ep_ids
+            else {}
+        )
+        pol_doc_ids = list(
+            dict.fromkeys(
+                [
+                    *fact_prop_doc_ids,
+                    *(
+                        al.removeprefix("DOC_ID:")
+                        for e in fact_ent_map.values()
+                        if e.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
+                        for al in e.normalized_aliases
+                        if al.startswith("DOC_ID:") and al.removeprefix("DOC_ID:")
+                    ),
+                ]
+            )
+        )
+        fact_docs_map: dict[str, DocumentRecord] = (
+            await self._relational.get_documents_map(pol_doc_ids, use_primary=True)
+            if pol_doc_ids
+            else {}
+        )
+
         # Stage 1: Pre-compute micro-batched embeddings for standard upserts while preserving exact event indices
         batch_embed_specs: list[tuple[int, str]] = []  # (flat_idx, semantic_text)
         sem_text_by_idx: dict[int, str] = {}
@@ -135,12 +230,24 @@ class DualVectorConsumer:
                     p.get("risk_status", "正常"),
                 )
             elif ev_t == CdcEventType.FACT_UPSERT.value:
+                safe_s, safe_o, safe_props = desensitize_fact_for_semantic_index(
+                    subj_id=p["subj_entity_id"],
+                    obj_id=p["obj_entity_id"],
+                    subj_name=p.get("subj_canonical_name") or p["subj_entity_id"],
+                    obj_name=p.get("obj_canonical_name") or p["obj_entity_id"],
+                    rel_props=p.get("rel_props") or {},
+                    fact_visibility_tier=p.get(
+                        "effective_visibility_tier", VisibilityTier.PUBLIC_FULL.value
+                    ),
+                    ent_map=fact_ent_map,
+                    docs_map=fact_docs_map,
+                )
                 sem = format_fact_semantic_text(
                     p["rel_type"],
                     p.get("rel_sub_type") or "",
-                    p.get("subj_canonical_name") or p["subj_entity_id"],
-                    p.get("obj_canonical_name") or p["obj_entity_id"],
-                    p.get("rel_props") or {},
+                    safe_s,
+                    safe_o,
+                    safe_props,
                     str(p["valid_from"]),
                     p.get("valid_to"),
                 )

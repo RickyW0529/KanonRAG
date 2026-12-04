@@ -90,9 +90,20 @@ class BucketReconciler:
         )
         return safe_g, safe_d
 
-    async def verify_all_vector_buckets_match(self, model_id: str) -> int:
-        """Verify 256/256 bucket parity for a candidate model partition during Stage 4 DELTA_CATCHUP."""
-        cutoff = self._relational.current_flush_lsn_hex()
+    async def verify_all_vector_buckets_match(
+        self, model_id: str, *, safe_lsn_hex: str | None = None
+    ) -> int:
+        """Verify 256/256 bucket parity for a candidate model partition at a safe aligned watermark (#25/#26)."""
+        rep_lsn = self._relational.replica_replay_lsn_hex()
+        if safe_lsn_hex is not None and safe_lsn_hex != ZERO_LSN_HEX:
+            cutoff = min(safe_lsn_hex, rep_lsn) if rep_lsn != ZERO_LSN_HEX else safe_lsn_hex
+        else:
+            _, safe_d = await self.compute_safe_watermarks(quiet_window_ms=0)
+            if safe_d != ZERO_LSN_HEX:
+                cutoff = safe_d
+            else:
+                flush_lsn = self._relational.current_flush_lsn_hex()
+                cutoff = min(flush_lsn, rep_lsn) if rep_lsn != ZERO_LSN_HEX else flush_lsn
         matched_buckets = 0
         for b in range(self._settings.sync_reconcile_bucket_count):
             ok_b = True
@@ -294,7 +305,7 @@ class BucketReconciler:
                 for al in e.normalized_aliases:
                     if al.startswith("DOC_ID:"):
                         did = al.split(":", 1)[1]
-                        dmap = await self._relational.get_documents_map([did])
+                        dmap = await self._relational.get_documents_map([did], use_primary=True)
                         if did in dmap:
                             d = dmap[did]
                             doc_vis = (d.visibility_tier, [d.org_code], list(d.acl_roles))
@@ -303,13 +314,16 @@ class BucketReconciler:
                         parts = al.split(":", 2)
                         if len(parts) >= 2:
                             did = parts[1]
-                            dmap = await self._relational.get_documents_map([did])
+                            dmap = await self._relational.get_documents_map(
+                                [did], use_primary=True
+                            )
                             if did in dmap:
                                 d = dmap[did]
                                 doc_vis = (d.visibility_tier, [d.org_code], list(d.acl_roles))
                                 break
-            async with self._relational.transaction() as tx:
-                efacts = await tx.list_facts_for_entity(e.entity_id)
+            efacts = await self._relational.list_facts_for_entities_ro(
+                [e.entity_id], use_primary=True
+            )
             vt, vorgs, vroles = derive_entity_visibility(e, efacts, doc_visibility=doc_vis)
             inner_payload = {
                 "entity_id": e.entity_id,
@@ -445,14 +459,37 @@ class BucketReconciler:
             "skipped_inflight": skipped_inflight,
         }
 
-    async def reconcile_community_coverage(self) -> int:
-        """Loop 1-B: Ensure every active CLAUSE_BODY / TABLE_BLOCK chunk <= safe_graph_lsn is covered."""
+    async def reconcile_community_coverage(self, page_size: int = 500) -> int:
+        """Loop 1-B: Stream active CLAUSE_BODY / TABLE_BLOCK chunks <= safe_graph_lsn without full-table load (#36)."""
         safe_g, _ = await self.compute_safe_watermarks()
         if safe_g == ZERO_LSN_HEX:
             return 0
         communities = await self._relational.list_active_communities()
-        _, chunks, _, _ = await self._relational.list_snapshot_for_backfill()
         remounted = 0
+        iter_chunks = getattr(self._relational, "iter_active_business_chunks", None)
+        if callable(iter_chunks):
+            async for chunk_page in iter_chunks(page_size=page_size):
+                for c in chunk_page:
+                    if c.chunk_type not in ("CLAUSE_BODY", "TABLE_BLOCK"):
+                        continue
+                    lhex = encode_lsn_hex(c.ver_tli, c.ver_lsn, c.ver_seq)
+                    if lhex > safe_g:
+                        continue
+                    if not self._comm.is_chunk_covered(c.chunk_id, communities):
+                        await self._comm.mount_chunk_incremental(
+                            {
+                                "chunk_id": c.chunk_id,
+                                "doc_category": c.doc_category,
+                                "chunk_type": c.chunk_type,
+                                "section_path": c.section_path,
+                                "tsv_tokens": c.tsv_tokens,
+                            },
+                            lhex,
+                        )
+                        remounted += 1
+            return remounted
+
+        _, chunks, _, _ = await self._relational.list_snapshot_for_backfill()
         for c in chunks:
             if c.chunk_type not in ("CLAUSE_BODY", "TABLE_BLOCK"):
                 continue

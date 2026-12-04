@@ -129,13 +129,34 @@ class VisibilityMaskingGuard:
         include_relevance_score: bool = True,
         was_archived_map: dict[str, bool] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+        safe_entities = await self.sanitize_entities_for_caller(entities_by_id, predicate)
+
+        extra_prop_cids: list[str] = []
+        extra_prop_dids: list[str] = []
+        for f, _ in scored_facts:
+            props = f.rel_props or {}
+            scid = props.get("subj_chunk_id")
+            if isinstance(scid, str) and scid:
+                extra_prop_cids.append(scid)
+            ocids = props.get("obj_chunk_ids")
+            if isinstance(ocids, list):
+                extra_prop_cids.extend(c for c in ocids if isinstance(c, str) and c)
+            for dk in ("subj_doc_id", "obj_doc_id"):
+                dv = props.get(dk)
+                if isinstance(dv, str) and dv:
+                    extra_prop_dids.append(dv)
+
         support_cids = list(
-            dict.fromkeys(cid for f, _ in scored_facts for cid in f.source_chunk_ids)
+            dict.fromkeys(
+                [*(cid for f, _ in scored_facts for cid in f.source_chunk_ids), *extra_prop_cids]
+            )
         )
         chunk_map: dict[str, ChunkRecord] = (
             await self._relational.get_chunks_map(support_cids) if support_cids else {}
         )
-        doc_ids = list({c.doc_id for c in chunk_map.values()})
+        doc_ids = list(
+            dict.fromkeys([*(c.doc_id for c in chunk_map.values()), *extra_prop_dids])
+        )
         doc_map: dict[str, DocumentRecord] = (
             await self._relational.get_documents_map(doc_ids) if doc_ids else {}
         )
@@ -147,6 +168,11 @@ class VisibilityMaskingGuard:
         for f, score in scored_facts:
             if len(verified_out) + len(clues_out) >= top_k_facts:
                 break
+
+            # Drop any edge whose subject or object endpoint was filtered out by entity ACL (#2/#3)
+            if f.subj_entity_id not in safe_entities or f.obj_entity_id not in safe_entities:
+                self.sec_isolated_blocked_total += 1
+                continue
 
             is_authorized = predicate.auth_fact_full_detail(
                 f.effective_visibility_tier, f.owner_org_codes, f.effective_acl_roles
@@ -176,43 +202,98 @@ class VisibilityMaskingGuard:
 
                 ev_map = f.chunk_evidence_map or {}
                 quote_out: str | None = None
-                tref_out: str | None = None
+                tref_out: dict[str, Any] | None = None
                 resolved_from_allowed = False
                 for cid in allowed_cids:
                     ev = ev_map.get(cid)
-                    if isinstance(ev, dict) and (
-                        ev.get("verbatim_quote") is not None or ev.get("table_cell_ref") is not None
+                    if not isinstance(ev, dict):
+                        continue
+                    slot_tier = ev.get("visibility_tier")
+                    if (
+                        isinstance(slot_tier, str)
+                        and slot_tier
+                        and not predicate.auth_fact_full_detail(
+                            slot_tier,
+                            list(ev.get("owner_org_codes") or []),
+                            list(ev.get("acl_roles") or []),
+                        )
                     ):
+                        continue
+                    if ev.get("verbatim_quote") is not None or ev.get("table_cell_ref") is not None:
                         quote_out = ev.get("verbatim_quote")
                         tref_out = ev.get("table_cell_ref")
                         resolved_from_allowed = True
                         break
 
-                if not resolved_from_allowed and "__structured__" in ev_map and (
-                    not f.base_visibility_tier
-                    or predicate.auth_fact_full_detail(
-                        f.base_visibility_tier, f.base_owner_org_codes, f.base_acl_roles
-                    )
-                ):
-                    sev = ev_map["__structured__"]
-                    if isinstance(sev, dict):
-                        quote_out = sev.get("verbatim_quote")
-                        tref_out = sev.get("table_cell_ref")
-                        resolved_from_allowed = True
-
-                if (
-                    not resolved_from_allowed
-                    and not ev_map
-                    and len(allowed_cids) == len(f.source_chunk_ids)
-                    and (
-                        not f.base_visibility_tier
-                        or predicate.auth_fact_full_detail(
-                            f.base_visibility_tier, f.base_owner_org_codes, f.base_acl_roles
+                if not resolved_from_allowed:
+                    acl_slots: list[tuple[tuple[bool, int], dict[str, Any]]] = []
+                    for sk, sv in ev_map.items():
+                        if not isinstance(sv, dict):
+                            continue
+                        if not (sk.startswith("__acl__:") or sk == "__structured__"):
+                            continue
+                        s_tier = sv.get("visibility_tier")
+                        if not isinstance(s_tier, str) or not s_tier:
+                            continue
+                        s_orgs = list(sv.get("owner_org_codes") or [])
+                        s_roles = list(sv.get("acl_roles") or [])
+                        if not predicate.auth_fact_full_detail(s_tier, s_orgs, s_roles):
+                            continue
+                        if sv.get("verbatim_quote") is None and sv.get("table_cell_ref") is None:
+                            continue
+                        acl_slots.append(
+                            ((predicate.caller_org in s_orgs, int(sv.get("seq", 0))), sv)
                         )
-                    )
+                    if acl_slots:
+                        acl_slots.sort(key=lambda item: item[0], reverse=True)
+                        best_slot = acl_slots[0][1]
+                        quote_out = best_slot.get("verbatim_quote")
+                        tref_out = best_slot.get("table_cell_ref")
+
+                safe_rel_props = dict(f.rel_props)
+                if "obj_doc_id" in safe_rel_props:
+                    odid = safe_rel_props.get("obj_doc_id")
+                    if isinstance(odid, str) and odid:
+                        odoc = doc_map.get(odid)
+                        if odoc is None or not predicate.allow_chunk(
+                            odoc.visibility_tier, odoc.org_code, odoc.acl_roles
+                        ):
+                            safe_rel_props.pop("obj_doc_id", None)
+                            safe_rel_props.pop("obj_chunk_ids", None)
+                if "obj_chunk_ids" in safe_rel_props and isinstance(
+                    safe_rel_props["obj_chunk_ids"], list
                 ):
-                    quote_out = f.verbatim_quote
-                    tref_out = f.table_cell_ref
+                    safe_rel_props["obj_chunk_ids"] = [
+                        cid
+                        for cid in safe_rel_props["obj_chunk_ids"]
+                        if isinstance(cid, str)
+                        and (ochk := chunk_map.get(cid)) is not None
+                        and ochk.is_active
+                        and predicate.allow_chunk(
+                            ochk.visibility_tier, ochk.org_code, ochk.acl_roles
+                        )
+                    ]
+                if "subj_doc_id" in safe_rel_props:
+                    sdid = safe_rel_props.get("subj_doc_id")
+                    if isinstance(sdid, str) and sdid:
+                        sdoc = doc_map.get(sdid)
+                        if sdoc is None or not predicate.allow_chunk(
+                            sdoc.visibility_tier, sdoc.org_code, sdoc.acl_roles
+                        ):
+                            safe_rel_props.pop("subj_doc_id", None)
+                            safe_rel_props.pop("subj_chunk_id", None)
+                if "subj_chunk_id" in safe_rel_props:
+                    scid_val = safe_rel_props.get("subj_chunk_id")
+                    if isinstance(scid_val, str) and scid_val:
+                        schk = chunk_map.get(scid_val)
+                        if (
+                            schk is None
+                            or not schk.is_active
+                            or not predicate.allow_chunk(
+                                schk.visibility_tier, schk.org_code, schk.acl_roles
+                            )
+                        ):
+                            safe_rel_props.pop("subj_chunk_id", None)
 
                 entry: dict[str, Any] = {
                     "fact_id": f.fact_id,
@@ -220,7 +301,7 @@ class VisibilityMaskingGuard:
                     "obj_entity_id": f.obj_entity_id,
                     "rel_type": f.rel_type,
                     "rel_sub_type": f.rel_sub_type,
-                    "rel_props": dict(f.rel_props),
+                    "rel_props": safe_rel_props,
                     "authority_rank": f.authority_rank,
                     "confidence": round(float(f.confidence), 3),
                     "valid_from": f.valid_from.isoformat(),

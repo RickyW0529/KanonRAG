@@ -67,14 +67,22 @@ class KafkaEventBus:
         self._cdc_group_consumers: dict[str, AIOKafkaConsumer] = {}
         self._last_polled_offsets: dict[tuple[str, int], int] = {}
         self._prefetched_msgs: dict[tuple[str, int], list[Any]] = {}
+        self._polled_empty_partitions: set[tuple[str, int]] = set()
         self._min_lsn_filters: dict[str, str] = {}
         self._doc_consumer: AIOKafkaConsumer | None = None
-        self._doc_pending_offsets: dict[TopicPartition, int] = {}
+        self._doc_delivery_seq: int = 0
+        self._doc_inflight_by_id: dict[int, tuple[TopicPartition, int]] = {}
+        self._doc_task_obj_to_id: dict[int, int] = {}
+        self._doc_docid_to_ids: dict[str, list[int]] = {}
+        self._doc_tp_unacked: dict[TopicPartition, set[int]] = {}
+        self._doc_tp_highest_acked: dict[TopicPartition, int] = {}
+        self._doc_tp_committed: dict[TopicPartition, int] = {}
 
     def _clear_revoked_partition_state(self, group: str, pids: list[int]) -> None:
         for pid in pids:
             self._last_polled_offsets.pop((group, pid), None)
             self._prefetched_msgs.pop((group, pid), None)
+            self._polled_empty_partitions.discard((group, pid))
 
     def attach_rebalance_callback(
         self, callback: Callable[[str, list[int]], Awaitable[None]]
@@ -136,6 +144,69 @@ class KafkaEventBus:
             self._cdc_group_consumers[group] = consumer
         return self._cdc_group_consumers[group]
 
+    async def _fetch_partition_raw_msgs(
+        self,
+        consumer: AIOKafkaConsumer,
+        consumer_group: str,
+        partition_id: int,
+        tp: TopicPartition,
+        assigned: Any,
+        max_records: int,
+    ) -> list[Any]:
+        buffered = self._prefetched_msgs.get((consumer_group, partition_id))
+        if buffered:
+            msgs = buffered[:max_records]
+            if len(buffered) <= max_records:
+                self._prefetched_msgs.pop((consumer_group, partition_id), None)
+            else:
+                self._prefetched_msgs[(consumer_group, partition_id)] = buffered[max_records:]
+            return msgs
+
+        if (consumer_group, partition_id) in self._polled_empty_partitions:
+            self._polled_empty_partitions.discard((consumer_group, partition_id))
+            return []
+
+        is_catchup = "catchup" in consumer_group
+        if is_catchup:
+            records_map = await consumer.getmany(tp, timeout_ms=25, max_records=max_records)
+            if tp in records_map:
+                return list(records_map[tp])
+            if None in records_map:
+                return list(records_map[None])  # type: ignore[index]
+            return []
+
+        # Single bulk `getmany` across all assigned partitions to avoid 64 x 25ms serial polls (#16)
+        bulk_cap = max(max_records, min(max_records * 8, 2000))
+        records_map = await consumer.getmany(timeout_ms=25, max_records=bulk_cap)
+        received_pids: set[int] = set()
+        for r_tp, r_msgs in records_map.items():
+            if not r_msgs:
+                continue
+            r_pid = partition_id if r_tp is None else int(r_tp.partition)
+            received_pids.add(r_pid)
+            self._prefetched_msgs.setdefault((consumer_group, r_pid), []).extend(r_msgs)
+            self._polled_empty_partitions.discard((consumer_group, r_pid))
+
+        if assigned:
+            for a_tp in assigned:
+                a_pid = int(a_tp.partition)
+                if (
+                    a_pid != partition_id
+                    and a_pid not in received_pids
+                    and not self._prefetched_msgs.get((consumer_group, a_pid))
+                ):
+                    self._polled_empty_partitions.add((consumer_group, a_pid))
+
+        buffered_after = self._prefetched_msgs.get((consumer_group, partition_id))
+        if not buffered_after:
+            return []
+        msgs = buffered_after[:max_records]
+        if len(buffered_after) <= max_records:
+            self._prefetched_msgs.pop((consumer_group, partition_id), None)
+        else:
+            self._prefetched_msgs[(consumer_group, partition_id)] = buffered_after[max_records:]
+        return msgs
+
     async def poll_cdc_partition(
         self, consumer_group: str, partition_id: int, max_records: int = 100
     ) -> list[CdcEventEnvelope]:
@@ -147,48 +218,59 @@ class KafkaEventBus:
             boot_map = await consumer.getmany(timeout_ms=10, max_records=max_records)
             for boot_tp, boot_msgs in boot_map.items():
                 if boot_msgs:
+                    b_pid = partition_id if boot_tp is None else int(boot_tp.partition)
                     self._prefetched_msgs.setdefault(
-                        (consumer_group, boot_tp.partition), []
+                        (consumer_group, b_pid), []
                     ).extend(boot_msgs)
             assigned = consumer.assignment()
         if assigned is not None and tp not in assigned:
             return []
 
-        buffered = self._prefetched_msgs.get((consumer_group, partition_id))
-        if buffered:
-            msgs = buffered[:max_records]
-            if len(buffered) <= max_records:
-                self._prefetched_msgs.pop((consumer_group, partition_id), None)
-            else:
-                self._prefetched_msgs[(consumer_group, partition_id)] = buffered[max_records:]
-        else:
-            records_map = await consumer.getmany(tp, timeout_ms=25, max_records=max_records)
-            msgs = records_map.get(tp, [])
-        if not msgs:
-            return []
-        self._last_polled_offsets[(consumer_group, partition_id)] = int(msgs[-1].offset) + 1
         min_lsn = self._min_lsn_filters.get(consumer_group)
+        highwater: int | None = None
+        if min_lsn and hasattr(consumer, "end_offsets"):
+            try:
+                end_map = await consumer.end_offsets([tp])
+                if end_map and tp in end_map:
+                    highwater = int(end_map[tp])
+            except Exception:
+                highwater = None
+
         out: list[CdcEventEnvelope] = []
-        for msg in msgs:
-            d = json.loads(msg.value.decode("utf-8"))
-            if min_lsn and str(d["lsn_hex"]) < min_lsn:
-                continue
-            out.append(
-                CdcEventEnvelope(
-                    event_id=d["event_id"],
-                    event_type=d["event_type"],
-                    routing_key=d["routing_key"],
-                    ver_tli=int(d["ver_tli"]),
-                    ver_lsn=str(d["ver_lsn"]),
-                    ver_seq=int(d["ver_seq"]),
-                    lsn_hex=d["lsn_hex"],
-                    force_idempotent_overwrite=bool(d.get("force_idempotent_overwrite", False)),
-                    emitted_at_ms=int(d["emitted_at_ms"]),
-                    payload=dict(d["payload"]),
-                    partition_id=partition_id,
-                )
+        while True:
+            msgs = await self._fetch_partition_raw_msgs(
+                consumer, consumer_group, partition_id, tp, assigned, max_records
             )
-        return out
+            if not msgs:
+                return out
+            next_off = int(msgs[-1].offset) + 1
+            self._last_polled_offsets[(consumer_group, partition_id)] = next_off
+            for msg in msgs:
+                d = json.loads(msg.value.decode("utf-8"))
+                if min_lsn and str(d["lsn_hex"]) < min_lsn:
+                    continue
+                out.append(
+                    CdcEventEnvelope(
+                        event_id=d["event_id"],
+                        event_type=d["event_type"],
+                        routing_key=d["routing_key"],
+                        ver_tli=int(d["ver_tli"]),
+                        ver_lsn=str(d["ver_lsn"]),
+                        ver_seq=int(d["ver_seq"]),
+                        lsn_hex=d["lsn_hex"],
+                        force_idempotent_overwrite=bool(
+                            d.get("force_idempotent_overwrite", False)
+                        ),
+                        emitted_at_ms=int(d["emitted_at_ms"]),
+                        payload=dict(d["payload"]),
+                        partition_id=partition_id,
+                    )
+                )
+            if out or not min_lsn:
+                return out
+            if highwater is not None and next_off >= highwater:
+                return out
+            # All records in `msgs` were `< min_lsn`; keep advancing until >= min_lsn or partition end (#25)
 
     async def ack_cdc_partition(self, consumer_group: str, partition_id: int) -> None:
         next_offset = self._last_polled_offsets.pop((consumer_group, partition_id), None)
@@ -214,6 +296,10 @@ class KafkaEventBus:
         snapshot_epoch_ms: int | None = None,
     ) -> None:
         self._min_lsn_filters[consumer_group] = min_lsn_hex
+        for p in range(self._num_partitions):
+            self._prefetched_msgs.pop((consumer_group, p), None)
+            self._polled_empty_partitions.discard((consumer_group, p))
+            self._last_polled_offsets.pop((consumer_group, p), None)
         consumer = await self._get_group_consumer(consumer_group)
         tps = list(consumer.assignment()) or [
             TopicPartition(CDC_TOPIC, p) for p in range(self._num_partitions)
@@ -225,11 +311,16 @@ class KafkaEventBus:
                 off_and_ts = ts_map.get(tp) if ts_map else None
                 if off_and_ts is not None and getattr(off_and_ts, "offset", None) is not None:
                     consumer.seek(tp, int(off_and_ts.offset))
-                else:
+                elif hasattr(consumer, "seek_to_beginning"):
                     await consumer.seek_to_beginning(tp)
+                elif hasattr(consumer, "seek"):
+                    consumer.seek(tp, 0)
         else:
             for tp in tps:
-                await consumer.seek_to_beginning(tp)
+                if hasattr(consumer, "seek_to_beginning"):
+                    await consumer.seek_to_beginning(tp)
+                elif hasattr(consumer, "seek"):
+                    consumer.seek(tp, 0)
 
     async def publish_doc_parse_task(self, task: dict[str, Any]) -> None:
         if self._producer is None:
@@ -238,6 +329,26 @@ class KafkaEventBus:
         raw = json.dumps(task, ensure_ascii=False).encode("utf-8")
         key = str(task.get("doc_id", "")).encode("utf-8")
         await self._producer.send_and_wait(DOC_PARSE_TOPIC, key=key, value=raw)
+
+    def _pop_doc_delivery_id(self, task: dict[str, Any]) -> int | None:
+        did = self._doc_task_obj_to_id.pop(id(task), None)
+        doc_id = str(task.get("doc_id", ""))
+        id_list = self._doc_docid_to_ids.get(doc_id)
+        if did is not None:
+            if id_list and did in id_list:
+                id_list.remove(did)
+                if not id_list:
+                    self._doc_docid_to_ids.pop(doc_id, None)
+            return did
+        if id_list:
+            popped = id_list.pop(0)
+            if not id_list:
+                self._doc_docid_to_ids.pop(doc_id, None)
+            for obj_key, mapped_did in list(self._doc_task_obj_to_id.items()):
+                if mapped_did == popped:
+                    self._doc_task_obj_to_id.pop(obj_key, None)
+            return popped
+        return None
 
     async def poll_doc_parse_tasks(self, max_records: int = 10) -> list[dict[str, Any]]:
         if self._doc_consumer is None:
@@ -251,14 +362,59 @@ class KafkaEventBus:
             await self._doc_consumer.start()
         records_map = await self._doc_consumer.getmany(timeout_ms=50, max_records=max_records)
         out: list[dict[str, Any]] = []
-        commit_map: dict[TopicPartition, int] = {}
         for tp, msgs in records_map.items():
+            eff_tp = tp if tp is not None else TopicPartition(DOC_PARSE_TOPIC, 0)
             for m in msgs:
-                out.append(json.loads(m.value.decode("utf-8")))
-                commit_map[tp] = int(m.offset) + 1
-        if commit_map:
-            await self._doc_consumer.commit(commit_map)
+                payload = json.loads(m.value.decode("utf-8"))
+                off = int(m.offset)
+                self._doc_delivery_seq += 1
+                did = self._doc_delivery_seq
+                self._doc_inflight_by_id[did] = (eff_tp, off)
+                self._doc_task_obj_to_id[id(payload)] = did
+                self._doc_docid_to_ids.setdefault(str(payload.get("doc_id", "")), []).append(did)
+                self._doc_tp_unacked.setdefault(eff_tp, set()).add(off)
+                out.append(payload)
         return out
+
+    async def ack_doc_parse_task(self, task: dict[str, Any]) -> None:
+        did = self._pop_doc_delivery_id(task)
+        if did is None:
+            return
+        info = self._doc_inflight_by_id.pop(did, None)
+        if info is None:
+            return
+        tp, off = info
+        unacked = self._doc_tp_unacked.get(tp)
+        if unacked is not None:
+            unacked.discard(off)
+        self._doc_tp_highest_acked[tp] = max(self._doc_tp_highest_acked.get(tp, -1), off + 1)
+        safe_commit = (
+            min(unacked) if unacked else self._doc_tp_highest_acked.get(tp, off + 1)
+        )
+        if self._doc_consumer is not None and safe_commit > self._doc_tp_committed.get(tp, -1):
+            try:
+                await self._doc_consumer.commit({tp: safe_commit})
+                self._doc_tp_committed[tp] = safe_commit
+            except (CommitFailedError, IllegalStateError):
+                return
+
+    async def nack_doc_parse_task(self, task: dict[str, Any]) -> None:
+        did = self._pop_doc_delivery_id(task)
+        if did is None:
+            return
+        info = self._doc_inflight_by_id.pop(did, None)
+        if info is None:
+            return
+        tp, off = info
+        unacked = self._doc_tp_unacked.get(tp)
+        if unacked is not None:
+            unacked.discard(off)
+        if self._doc_consumer is not None and hasattr(self._doc_consumer, "seek"):
+            target_off = min([off, *(unacked or ())])
+            try:
+                self._doc_consumer.seek(tp, target_off)
+            except Exception:
+                return
 
 
 def _hmac_sha256(key: bytes, msg: str) -> bytes:

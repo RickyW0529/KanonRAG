@@ -9,12 +9,11 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from kanonrag.core.codecs.crypto import normalize_cert_no
-from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES, DocCategory
+from kanonrag.core.domain.enums import DocCategory, is_safe_rel_type
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{4,64}$")
 _LSN_HEX_RE = re.compile(r"^[0-9A-F]{25}$")
 _ALLOWED_CATS = {c.value for c in DocCategory}
-_ALLOWED_RELS = set(ALL_ACTIVE_REL_TYPES)
 
 
 class EvidenceRetrieveRequest(BaseModel):
@@ -118,7 +117,7 @@ class SubgraphTraverseRequest(BaseModel):
     @field_validator("rel_types")
     @classmethod
     def _valid_rels(cls, v: list[str] | None) -> list[str] | None:
-        if v is not None and any(r not in _ALLOWED_RELS for r in v):
+        if v is not None and any(not is_safe_rel_type(r) for r in v):
             raise ValueError("rel_types contains unsupported relation code")
         return v
 
@@ -190,7 +189,7 @@ class SnapshotHistoryRequest(BaseModel):
     @field_validator("rel_types")
     @classmethod
     def _valid_rels(cls, v: list[str] | None) -> list[str] | None:
-        if v is not None and any(r not in _ALLOWED_RELS for r in v):
+        if v is not None and any(not is_safe_rel_type(r) for r in v):
             raise ValueError("rel_types contains unsupported relation code")
         return v
 

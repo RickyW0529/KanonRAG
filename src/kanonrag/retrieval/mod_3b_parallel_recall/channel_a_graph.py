@@ -352,20 +352,32 @@ class ChannelAGraphRecall:
 
         if collected_fids:
             fmap = await self._relational.get_facts_by_ids(list(collected_fids))
+            cand_facts: dict[str, FactRecord] = {}
             ep_ids: set[str] = set()
             for fid, f in fmap.items():
                 if f.valid_to is None and not f.is_masked and predicate.allow_graph_or_fact(
                     f.effective_visibility_tier, f.owner_org_codes, f.effective_acl_roles
                 ):
-                    bundle.facts[fid] = f
+                    cand_facts[fid] = f
                     ep_ids.add(f.subj_entity_id)
                     ep_ids.add(f.obj_entity_id)
             if ep_ids:
                 emap = await self._relational.get_entities_by_ids(list(ep_ids))
+                safe_eps: dict[str, EntityRecord] = {}
                 for eid, ent in emap.items():
+                    if not await self.is_entity_visible(ent, predicate):
+                        continue
                     safe_ent = await self.sanitize_entity_for_caller(ent, predicate)
                     if safe_ent is not None:
-                        bundle.entities[eid] = safe_ent
+                        safe_eps[eid] = safe_ent
+                for fid, f in cand_facts.items():
+                    if f.subj_entity_id in safe_eps and f.obj_entity_id in safe_eps:
+                        bundle.facts[fid] = f
+                        bundle.entities[f.subj_entity_id] = safe_eps[f.subj_entity_id]
+                        bundle.entities[f.obj_entity_id] = safe_eps[f.obj_entity_id]
+                    else:
+                        bundle.one_hop_fact_ids.discard(fid)
+                        bundle.bridge_fact_ids.discard(fid)
 
     async def execute_historical_snapshot(
         self,
@@ -395,12 +407,30 @@ class ChannelAGraphRecall:
         hop1_rows = await self._relational.query_bitemporal_facts(
             resolved_seeds, coarse_fids, as_of_valid_date, i_ts, rel_types, predicate
         )
+        hop1_ep_ids = {
+            ep for f, _ in hop1_rows for ep in (f.subj_entity_id, f.obj_entity_id)
+        }
+        hop1_emap = (
+            await self._relational.get_entities_by_ids(list(hop1_ep_ids))
+            if hop1_ep_ids
+            else {}
+        )
+        safe_hop1_eps: dict[str, EntityRecord] = {}
+        for eid, ent in hop1_emap.items():
+            safe_ent = await self.sanitize_entity_for_caller(ent, predicate)
+            if safe_ent is not None:
+                safe_hop1_eps[eid] = safe_ent
+
         hop2_cand_eids: set[str] = set()
         seed_set = set(resolved_seeds)
         for f, was_arch in hop1_rows:
+            if f.subj_entity_id not in safe_hop1_eps or f.obj_entity_id not in safe_hop1_eps:
+                continue
             bundle.facts[f.fact_id] = f
             bundle.was_archived_map[f.fact_id] = was_arch
             bundle.one_hop_fact_ids.add(f.fact_id)
+            bundle.entities[f.subj_entity_id] = safe_hop1_eps[f.subj_entity_id]
+            bundle.entities[f.obj_entity_id] = safe_hop1_eps[f.obj_entity_id]
             for ep in (f.subj_entity_id, f.obj_entity_id):
                 if ep not in seed_set:
                     hop2_cand_eids.add(ep)
@@ -419,17 +449,27 @@ class ChannelAGraphRecall:
                 hop2_rows = await self._relational.query_bitemporal_facts(
                     low_deg_hop2, coarse2, as_of_valid_date, i_ts, rel_types, predicate
                 )
+                hop2_ep_ids = {
+                    ep for f, _ in hop2_rows for ep in (f.subj_entity_id, f.obj_entity_id)
+                }
+                hop2_emap = (
+                    await self._relational.get_entities_by_ids(list(hop2_ep_ids))
+                    if hop2_ep_ids
+                    else {}
+                )
+                safe_hop2_eps: dict[str, EntityRecord] = dict(safe_hop1_eps)
+                for eid, ent in hop2_emap.items():
+                    if eid not in safe_hop2_eps:
+                        safe_ent = await self.sanitize_entity_for_caller(ent, predicate)
+                        if safe_ent is not None:
+                            safe_hop2_eps[eid] = safe_ent
                 for f, was_arch in hop2_rows:
+                    if (
+                        f.subj_entity_id not in safe_hop2_eps
+                        or f.obj_entity_id not in safe_hop2_eps
+                    ):
+                        continue
                     bundle.facts[f.fact_id] = f
                     bundle.was_archived_map[f.fact_id] = was_arch
-
-        all_eids = (
-            set(resolved_seeds)
-            | {f.subj_entity_id for f in bundle.facts.values()}
-            | {f.obj_entity_id for f in bundle.facts.values()}
-        )
-        emap = await self._relational.get_entities_by_ids(list(all_eids))
-        for eid, ent in emap.items():
-            safe_ent = await self.sanitize_entity_for_caller(ent, predicate)
-            if safe_ent is not None:
-                bundle.entities[eid] = safe_ent
+                    bundle.entities[f.subj_entity_id] = safe_hop2_eps[f.subj_entity_id]
+                    bundle.entities[f.obj_entity_id] = safe_hop2_eps[f.obj_entity_id]

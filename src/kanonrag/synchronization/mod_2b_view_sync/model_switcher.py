@@ -5,14 +5,16 @@ from __future__ import annotations
 import inspect
 import time
 from datetime import UTC, datetime
+from typing import Any
 
 from kanonrag.adapters.model_spi.client import ModelSPIClient
 from kanonrag.core.codecs.lsn import ZERO_LSN_HEX
 from kanonrag.core.config.settings import KanonSettings
-from kanonrag.core.domain.enums import ModelSwitchStage
+from kanonrag.core.domain.enums import EntityType, ModelSwitchStage
 from kanonrag.core.domain.models import (
     ChunkEmbeddingRecord,
     ChunkRecord,
+    DocumentRecord,
     EntityRecord,
     FactRecord,
     GraphEmbeddingRecord,
@@ -21,6 +23,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import derive_entity_visibil
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
 from kanonrag.synchronization.mod_2b_view_sync.vector_consumer import (
     DualVectorConsumer,
+    desensitize_fact_for_semantic_index,
     format_entity_semantic_text,
     format_fact_semantic_text,
 )
@@ -80,7 +83,12 @@ class VectorModelSwitcher:
         await self._relational.upsert_chunk_embeddings(c_recs, force_overwrite=True)
 
     async def _backfill_entity_page(
-        self, new_model_id: str, entities: list[EntityRecord], now: datetime
+        self,
+        new_model_id: str,
+        entities: list[EntityRecord],
+        now: datetime,
+        *,
+        aux: dict[str, Any] | None = None,
     ) -> None:
         if not entities:
             return
@@ -91,20 +99,34 @@ class VectorModelSwitcher:
             for e in entities
         ]
         e_vecs = await self._spi.embed_passages_offline(e_sems, model_id=new_model_id)
-        docs_map = await self._relational.get_documents_map(
-            [
-                a.removeprefix("DOC_ID:")
-                for e in entities
-                for a in e.normalized_aliases
-                if a.startswith("DOC_ID:")
-            ]
-        )
-        facts_by_ent: dict[str, list[FactRecord]] = {}
-        prov_ents = [e.entity_id for e in entities if e.entity_status == "PROVISIONAL"]
-        if prov_ents:
-            async with self._relational.transaction() as tx:
-                for peid in prov_ents:
-                    facts_by_ent[peid] = await tx.list_facts_for_entity(peid)
+        if aux is not None and "docs_map" in aux:
+            docs_map: dict[str, DocumentRecord] = aux["docs_map"]
+        else:
+            docs_map = await self._relational.get_documents_map(
+                [
+                    a.removeprefix("DOC_ID:")
+                    for e in entities
+                    for a in e.normalized_aliases
+                    if a.startswith("DOC_ID:")
+                ],
+                use_primary=True,
+            )
+
+        if aux is not None and "facts_by_ent" in aux:
+            facts_by_ent: dict[str, list[FactRecord]] = aux["facts_by_ent"]
+        else:
+            facts_by_ent = {}
+            prov_ents = [e.entity_id for e in entities if e.entity_status == "PROVISIONAL"]
+            if prov_ents:
+                prov_set = set(prov_ents)
+                ro_facts = await self._relational.list_facts_for_entities_ro(
+                    prov_ents, use_primary=True
+                )
+                for pf in ro_facts:
+                    if pf.subj_entity_id in prov_set:
+                        facts_by_ent.setdefault(pf.subj_entity_id, []).append(pf)
+                    if pf.obj_entity_id in prov_set and pf.obj_entity_id != pf.subj_entity_id:
+                        facts_by_ent.setdefault(pf.obj_entity_id, []).append(pf)
 
         e_recs: list[GraphEmbeddingRecord] = []
         for e, sem, vec in zip(entities, e_sems, e_vecs, strict=True):
@@ -140,28 +162,87 @@ class VectorModelSwitcher:
         await self._relational.upsert_graph_embeddings(e_recs, force_overwrite=True)
 
     async def _backfill_fact_page(
-        self, new_model_id: str, facts: list[FactRecord], now: datetime
+        self,
+        new_model_id: str,
+        facts: list[FactRecord],
+        now: datetime,
+        *,
+        aux: dict[str, Any] | None = None,
     ) -> None:
         if not facts:
             return
-        ep_ids = sorted({f.subj_entity_id for f in facts} | {f.obj_entity_id for f in facts})
-        ent_map = await self._relational.get_entities_by_ids(ep_ids, use_primary=False)
-        f_sems = [
-            format_fact_semantic_text(
-                f.rel_type,
-                f.rel_sub_type,
+        if aux is not None and "ent_map" in aux:
+            ent_map: dict[str, EntityRecord] = aux["ent_map"]
+        else:
+            ep_ids = sorted({f.subj_entity_id for f in facts} | {f.obj_entity_id for f in facts})
+            ent_map = await self._relational.get_entities_by_ids(ep_ids, use_primary=True)
+
+        if aux is not None and "docs_map" in aux:
+            docs_map: dict[str, DocumentRecord] = dict(aux["docs_map"])
+        else:
+            pol_dids = sorted(
+                {
+                    a.removeprefix("DOC_ID:")
+                    for e in ent_map.values()
+                    if e.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
+                    for a in e.normalized_aliases
+                    if a.startswith("DOC_ID:") and a.removeprefix("DOC_ID:")
+                }
+            )
+            docs_map = (
+                await self._relational.get_documents_map(pol_dids, use_primary=True)
+                if pol_dids
+                else {}
+            )
+
+        missing_prop_dids = sorted(
+            {
+                dv
+                for f in facts
+                for dk in ("subj_doc_id", "obj_doc_id")
+                if isinstance((dv := (f.rel_props or {}).get(dk)), str)
+                and dv
+                and dv not in docs_map
+            }
+        )
+        if missing_prop_dids:
+            docs_map.update(
+                await self._relational.get_documents_map(missing_prop_dids, use_primary=True)
+            )
+
+        f_sems: list[str] = []
+        for f in facts:
+            raw_s = (
                 ent_map[f.subj_entity_id].canonical_name
                 if f.subj_entity_id in ent_map
-                else f.subj_entity_id,
+                else f.subj_entity_id
+            )
+            raw_o = (
                 ent_map[f.obj_entity_id].canonical_name
                 if f.obj_entity_id in ent_map
-                else f.obj_entity_id,
-                f.rel_props,
-                f.valid_from.isoformat(),
-                f.valid_to.isoformat() if f.valid_to else None,
+                else f.obj_entity_id
             )
-            for f in facts
-        ]
+            safe_s, safe_o, safe_props = desensitize_fact_for_semantic_index(
+                subj_id=f.subj_entity_id,
+                obj_id=f.obj_entity_id,
+                subj_name=raw_s,
+                obj_name=raw_o,
+                rel_props=f.rel_props,
+                fact_visibility_tier=f.effective_visibility_tier,
+                ent_map=ent_map,
+                docs_map=docs_map,
+            )
+            f_sems.append(
+                format_fact_semantic_text(
+                    f.rel_type,
+                    f.rel_sub_type,
+                    safe_s,
+                    safe_o,
+                    safe_props,
+                    f.valid_from.isoformat(),
+                    f.valid_to.isoformat() if f.valid_to else None,
+                )
+            )
         f_vecs = await self._spi.embed_passages_offline(f_sems, model_id=new_model_id)
         f_recs = [
             GraphEmbeddingRecord(
@@ -194,11 +275,17 @@ class VectorModelSwitcher:
         old_model_id = self._settings.active_embedding_model_id
         self.stage_history.clear()
 
-        # Stage 1: CREATING
+        # Stage 1: CREATING (empty partitions without HNSW indexes for fast bulk backfill, #25)
         self._transition(ModelSwitchStage.CREATING)
-        await self._relational.ensure_embedding_model_partition(new_model_id)
+        ensure_sig = inspect.signature(self._relational.ensure_embedding_model_partition)
+        if "build_indexes" in ensure_sig.parameters:
+            await self._relational.ensure_embedding_model_partition(
+                new_model_id, build_indexes=False
+            )
+        else:
+            await self._relational.ensure_embedding_model_partition(new_model_id)
 
-        # Stage 2: SNAPSHOT_BACKFILL (cursor-paginated to prevent full-table OOM, #25)
+        # Stage 2: SNAPSHOT_BACKFILL (cursor-paginated on single REPEATABLE READ primary snapshot, #25)
         self._transition(ModelSwitchStage.SNAPSHOT_BACKFILL)
         snap_epoch_ms = int(time.time() * 1000)
         now = datetime.now(UTC)
@@ -206,14 +293,16 @@ class VectorModelSwitcher:
 
         iter_fn = getattr(self._relational, "iter_snapshot_batches_for_backfill", None)
         if callable(iter_fn):
-            async for kind, batch_snap_lsn, page in iter_fn(page_size=backfill_page_size):
+            async for batch_item in iter_fn(page_size=backfill_page_size):
+                kind, batch_snap_lsn, page, *rest = batch_item
+                aux = rest[0] if rest and isinstance(rest[0], dict) else None
                 snap_lsn = batch_snap_lsn
                 if kind == "CHUNK":
                     await self._backfill_chunk_page(new_model_id, page, now)
                 elif kind == "ENTITY":
-                    await self._backfill_entity_page(new_model_id, page, now)
+                    await self._backfill_entity_page(new_model_id, page, now, aux=aux)
                 elif kind == "FACT":
-                    await self._backfill_fact_page(new_model_id, page, now)
+                    await self._backfill_fact_page(new_model_id, page, now, aux=aux)
         else:
             snap_lsn, chunks, entities, facts = await self._relational.list_snapshot_for_backfill()
             for i in range(0, len(chunks), backfill_page_size):
@@ -229,9 +318,13 @@ class VectorModelSwitcher:
                     new_model_id, facts[i : i + backfill_page_size], now
                 )
 
-        # Stage 3: INDEX_BUILDING
+        # Stage 3: INDEX_BUILDING (build HNSW & bucket indexes after bulk backfill completes, #25)
         self._transition(ModelSwitchStage.INDEX_BUILDING)
-        await self._relational.ensure_embedding_model_partition(new_model_id)
+        build_idx_fn = getattr(self._relational, "build_embedding_model_indexes", None)
+        if callable(build_idx_fn):
+            await build_idx_fn(new_model_id)
+        else:
+            await self._relational.ensure_embedding_model_partition(new_model_id)
 
         # Stage 4: Enable dual-write BEFORE completing DELTA_CATCHUP (eliminating the catchup-to-dual-write
         # gap window; monotonic LSN guards prevent older catchup events from overwriting live dual-writes, #25)
@@ -248,6 +341,7 @@ class VectorModelSwitcher:
             else:
                 await self._bus.reset_consumer_group_to_lsn(catchup_group, snap_lsn)
 
+            max_catchup_lsn = snap_lsn
             ack_fn = getattr(self._bus, "ack_cdc_partition", None)
             for pid in range(self._settings.sync_cdc_partitions):
                 while True:
@@ -258,15 +352,23 @@ class VectorModelSwitcher:
                         break
                     delta_batch = [ev for ev in raw_batch if ev.lsn_hex >= snap_lsn]
                     if delta_batch:
+                        for ev in delta_batch:
+                            max_catchup_lsn = max(max_catchup_lsn, ev.lsn_hex)
                         await self._vec_consumer.process_batch_for_models(
                             delta_batch, [new_model_id]
                         )
                     if callable(ack_fn):
                         await ack_fn(catchup_group, pid)
 
-            verified_buckets = await self._reconciler.verify_all_vector_buckets_match(
-                model_id=new_model_id
-            )
+            verify_sig = inspect.signature(self._reconciler.verify_all_vector_buckets_match)
+            if "safe_lsn_hex" in verify_sig.parameters:
+                verified_buckets = await self._reconciler.verify_all_vector_buckets_match(
+                    model_id=new_model_id, safe_lsn_hex=max_catchup_lsn
+                )
+            else:
+                verified_buckets = await self._reconciler.verify_all_vector_buckets_match(
+                    model_id=new_model_id
+                )
             if verified_buckets != self._settings.sync_reconcile_bucket_count:
                 raise RuntimeError(
                     f"Vector model {new_model_id} failed 256-bucket verification ({verified_buckets}/256)"

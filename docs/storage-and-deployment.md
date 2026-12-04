@@ -43,7 +43,7 @@ KanonRAG 的存储层（子系统四）由关系型权威数据库、属性图�
 
 ### 2.2 Redis 状态缓存与集群 Hash Tag
 - `wm:{graph}:epoch` / `wm:{graph}:lsn_hex` / `wm:{graph}:global_lsn_hex`（及 `{doc}` 同构键）：保留花括号 Hash Tag 确保同一域的 3 个键落在同一 Redis Cluster 哈希槽，满足 Lua 脚本多键原子执行约束。
-- `breaker:chg:{batch_source}:{yyyyMMddHHmm}`：按分钟桶统计闭合与覆盖边数，固定 `3900s`（65 分钟）过期。
+- `breaker:chg:{{batch_source}}:{yyyyMMddHHmm}`（运行时实际键形如 `breaker:chg:{SRC_A}:202612041200`）：保留 `{<batch_source>}` 花括号 Hash Tag 确保同一数据源的 60 个分钟桶落在同一 Redis Cluster 哈希槽以支持单槽 `MGET`，按分钟桶统计闭合与覆盖边数，固定 `3900s`（65 分钟）过期。
 - `sess:{caller_id}:{org_code}:{session_id}`：按调用方、机构、会话三级隔离保存最近 5 轮对话摘要，滑动 `1800s`（30 分钟）过期。
 
 ---

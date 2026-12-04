@@ -3,6 +3,8 @@ from kanonrag.core.domain.enums import (
     GOVERNANCE_ALLOWED_ROLES,
     ORDERED_INGESTION_STEPS,
     RANK_TO_VISIBILITY,
+    RESERVED_GRAPH_REL_TYPES,
+    SAFE_REL_TYPE_RE,
     VISIBILITY_RANK,
     CdcEventType,
     ChunkType,
@@ -23,6 +25,7 @@ from kanonrag.core.domain.enums import (
     ReviewTriggerReason,
     StepStatus,
     VisibilityTier,
+    is_safe_rel_type,
 )
 from kanonrag.core.domain.errors import ERROR_META, ErrorCode, KanonError
 from kanonrag.core.domain.models import (
@@ -58,6 +61,8 @@ __all__ = [
     "GOVERNANCE_ALLOWED_ROLES",
     "ORDERED_INGESTION_STEPS",
     "RANK_TO_VISIBILITY",
+    "RESERVED_GRAPH_REL_TYPES",
+    "SAFE_REL_TYPE_RE",
     "VISIBILITY_RANK",
     "AuditLogRecord",
     "CandidateEntitySeed",
@@ -102,4 +107,5 @@ __all__ = [
     "SubQuerySpec",
     "VisibilityTier",
     "WriteRequestContext",
+    "is_safe_rel_type",
 ]

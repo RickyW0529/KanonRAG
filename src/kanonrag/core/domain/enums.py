@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 
 
@@ -30,6 +31,17 @@ class RelationType(StrEnum):
 
 
 ALL_ACTIVE_REL_TYPES: tuple[str, ...] = tuple(r.value for r in RelationType)
+SAFE_REL_TYPE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+RESERVED_GRAPH_REL_TYPES: frozenset[str] = frozenset({"HIST_REL", "MERGED_INTO"})
+
+
+def is_safe_rel_type(rel_type: str) -> bool:
+    """Validate relation type identifier for dynamic ontology rules while preventing Cypher injection."""
+    return (
+        isinstance(rel_type, str)
+        and rel_type not in RESERVED_GRAPH_REL_TYPES
+        and bool(SAFE_REL_TYPE_RE.fullmatch(rel_type))
+    )
 
 
 class ExclusivityMode(StrEnum):

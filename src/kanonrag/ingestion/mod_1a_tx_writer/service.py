@@ -37,6 +37,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     apply_bitemporal_facts_in_tx,
     build_entity_cdc_envelope,
     build_fact_cdc_envelope,
+    cap_visibility_by_policy_endpoints,
     derive_entity_visibility,
     intervals_overlap,
     resolve_tx_merge_chain,
@@ -46,6 +47,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.governance import (
     build_chunk_cdc_envelope,
     execute_entity_merge_or_split_in_tx,
     execute_mask_edges_in_tx,
+    execute_review_decision_in_tx,
     execute_supersede_in_tx,
 )
 from kanonrag.ingestion.mod_1a_tx_writer.idempotency import IdempotencyGuard
@@ -269,6 +271,12 @@ class Mod1ATransactionService:
                                 active_chunks=[c for c in cmap.values() if c.is_active],
                                 has_structured_support=has_st,
                             )
+                            eff_t, eff_o, eff_r = await cap_visibility_by_policy_endpoints(
+                                tx,
+                                locked.get(f.subj_entity_id),
+                                locked.get(f.obj_entity_id),
+                                (eff_t, eff_o, eff_r),
+                            )
                             f.effective_visibility_tier = eff_t
                             f.owner_org_codes = eff_o
                             f.effective_acl_roles = eff_r
@@ -418,109 +426,154 @@ class Mod1ATransactionService:
         default_rank: int = 100,
     ) -> int:
         closed_existing_fids: set[str] = set()
-        async with self._relational.transaction() as tx:
-            for item in raw_facts:
-                vf = date.fromisoformat(item["valid_from"])
-                vt = date.fromisoformat(item["valid_to"]) if item.get("valid_to") else None
-                rel_type = item["rel_type"]
-                rel_sub_type = item.get("rel_sub_type") or ""
-                biz_key = item.get("external_biz_key") or ""
-                r_new = int(item.get("authority_rank", default_rank))
-                rule = ontology_rules.get(rel_type)
-                if rule is None:
+        resolved_items: list[tuple[dict[str, Any], str, str, str, date, date | None, int]] = []
+        lookup_eids: set[str] = set()
+
+        for item in raw_facts:
+            vf = date.fromisoformat(item["valid_from"])
+            vt = date.fromisoformat(item["valid_to"]) if item.get("valid_to") else None
+            rel_type = item["rel_type"]
+            rel_sub_type = item.get("rel_sub_type") or ""
+            r_new = int(item.get("authority_rank", default_rank))
+            rule = ontology_rules.get(rel_type)
+            if rule is None:
+                continue
+            excl = rule.resolve_exclusivity(rel_sub_type)
+
+            subj_id = item.get("subj_entity_id")
+            if not subj_id and item.get("subj_cert_no"):
+                h = compute_cert_no_hmac(item["subj_cert_no"], self._settings.cert_hmac_key)
+                e = await self._relational.find_entity_by_cert_hmac_ro(
+                    item["subj_entity_type"], h, use_primary=True
+                )
+                subj_id = e.entity_id if e else make_entity_id(item["subj_entity_type"], cert_no_hmac=h)
+            obj_id = item.get("obj_entity_id")
+            if not obj_id and item.get("obj_cert_no"):
+                h = compute_cert_no_hmac(item["obj_cert_no"], self._settings.cert_hmac_key)
+                e = await self._relational.find_entity_by_cert_hmac_ro(
+                    item["obj_entity_type"], h, use_primary=True
+                )
+                obj_id = e.entity_id if e else make_entity_id(item["obj_entity_type"], cert_no_hmac=h)
+
+            if not subj_id or not obj_id:
+                continue
+            s_ent, _ = await self._relational.resolve_entity_chain(subj_id, use_primary=True)
+            if s_ent is not None:
+                subj_id = s_ent.entity_id
+            o_ent, _ = await self._relational.resolve_entity_chain(obj_id, use_primary=True)
+            if o_ent is not None:
+                obj_id = o_ent.entity_id
+            if excl == "SYMMETRIC_EXCLUSIVE":
+                if subj_id == obj_id:
                     continue
-                excl = rule.resolve_exclusivity(rel_sub_type)
+                if subj_id > obj_id:
+                    subj_id, obj_id = obj_id, subj_id
+            lookup_eids.add(subj_id)
+            lookup_eids.add(obj_id)
+            resolved_items.append((item, excl, subj_id, obj_id, vf, vt, r_new))
 
-                subj_id = item.get("subj_entity_id")
-                if not subj_id and item.get("subj_cert_no"):
-                    h = compute_cert_no_hmac(item["subj_cert_no"], self._settings.cert_hmac_key)
-                    e = await tx.find_entity_by_cert_hmac(item["subj_entity_type"], h)
-                    subj_id = e.entity_id if e else make_entity_id(item["subj_entity_type"], cert_no_hmac=h)
-                obj_id = item.get("obj_entity_id")
-                if not obj_id and item.get("obj_cert_no"):
-                    h = compute_cert_no_hmac(item["obj_cert_no"], self._settings.cert_hmac_key)
-                    e = await tx.find_entity_by_cert_hmac(item["obj_entity_type"], h)
-                    obj_id = e.entity_id if e else make_entity_id(item["obj_entity_type"], cert_no_hmac=h)
+        if not resolved_items:
+            return 0
 
-                if not subj_id or not obj_id:
-                    continue
-                subj_id = await resolve_tx_merge_chain(tx, subj_id)
-                obj_id = await resolve_tx_merge_chain(tx, obj_id)
-                if excl == "SYMMETRIC_EXCLUSIVE":
-                    if subj_id == obj_id:
-                        continue
-                    if subj_id > obj_id:
-                        subj_id, obj_id = obj_id, subj_id
+        existing_facts = await self._relational.list_facts_for_entities_ro(
+            sorted(lookup_eids), use_primary=True
+        )
 
-                if excl == "NONE":
-                    if vt is not None:
-                        existing = await tx.find_non_exclusive_fact(
-                            "",
-                            subj_id,
-                            obj_id,
-                            rel_type,
-                            rel_sub_type,
-                            biz_key,
-                            vf,
-                        )
-                        if (
-                            existing
-                            and existing.valid_to is None
-                            and not existing.is_masked
-                            and r_new >= existing.authority_rank
-                        ):
-                            closed_existing_fids.add(existing.fact_id)
-                else:
-                    scope = await tx.list_exclusive_scope_facts(
-                        excl, subj_id, obj_id, rel_type, rel_sub_type
-                    )
-                    n_fid = make_fact_id(
-                        subj_id, rel_type, rel_sub_type, obj_id, biz_key, vf, excl
-                    )
-                    merged_same = next(
+        for item, excl, subj_id, obj_id, vf, vt, r_new in resolved_items:
+            rel_type = item["rel_type"]
+            rel_sub_type = item.get("rel_sub_type") or ""
+            biz_key = item.get("external_biz_key") or ""
+
+            if excl == "NONE":
+                if vt is not None:
+                    existing = next(
                         (
-                            e
-                            for e in scope
-                            if not e.is_masked
-                            and e.subj_entity_id == subj_id
-                            and e.obj_entity_id == obj_id
-                            and e.rel_type == rel_type
-                            and e.rel_sub_type == rel_sub_type
-                            and e.external_biz_key == biz_key
-                            and e.valid_from == vf
+                            f
+                            for f in existing_facts
+                            if f.subj_entity_id == subj_id
+                            and f.obj_entity_id == obj_id
+                            and f.rel_type == rel_type
+                            and f.rel_sub_type == rel_sub_type
+                            and f.external_biz_key == biz_key
+                            and f.valid_from == vf
                         ),
                         None,
                     )
-                    eff_fid = merged_same.fact_id if merged_same is not None else n_fid
-                    eff_vt = vt
-                    if eff_vt is None:
-                        succ_starts = [
-                            e.valid_from
-                            for e in scope
-                            if e.valid_from > vf and e.fact_id != eff_fid
-                        ]
-                        if succ_starts:
-                            eff_vt = min(succ_starts)
-
-                    overlaps = [
+                    if (
+                        existing
+                        and existing.valid_to is None
+                        and not existing.is_masked
+                        and r_new >= existing.authority_rank
+                    ):
+                        closed_existing_fids.add(existing.fact_id)
+            else:
+                if excl == "TARGET_EXCLUSIVE":
+                    scope = [
+                        f
+                        for f in existing_facts
+                        if f.obj_entity_id == obj_id
+                        and f.rel_type == rel_type
+                        and not f.is_masked
+                    ]
+                else:
+                    scope = [
+                        f
+                        for f in existing_facts
+                        if f.rel_type == rel_type
+                        and f.rel_sub_type == rel_sub_type
+                        and not f.is_masked
+                        and (
+                            f.subj_entity_id in (subj_id, obj_id)
+                            or f.obj_entity_id in (subj_id, obj_id)
+                        )
+                    ]
+                n_fid = make_fact_id(
+                    subj_id, rel_type, rel_sub_type, obj_id, biz_key, vf, excl
+                )
+                merged_same = next(
+                    (
                         e
                         for e in scope
-                        if intervals_overlap(vf, eff_vt, e.valid_from, e.valid_to)
+                        if not e.is_masked
+                        and e.subj_entity_id == subj_id
+                        and e.obj_entity_id == obj_id
+                        and e.rel_type == rel_type
+                        and e.rel_sub_type == rel_sub_type
+                        and e.external_biz_key == biz_key
+                        and e.valid_from == vf
+                    ),
+                    None,
+                )
+                eff_fid = merged_same.fact_id if merged_same is not None else n_fid
+                eff_vt = vt
+                if eff_vt is None:
+                    succ_starts = [
+                        e.valid_from
+                        for e in scope
+                        if e.valid_from > vf and e.fact_id != eff_fid
                     ]
-                    # S-1 suppressed records close zero active edges (#8)
-                    if any(r_new < e.authority_rank for e in overlaps):
-                        continue
+                    if succ_starts:
+                        eff_vt = min(succ_starts)
 
-                    for e in overlaps:
-                        if e.valid_to is not None or e.is_masked:
-                            continue
-                        if e.fact_id == eff_fid:
-                            # S-0 same-tuple re-push only closes `e` when `eff_vt` caps it
-                            if eff_vt is not None:
-                                closed_existing_fids.add(e.fact_id)
-                        elif eff_vt is None:
-                            # S-2 / S-3 open-ended replacement closes active `e`
+                overlaps = [
+                    e
+                    for e in scope
+                    if intervals_overlap(vf, eff_vt, e.valid_from, e.valid_to)
+                ]
+                # S-1 suppressed records close zero active edges (#8)
+                if any(r_new < e.authority_rank for e in overlaps):
+                    continue
+
+                for e in overlaps:
+                    if e.valid_to is not None or e.is_masked:
+                        continue
+                    if e.fact_id == eff_fid:
+                        # S-0 same-tuple re-push only closes `e` when `eff_vt` caps it
+                        if eff_vt is not None:
                             closed_existing_fids.add(e.fact_id)
+                    elif eff_vt is None:
+                        # S-2 / S-3 open-ended replacement closes active `e`
+                        closed_existing_fids.add(e.fact_id)
         return len(closed_existing_fids)
 
     async def submit_facts_batch(
@@ -544,6 +597,7 @@ class Mod1ATransactionService:
                 estimated_delta_edges=estimated_delta,
                 override_token=ctx.governance_override_token,
                 request_sha256=ctx.request_sha256,
+                idempotency_key=ctx.idempotency_key,
             )
 
             tx_now = datetime.now(UTC)
@@ -601,22 +655,36 @@ class Mod1ATransactionService:
                     eff_cert_hmac = cert_hmac or (
                         existing_ent.cert_no_hmac if existing_ent else None
                     )
-                    if (
+                    if etype in (EntityType.COMPANY.value, EntityType.PERSON.value):
+                        has_verified_cert = bool(cert_hmac) or (
+                            existing_ent is not None
+                            and existing_ent.entity_status == EntityStatus.VERIFIED.value
+                            and bool(existing_ent.cert_no_hmac)
+                        )
+                        if not has_verified_cert:
+                            resolved_status = EntityStatus.PROVISIONAL.value
+                        else:
+                            resolved_status = (
+                                e_in.get("entity_status") or EntityStatus.VERIFIED.value
+                            )
+                    elif (
                         eff_cert_hmac is None
                         and (not raw_eid or eid.startswith("ent_prov_"))
                         and existing_ent is None
                     ):
                         resolved_status = EntityStatus.PROVISIONAL.value
                     else:
-                        resolved_status = e_in.get(
-                            "entity_status",
-                            existing_ent.entity_status
-                            if existing_ent
-                            else (
-                                EntityStatus.VERIFIED.value
-                                if eff_cert_hmac or raw_eid
-                                else EntityStatus.PROVISIONAL.value
-                            ),
+                        resolved_status = (
+                            e_in.get("entity_status")
+                            or (
+                                existing_ent.entity_status
+                                if existing_ent
+                                else (
+                                    EntityStatus.VERIFIED.value
+                                    if eff_cert_hmac or raw_eid
+                                    else EntityStatus.PROVISIONAL.value
+                                )
+                            )
                         )
 
                     merged_aliases = sorted(
@@ -842,6 +910,12 @@ class Mod1ATransactionService:
                 return 200, resp
 
         status_code, body = await self._idem.execute_idempotent(ctx, _tx_body)
+        await self._breaker.finalize_override_token(
+            ctx.governance_override_token,
+            batch_source=batch_source,
+            request_sha256=ctx.request_sha256,
+            idempotency_key=ctx.idempotency_key,
+        )
         await self._breaker.record_committed_closures(batch_source, committed_closures)
         return status_code, body
 
@@ -925,6 +999,38 @@ class Mod1ATransactionService:
                     "commit_lsn": commit_lsn,
                     "affected_fact_count": res["affected_fact_count"],
                     "compressed_redirect_count": res["compressed_redirect_count"],
+                }
+                await tx.mark_idempotency_completed(idem_date, ctx.idempotency_key, 200, resp)
+                return 200, resp
+
+        return await self._idem.execute_idempotent(ctx, _tx_body)
+
+    async def decide_review_ticket(
+        self, ctx: WriteRequestContext, payload: dict[str, Any]
+    ) -> tuple[int, dict[str, Any]]:
+        ontology_rules = await self._relational.list_active_ontology_rules()
+
+        async def _tx_body(idem_date: date) -> tuple[int, dict[str, Any]]:
+            tx_now = datetime.now(UTC)
+            op_counter = TxOpCounter()
+            async with self._relational.transaction() as tx:
+                status = await execute_review_decision_in_tx(
+                    tx,
+                    op_counter,
+                    review_id=int(payload["review_id"]),
+                    approve=bool(payload["approve"]),
+                    ontology_rules=ontology_rules,
+                    tx_now=tx_now,
+                    cert_hmac_key=self._settings.cert_hmac_key,
+                    cert_aes_key=self._settings.cert_aes_key,
+                    kms_key_version=self._settings.kms_cert_key_version,
+                )
+                _, _, _, commit_lsn = tx.allocate_lsn(max(1, op_counter.seq))
+                resp = {
+                    "trace_id": ctx.trace_id,
+                    "review_id": int(payload["review_id"]),
+                    "status": status.value,
+                    "commit_lsn": commit_lsn,
                 }
                 await tx.mark_idempotency_completed(idem_date, ctx.idempotency_key, 200, resp)
                 return 200, resp
@@ -1026,6 +1132,12 @@ class Mod1ATransactionService:
                                 base_roles=f.base_acl_roles,
                                 active_chunks=act_s,
                                 has_structured_support=has_st,
+                            )
+                            et, eo, er = await cap_visibility_by_policy_endpoints(
+                                tx,
+                                locked_ents.get(f.subj_entity_id),
+                                locked_ents.get(f.obj_entity_id),
+                                (et, eo, er),
                             )
                             f.effective_visibility_tier = et
                             f.owner_org_codes = eo

@@ -34,6 +34,7 @@ GOVERNANCE_PATHS: frozenset[str] = frozenset(
         "/v1/governance/versions:supersede",
         "/v1/governance/edges:mask",
         "/v1/governance/entities:merge",
+        "/v1/governance/reviews:decide",
     }
 )
 

@@ -78,7 +78,7 @@ def mask_cert_no(cert_no: str) -> str:
     return "****"
 
 
-def _cert_candidate_quality(norm: str, ws_seps: int) -> int:
+def _cert_candidate_quality(norm: str, ws_seps: int, *, strict_only: bool = False) -> int:
     """Return >0 quality score when `norm` is a valid 18-char cert; higher prefers canonical ID/USCC."""
     if len(norm) != 18 or not _EXACT_18_CERT_RE.match(norm):
         return 0
@@ -86,11 +86,13 @@ def _cert_candidate_quality(norm: str, ws_seps: int) -> int:
         return 32 - min(ws_seps, 9)
     if _STRICT_USCC_18_RE.match(norm):
         return 30 - min(ws_seps, 9)
+    if strict_only:
+        return 0
     return 10 - min(ws_seps, 9)
 
 
 def scrub_sensitive_text(text: str) -> str:
-    """Mask 18-char ID card / Unified Social Credit Code substrings (including spaces/hyphens/full-width)."""
+    """Mask 18-char ID card / Unified Social Credit Code substrings (including spaces/hyphens/full-width/letter prefixes)."""
     if not text:
         return text
     runs: list[tuple[int, int, str]] = [
@@ -102,13 +104,19 @@ def scrub_sensitive_text(text: str) -> str:
 
     n = len(runs)
 
-    def _window_from(start_idx: int) -> tuple[int, str, int] | None:
+    def _window_at(start_idx: int, prefix_len: int = 0) -> tuple[int, str, int, int] | None:
         # Do not start mid-hyphenated-token (e.g. second piece of `2026-12-04`)
         if start_idx > 0:
             prev_sep = text[runs[start_idx - 1][1] : runs[start_idx][0]]
             if _HYPHEN_ONLY_RE.match(prev_sep):
                 return None
-        acc = ""
+        first_norm = runs[start_idx][2]
+        if prefix_len < 0 or prefix_len >= len(first_norm):
+            return None
+        if prefix_len > 0 and not all("A" <= ch <= "Z" for ch in first_norm[:prefix_len]):
+            return None
+
+        acc = first_norm[prefix_len:]
         ws_count = 0
         for j in range(start_idx, n):
             if j > start_idx:
@@ -117,7 +125,7 @@ def scrub_sensitive_text(text: str) -> str:
                     return None
                 if any(ch.isspace() or ch == "\u3000" for ch in sep):
                     ws_count += 1
-            acc += runs[j][2]
+                acc += runs[j][2]
             if len(acc) >= 18:
                 if len(acc) != 18:
                     return None
@@ -126,24 +134,38 @@ def scrub_sensitive_text(text: str) -> str:
                     next_sep = text[runs[j][1] : runs[j + 1][0]]
                     if _HYPHEN_ONLY_RE.match(next_sep):
                         return None
-                qual = _cert_candidate_quality(acc, ws_count)
-                return (j, acc, qual) if qual > 0 else None
+                qual = _cert_candidate_quality(acc, ws_count, strict_only=(prefix_len > 0))
+                return (j, acc, qual, prefix_len) if qual > 0 else None
         return None
+
+    def _best_window_from(start_idx: int) -> tuple[int, str, int, int] | None:
+        first_norm = runs[start_idx][2]
+        max_alpha = 0
+        while max_alpha < len(first_norm) and "A" <= first_norm[max_alpha] <= "Z":
+            max_alpha += 1
+        best: tuple[int, str, int, int] | None = None
+        for plen in range(min(max_alpha, len(first_norm) - 1) + 1):
+            cand = _window_at(start_idx, plen)
+            if cand is not None and (
+                best is None or (cand[2], -cand[3]) > (best[2], -best[3])
+            ):
+                best = cand
+        return best
 
     out_parts: list[str] = []
     cursor_char = 0
     i = 0
     while i < n:
-        cand = _window_from(i)
+        cand = _best_window_from(i)
         if cand is None:
             i += 1
             continue
-        end_j, norm_cert, qual = cand
+        end_j, norm_cert, qual, plen = cand
         # If this window crossed whitespace/runs, check whether an overlapping later run
         # forms a higher-quality canonical PRC ID / USCC (preventing preceding 8-digit dates from stealing prefix)
         prefer_later = False
         for k in range(i + 1, end_j + 1):
-            later = _window_from(k)
+            later = _best_window_from(k)
             if later is not None and later[0] > end_j and later[2] > qual:
                 prefer_later = True
                 break
@@ -151,7 +173,7 @@ def scrub_sensitive_text(text: str) -> str:
             i += 1
             continue
 
-        span_start = runs[i][0]
+        span_start = runs[i][0] + plen
         span_end = runs[end_j][1]
         out_parts.append(text[cursor_char:span_start])
         out_parts.append(mask_cert_no(norm_cert))

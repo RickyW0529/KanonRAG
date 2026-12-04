@@ -140,9 +140,19 @@ async def expand_chunks_and_references(
             clause_to_src_chunk.setdefault(doc_eid, c)
 
         if clause_to_src_chunk:
-            ref_facts = await relational.query_reference_facts_for_entities(
-                list(clause_to_src_chunk.keys())
+            raw_ref_facts = await relational.query_reference_facts_for_entities(
+                list(clause_to_src_chunk.keys()),
+                plan.security_predicate,
             )
+            ref_facts = [
+                rf
+                for rf in raw_ref_facts
+                if plan.security_predicate.auth_fact_full_detail(
+                    rf.effective_visibility_tier,
+                    rf.owner_org_codes,
+                    rf.effective_acl_roles,
+                )
+            ]
             fallback_target_eids: list[str] = []
             for rf in ref_facts:
                 props = rf.rel_props or {}

@@ -27,6 +27,31 @@ from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.models import AuditLogRecord, ReadRequestContext
 from kanonrag.storage.ports.interfaces import RelationalStorePort, StateCachePort
 
+_REPLAY_LOCKS_GUARD = threading.Lock()
+_REPLAY_ASYNC_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+_REPLAY_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_replay_async_lock(path: Path) -> asyncio.Lock:
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, str(path.resolve()))
+    with _REPLAY_LOCKS_GUARD:
+        lock = _REPLAY_ASYNC_LOCKS.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _REPLAY_ASYNC_LOCKS[key] = lock
+        return lock
+
+
+def _get_spill_thread_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _REPLAY_LOCKS_GUARD:
+        lock = _REPLAY_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPLAY_THREAD_LOCKS[key] = lock
+        return lock
+
 
 def sanitize_audit_request_payload(raw_payload: dict[str, Any]) -> dict[str, Any]:
     """Scrub plaintext `cert_no` fields and 18-char IDs inside `query` strings (SPEC-011 §4.2.1)."""
@@ -69,7 +94,7 @@ class AuditAndSessionPostProcessor:
     @contextmanager
     def _locked_spill_file(self, path: Path) -> Iterator[None]:
         """Synchronize spillover JSONL access across both intra-process threads and OS worker processes."""
-        with self._spill_lock:
+        with _get_spill_thread_lock(path):
             path.parent.mkdir(parents=True, exist_ok=True)
             if fcntl is None:
                 yield
@@ -213,68 +238,114 @@ class AuditAndSessionPostProcessor:
             return 0
 
     async def replay_spillover_to_db(self, max_items: int = 500) -> int:
-        """Replay local JSONL audit spillover records without losing concurrent appends (SPEC-011 §4.2.3)."""
+        """Replay local JSONL audit spillover records without duplicates or losing concurrent appends (#31)."""
         path = Path(self._settings.audit_spillover_path)
-        with self._locked_spill_file(path):
-            if not path.exists():
-                return 0
-            raw_bytes = path.read_bytes()
-            if not raw_bytes.strip():
-                path.unlink(missing_ok=True)
-                return 0
-            raw_lines = raw_bytes.splitlines(keepends=True)
-            selected_raw: list[bytes] = []
-            to_replay: list[str] = []
-            consumed_bytes = 0
-            for rl in raw_lines:
-                consumed_bytes += len(rl)
-                decoded = rl.decode("utf-8").strip()
-                if decoded:
-                    selected_raw.append(rl)
-                    to_replay.append(decoded)
-                    if len(to_replay) >= max_items:
+        replay_async_lock = _get_replay_async_lock(path)
+        async with replay_async_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            replay_lock_fp = None
+            if fcntl is not None:
+                replay_lock_path = path.with_name(path.name + ".replay.lock")
+                replay_lock_fp = replay_lock_path.open("a+b")
+                while True:
+                    try:
+                        fcntl.flock(replay_lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                         break
-            if not to_replay:
-                path.unlink(missing_ok=True)
-                return 0
+                    except BlockingIOError:
+                        await asyncio.sleep(0.005)
 
-        records: list[AuditLogRecord] = []
-        for ln in to_replay:
-            obj = json.loads(ln)
-            c_str = str(obj["created_at"]).replace("Z", "+00:00")
-            c_dt = datetime.fromisoformat(c_str)
-            if c_dt.tzinfo is None:
-                c_dt = c_dt.replace(tzinfo=UTC)
-            records.append(
-                AuditLogRecord(
-                    created_at=c_dt,
-                    trace_id=obj["trace_id"],
-                    caller_id=obj["caller_id"],
-                    org_code=obj["org_code"],
-                    access_roles=list(obj.get("access_roles") or []),
-                    endpoint=obj["endpoint"],
-                    query_mode=obj["query_mode"],
-                    request_payload=dict(obj.get("request_payload") or {}),
-                    hit_fact_ids=list(obj.get("hit_fact_ids") or []),
-                    hit_chunk_ids=list(obj.get("hit_chunk_ids") or []),
-                    degraded_operators=list(obj.get("degraded_operators") or []),
-                    graph_lsn=obj["graph_lsn"],
-                    doc_lsn=obj["doc_lsn"],
-                    latency_ms=int(obj["latency_ms"]),
-                )
-            )
-        await self._relational.insert_audit_logs(records)
+            try:
+                with self._locked_spill_file(path):
+                    if not path.exists():
+                        return 0
+                    raw_bytes = path.read_bytes()
+                    if not raw_bytes.strip():
+                        path.unlink(missing_ok=True)
+                        return 0
+                    raw_lines = raw_bytes.splitlines(keepends=True)
+                    prefix_chunks: list[bytes] = []
+                    to_replay: list[str] = []
+                    consumed_bytes = 0
+                    for rl in raw_lines:
+                        prefix_chunks.append(rl)
+                        consumed_bytes += len(rl)
+                        decoded = rl.decode("utf-8").strip()
+                        if decoded:
+                            to_replay.append(decoded)
+                            if len(to_replay) >= max_items:
+                                break
+                    if not to_replay:
+                        path.unlink(missing_ok=True)
+                        return 0
+                    selected_prefix = b"".join(prefix_chunks)
 
-        # Under cross-process `_locked_spill_file`, trim ONLY the exact prefix `consumed_bytes` so any lines
-        # appended concurrently while `insert_audit_logs` awaited DB I/O are preserved intact!
-        with self._locked_spill_file(path):
-            if path.exists():
-                cur_bytes = path.read_bytes()
-                tail_bytes = cur_bytes[consumed_bytes:]
-                if tail_bytes.strip():
-                    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-                    tmp_path.write_bytes(tail_bytes)
-                    os.replace(tmp_path, path)
-                else:
-                    path.unlink(missing_ok=True)
-        return len(records)
+                records: list[AuditLogRecord] = []
+                replayed_trace_ids: set[str] = set()
+                for ln in to_replay:
+                    obj = json.loads(ln)
+                    c_str = str(obj["created_at"]).replace("Z", "+00:00")
+                    c_dt = datetime.fromisoformat(c_str)
+                    if c_dt.tzinfo is None:
+                        c_dt = c_dt.replace(tzinfo=UTC)
+                    tid = str(obj["trace_id"])
+                    replayed_trace_ids.add(tid)
+                    records.append(
+                        AuditLogRecord(
+                            created_at=c_dt,
+                            trace_id=tid,
+                            caller_id=obj["caller_id"],
+                            org_code=obj["org_code"],
+                            access_roles=list(obj.get("access_roles") or []),
+                            endpoint=obj["endpoint"],
+                            query_mode=obj["query_mode"],
+                            request_payload=dict(obj.get("request_payload") or {}),
+                            hit_fact_ids=list(obj.get("hit_fact_ids") or []),
+                            hit_chunk_ids=list(obj.get("hit_chunk_ids") or []),
+                            degraded_operators=list(obj.get("degraded_operators") or []),
+                            graph_lsn=obj["graph_lsn"],
+                            doc_lsn=obj["doc_lsn"],
+                            latency_ms=int(obj["latency_ms"]),
+                        )
+                    )
+                await self._relational.insert_audit_logs(records)
+
+                # Under `_locked_spill_file`, verify `cur_bytes.startswith(selected_prefix)` before slicing;
+                # if an external actor mutated earlier lines, fall back to exact `trace_id` filtering so
+                # concurrent `_spillover_to_disk` appends are NEVER dropped.
+                with self._locked_spill_file(path):
+                    if path.exists():
+                        cur_bytes = path.read_bytes()
+                        if cur_bytes.startswith(selected_prefix):
+                            tail_bytes = cur_bytes[consumed_bytes:]
+                        else:
+                            kept_lines: list[bytes] = []
+                            for rl in cur_bytes.splitlines(keepends=True):
+                                dec = rl.decode("utf-8", errors="replace").strip()
+                                if not dec:
+                                    continue
+                                try:
+                                    parsed = json.loads(dec)
+                                    if str(parsed.get("trace_id", "")) in replayed_trace_ids:
+                                        continue
+                                except Exception as exc:
+                                    logging.getLogger(__name__).debug(
+                                        "Keeping malformed spillover line during tail filter: %s", exc
+                                    )
+                                kept_lines.append(rl)
+                            tail_bytes = b"".join(kept_lines)
+
+                        if tail_bytes.strip():
+                            tmp_path = path.with_name(
+                                f"{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+                            )
+                            tmp_path.write_bytes(tail_bytes)
+                            os.replace(tmp_path, path)
+                        else:
+                            path.unlink(missing_ok=True)
+                return len(records)
+            finally:
+                if replay_lock_fp is not None and fcntl is not None:
+                    try:
+                        fcntl.flock(replay_lock_fp.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        replay_lock_fp.close()

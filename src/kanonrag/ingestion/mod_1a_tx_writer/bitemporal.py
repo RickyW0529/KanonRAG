@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -20,6 +21,7 @@ from kanonrag.core.domain.errors import ErrorCode, KanonError
 from kanonrag.core.domain.models import (
     CdcEventEnvelope,
     ChunkRecord,
+    DocumentRecord,
     EntityRecord,
     FactRecord,
     OntologySchemaRule,
@@ -74,26 +76,122 @@ def _merge_chunk_evidence_maps(
     merged: dict[str, dict[str, Any]] = (
         copy.deepcopy(existing_map) if existing_map else {}
     )
-    if cand.source_chunk_ids:
-        if cand.verbatim_quote is not None or cand.table_cell_ref is not None:
-            for cid in cand.source_chunk_ids:
-                prev_ev = merged.get(cid) or {}
-                merged[cid] = {
-                    "verbatim_quote": cand.verbatim_quote
-                    if cand.verbatim_quote is not None
-                    else prev_ev.get("verbatim_quote"),
-                    "table_cell_ref": copy.deepcopy(cand.table_cell_ref)
-                    if cand.table_cell_ref is not None
-                    else copy.deepcopy(prev_ev.get("table_cell_ref")),
-                }
-    elif cand.source_channel == "STRUCTURED_SYNC" and (
-        cand.verbatim_quote is not None or cand.table_cell_ref is not None
-    ):
-        merged["__structured__"] = {
-            "verbatim_quote": cand.verbatim_quote,
-            "table_cell_ref": copy.deepcopy(cand.table_cell_ref),
-        }
+    if cand.verbatim_quote is None and cand.table_cell_ref is None:
+        return merged
+
+    if cand.source_chunk_ids and cand.source_channel != "STRUCTURED_SYNC":
+        for cid in cand.source_chunk_ids:
+            prev_raw = merged.get(cid)
+            prev_ev = prev_raw if isinstance(prev_raw, dict) else {}
+            slot: dict[str, Any] = {
+                "verbatim_quote": cand.verbatim_quote
+                if cand.verbatim_quote is not None
+                else prev_ev.get("verbatim_quote"),
+                "table_cell_ref": copy.deepcopy(cand.table_cell_ref)
+                if cand.table_cell_ref is not None
+                else copy.deepcopy(prev_ev.get("table_cell_ref")),
+            }
+            if cand.source_channel != "DOC_EXTRACT":
+                slot["visibility_tier"] = (
+                    cand.base_visibility_tier or VisibilityTier.PUBLIC_FULL.value
+                )
+                slot["owner_org_codes"] = sorted({o for o in cand.base_owner_org_codes if o})
+                slot["acl_roles"] = sorted({r for r in cand.base_acl_roles if r})
+            merged[cid] = slot
+        return merged
+
+    chan = cand.source_channel or "STRUCTURED_SYNC"
+    tier = cand.base_visibility_tier or VisibilityTier.PUBLIC_FULL.value
+    orgs = sorted({o for o in cand.base_owner_org_codes if o})
+    roles = sorted({r for r in cand.base_acl_roles if r})
+    sig_src = f"{chan}|{tier}|{','.join(orgs)}|{','.join(roles)}"
+    sig_hex = hashlib.sha1(sig_src.encode("utf-8")).hexdigest()[:12]
+    slot_key = f"__acl__:{chan}:{','.join(orgs) or '_'}:{tier}:{sig_hex}"
+    prev_raw = merged.get(slot_key)
+    prev_ev = prev_raw if isinstance(prev_raw, dict) else {}
+    next_seq = (
+        max(
+            (int(v.get("seq", 0)) for v in merged.values() if isinstance(v, dict)),
+            default=0,
+        )
+        + 1
+    )
+    merged[slot_key] = {
+        "source_channel": chan,
+        "visibility_tier": tier,
+        "owner_org_codes": orgs,
+        "acl_roles": roles,
+        "verbatim_quote": cand.verbatim_quote
+        if cand.verbatim_quote is not None
+        else prev_ev.get("verbatim_quote"),
+        "table_cell_ref": copy.deepcopy(cand.table_cell_ref)
+        if cand.table_cell_ref is not None
+        else copy.deepcopy(prev_ev.get("table_cell_ref")),
+        "seq": next_seq,
+    }
     return merged
+
+
+def intersect_visibility_triplets(
+    a: tuple[str, list[str], list[str]],
+    b: tuple[str, list[str], list[str]],
+) -> tuple[str, list[str], list[str]]:
+    """Compute the stricter (least-permissive) intersection of two `(tier, orgs, roles)` ACL triplets."""
+    tier_a, orgs_a, roles_a = a
+    tier_b, orgs_b, roles_b = b
+    tier = min((tier_a, tier_b), key=lambda t: VISIBILITY_RANK.get(t, 1))
+    if tier == VisibilityTier.PUBLIC_FULL.value:
+        return (
+            tier,
+            sorted({o for o in (*orgs_a, *orgs_b) if o}),
+            sorted({r for r in (*roles_a, *roles_b) if r}),
+        )
+    if tier_a == VisibilityTier.PUBLIC_FULL.value:
+        return tier, sorted({o for o in orgs_b if o}), sorted({r for r in roles_b if r})
+    if tier_b == VisibilityTier.PUBLIC_FULL.value:
+        return tier, sorted({o for o in orgs_a if o}), sorted({r for r in roles_a if r})
+    return (
+        tier,
+        sorted({o for o in orgs_a if o} & {o for o in orgs_b if o}),
+        sorted({r for r in roles_a if r} & {r for r in roles_b if r}),
+    )
+
+
+def intersect_document_visibility(
+    doc_a: DocumentRecord, doc_b: DocumentRecord
+) -> tuple[str, list[str], list[str]]:
+    """Intersect ACL visibility across two endpoint documents so edge visibility never exceeds either end."""
+    return intersect_visibility_triplets(
+        (doc_a.visibility_tier, [doc_a.org_code], list(doc_a.acl_roles)),
+        (doc_b.visibility_tier, [doc_b.org_code], list(doc_b.acl_roles)),
+    )
+
+
+async def cap_visibility_by_policy_endpoints(
+    tx: RelationalTxPort,
+    subj_ent: EntityRecord | None,
+    obj_ent: EntityRecord | None,
+    triplet: tuple[str, list[str], list[str]],
+) -> tuple[str, list[str], list[str]]:
+    """Cap fact visibility so edges touching `PolicyDoc`/`Clause` endpoints never exceed endpoint doc visibility."""
+    cur = triplet
+    get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
+    for ent in (subj_ent, obj_ent):
+        if ent is None or ent.entity_type not in ("PolicyDoc", "Clause"):
+            continue
+        for al in ent.normalized_aliases:
+            if al.startswith("DOC_ID:"):
+                did = al.split(":", 1)[1]
+                if not did:
+                    continue
+                doc = await get_doc_fn(did)
+                if doc is not None:
+                    cur = intersect_visibility_triplets(
+                        cur,
+                        (doc.visibility_tier, [doc.org_code], list(doc.acl_roles)),
+                    )
+                    break
+    return cur
 
 
 def _resolve_existing_base_triplet(fact: FactRecord) -> tuple[str, list[str], list[str]]:
@@ -397,6 +495,9 @@ async def apply_bitemporal_facts_in_tx(
                     active_chunks=active_chunks,
                     has_structured_support=is_struct,
                 )
+                eff_tier, eff_orgs, eff_roles = await cap_visibility_by_policy_endpoints(
+                    tx, subj_ent, obj_ent, (eff_tier, eff_orgs, eff_roles)
+                )
                 new_fact = FactRecord(
                     fact_id=fid,
                     subj_entity_id=subj_id,
@@ -461,6 +562,9 @@ async def apply_bitemporal_facts_in_tx(
                             active_chunks=[c for c in all_chks.values() if c.is_active],
                             has_structured_support=has_struct,
                         )
+                        eff_tier, eff_orgs, eff_roles = await cap_visibility_by_policy_endpoints(
+                            tx, subj_ent, obj_ent, (eff_tier, eff_orgs, eff_roles)
+                        )
                         existing.has_structured_support = has_struct
                         if has_struct:
                             existing.source_channel = "STRUCTURED_SYNC"
@@ -500,9 +604,14 @@ async def apply_bitemporal_facts_in_tx(
                                 "rel_sub_type": cand.rel_sub_type,
                                 "external_biz_key": cand.external_biz_key,
                                 "rel_props": cand.rel_props,
+                                "verbatim_quote": cand.verbatim_quote,
+                                "table_cell_ref": copy.deepcopy(cand.table_cell_ref),
                                 "authority_rank": cand.authority_rank,
                                 "valid_from": cand.valid_from.isoformat(),
                                 "valid_to": cand.valid_to.isoformat() if cand.valid_to else None,
+                                "effective_visibility_tier": cand.base_visibility_tier,
+                                "owner_org_codes": list(cand.base_owner_org_codes),
+                                "effective_acl_roles": list(cand.base_acl_roles),
                             },
                             nli_score=cand.confidence,
                             trigger_reason=ReviewTriggerReason.AUTHORITY_RANK_SUPPRESSED.value,
@@ -555,6 +664,9 @@ async def apply_bitemporal_facts_in_tx(
                         base_roles=b_roles if b_tier is not None else cand.base_acl_roles,
                         active_chunks=[c for c in all_chks.values() if c.is_active],
                         has_structured_support=has_struct,
+                    )
+                    eff_tier, eff_orgs, eff_roles = await cap_visibility_by_policy_endpoints(
+                        tx, subj_ent, obj_ent, (eff_tier, eff_orgs, eff_roles)
                     )
                     if existing.valid_to is None and cand.valid_to is not None:
                         existing.invalidated_at = tx_now
@@ -689,6 +801,9 @@ async def apply_bitemporal_facts_in_tx(
                 active_chunks=[c for c in all_chks_ex.values() if c.is_active],
                 has_structured_support=has_struct_ex,
             )
+            eff_tier_ex, eff_orgs_ex, eff_roles_ex = await cap_visibility_by_policy_endpoints(
+                tx, subj_ent, obj_ent, (eff_tier_ex, eff_orgs_ex, eff_roles_ex)
+            )
             existing_ex.has_structured_support = has_struct_ex
             if has_struct_ex:
                 existing_ex.source_channel = "STRUCTURED_SYNC"
@@ -733,9 +848,14 @@ async def apply_bitemporal_facts_in_tx(
                     "rel_sub_type": cand.rel_sub_type,
                     "external_biz_key": cand.external_biz_key,
                     "rel_props": cand.rel_props,
+                    "verbatim_quote": cand.verbatim_quote,
+                    "table_cell_ref": copy.deepcopy(cand.table_cell_ref),
                     "authority_rank": cand.authority_rank,
                     "valid_from": n_from.isoformat(),
                     "valid_to": n_to.isoformat() if n_to else None,
+                    "effective_visibility_tier": cand.base_visibility_tier,
+                    "owner_org_codes": list(cand.base_owner_org_codes),
+                    "effective_acl_roles": list(cand.base_acl_roles),
                 },
                 nli_score=cand.confidence,
                 trigger_reason=ReviewTriggerReason.AUTHORITY_RANK_SUPPRESSED.value,
@@ -885,6 +1005,9 @@ async def apply_bitemporal_facts_in_tx(
             base_roles=b_roles_n if b_tier_n is not None else cand.base_acl_roles,
             active_chunks=[c for c in all_chks.values() if c.is_active],
             has_structured_support=has_struct,
+        )
+        eff_tier, eff_orgs, eff_roles = await cap_visibility_by_policy_endpoints(
+            tx, subj_ent, obj_ent, (eff_tier, eff_orgs, eff_roles)
         )
         if prev_same and prev_same.ingested_at < tx_now and prev_same.valid_to is None and not prev_same.is_masked and n_to is not None:
             actual_closed_preexisting += 1
