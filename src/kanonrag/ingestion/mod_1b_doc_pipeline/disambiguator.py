@@ -34,14 +34,23 @@ def _can_doc_reference_target(src_doc: DocumentRecord, tgt_doc: DocumentRecord) 
 async def _is_policy_entity_allowed(
     relational: RelationalStorePort, ent: EntityRecord, src_doc: DocumentRecord
 ) -> bool:
-    for al in ent.normalized_aliases:
-        if al.startswith("DOC_ID:"):
-            ref_doc_id = al.split(":", 1)[1]
-            dmap = await relational.get_documents_map([ref_doc_id], use_primary=True)
-            ref_doc = dmap.get(ref_doc_id)
-            if ref_doc is not None:
-                return _can_doc_reference_target(src_doc, ref_doc)
-    return True
+    doc_ids = [
+        al.split(":", 1)[1]
+        for al in ent.normalized_aliases
+        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+    ]
+    if doc_ids:
+        dmap = await relational.get_documents_map(doc_ids, use_primary=True)
+        if dmap:
+            return all(_can_doc_reference_target(src_doc, ref_doc) for ref_doc in dmap.values())
+        for ref_doc_id in doc_ids:
+            if ref_doc_id.startswith(("ext_", "prov_")):
+                if not ref_doc_id.startswith((f"ext_{src_doc.org_code}_", f"prov_{src_doc.org_code}_")):
+                    return False
+            elif ent.entity_status == EntityStatus.PROVISIONAL.value:
+                return False
+        return True
+    return ent.entity_status != EntityStatus.PROVISIONAL.value
 
 
 async def disambiguate_document_candidates(

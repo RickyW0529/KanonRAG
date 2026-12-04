@@ -67,7 +67,7 @@ class OnlineRetrievalPipeline:
     async def retrieve_evidence(
         self, ctx: ReadRequestContext, payload: dict[str, Any]
     ) -> dict[str, Any]:
-        await self._sync_graph_known_rel_types()
+        await self._sync_graph_known_rel_types(include_inactive=True)
         plan = await self.mod_3a.build_evidence_query_plan(ctx, payload)
         raw_bundle = await self.mod_3b.recall_all_channels(ctx, plan)
         ranked = await self.mod_3c.rank_recall_bundle(ctx, plan, raw_bundle)
@@ -154,7 +154,11 @@ class OnlineRetrievalPipeline:
         return resp
 
     async def _validate_rel_types_or_400(
-        self, rel_types: list[str] | None, trace_id: str
+        self,
+        rel_types: list[str] | None,
+        trace_id: str,
+        *,
+        allow_inactive: bool = False,
     ) -> None:
         if not rel_types:
             return
@@ -162,8 +166,16 @@ class OnlineRetrievalPipeline:
         unknown = [r for r in rel_types if r not in builtin]
         if not unknown:
             return
-        active_rules = await self._relational.list_active_ontology_rules()
-        disallowed = [r for r in unknown if r not in active_rules]
+        if allow_inactive:
+            list_all_fn = getattr(self._relational, "list_all_ontology_rel_types", None)
+            if callable(list_all_fn):
+                allowed_set = set(await list_all_fn())
+            else:
+                allowed_set = set((await self._relational.list_active_ontology_rules()).keys())
+        else:
+            active_rules = await self._relational.list_active_ontology_rules()
+            allowed_set = set(active_rules.keys())
+        disallowed = [r for r in unknown if r not in allowed_set]
         if disallowed:
             raise KanonError(
                 code=ErrorCode.INVALID_ARGUMENT,
@@ -176,7 +188,7 @@ class OnlineRetrievalPipeline:
     ) -> dict[str, Any]:
         check_remaining_budget_or_503(ctx, self._settings)
         await self._validate_rel_types_or_400(payload.get("rel_types"), ctx.trace_id)
-        await self._sync_graph_known_rel_types()
+        await self._sync_graph_known_rel_types(include_inactive=True)
         await bind_watermarks_and_replica(
             ctx, payload.get("min_watermark_lsn"), self._relational, self._cache
         )
@@ -312,7 +324,9 @@ class OnlineRetrievalPipeline:
         self, ctx: ReadRequestContext, payload: dict[str, Any]
     ) -> dict[str, Any]:
         check_remaining_budget_or_503(ctx, self._settings)
-        await self._validate_rel_types_or_400(payload.get("rel_types"), ctx.trace_id)
+        await self._validate_rel_types_or_400(
+            payload.get("rel_types"), ctx.trace_id, allow_inactive=True
+        )
         await self._sync_graph_known_rel_types(include_inactive=True)
         await bind_watermarks_and_replica(
             ctx, payload.get("min_watermark_lsn"), self._relational, self._cache

@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from kanonrag.core.codecs.ids import compute_bucket_id, parse_and_validate_s3_uri
+from kanonrag.core.codecs.ids import compute_bucket_id, make_entity_id, parse_and_validate_s3_uri
 from kanonrag.core.codecs.lsn import (
     ZERO_LSN_HEX,
     CompositeLSN,
@@ -360,6 +360,20 @@ class _StandaloneTx:
 
     async def get_document(self, doc_id: str) -> DocumentRecord | None:
         return self.documents.get(doc_id)
+
+    async def get_document_ro(self, doc_id: str) -> DocumentRecord | None:
+        return self.documents.get(doc_id)
+
+    async def find_document_by_policy_entity_id(self, entity_id: str) -> DocumentRecord | None:
+        if entity_id.startswith("ent_doc_"):
+            for d in self.documents.values():
+                if make_entity_id("PolicyDoc", doc_id=d.doc_id) == entity_id:
+                    return d
+        elif entity_id.startswith("ent_cls_"):
+            for c in self.chunks.values():
+                if make_entity_id("Clause", doc_id=c.doc_id, section_path=c.section_path) == entity_id:
+                    return self.documents.get(c.doc_id)
+        return None
 
     async def find_documents_by_no_or_title(self, token: str) -> list[DocumentRecord]:
         return [

@@ -8,11 +8,11 @@ KanonRAG 在接入网关层与出站模型适配层之间划分为四个职责�
 
 网关支持按 `--gateway-role read` 与 `--gateway-role write` 拆分为物理隔离的两套实例池：
 - **只读查询网关（`GW-READ`）**：承载 5 个 `/v1/query/*` 接口，单请求体上限 `256 KB`，未显式传入截止时间戳时默认总预算 `2000ms`。
-- **写入与治理网关（`GW-WRITE`）**：承载 5 个 `/v1/ingestion/*` 与 `/v1/governance/*` 接口，单请求体上限 `16 MB`，强制要求 `Idempotency-Key` 并按 RFC 8785 规范化 JSON 计算 `request_sha256`。
+- **写入与治理网关（`GW-WRITE`）**：承载 6 个 `/v1/ingestion/*` 与 `/v1/governance/*` 接口，单请求体上限 `16 MB`，强制要求 `Idempotency-Key` 并按 RFC 8785 规范化 JSON 计算 `request_sha256`。
 
 每个入站请求按固定五步前置管线执行：
 1. **剩余时限快速拒绝**：到达入口立即计算 `remaining_ms = X-Request-Deadline-Ms - now_ms()`，若 `< 150ms` 直接返回 HTTP `503 DEADLINE_BUDGET_EXHAUSTED`（`Retry-After: 1`）。
-2. **身份与治理角色校验**：校验 `X-Caller-Id`、`X-Org-Code`、`X-Access-Roles`；3 个治理接口额外要求角色包含 `ROLE_KG_GOVERNOR` 或 `ROLE_DATA_STEWARD`。
+2. **身份与治理角色校验**：校验 `X-Caller-Id`、`X-Org-Code`、`X-Access-Roles`；4 个治理接口额外要求角色包含 `ROLE_KG_GOVERNOR` 或 `ROLE_DATA_STEWARD`。
 3. **调用方配额限流**：按 `(网关池, X-Caller-Id, 接口路径)` 维护滑动令牌桶与最大在途并发度，超限返回 HTTP `429 CALLER_RATE_LIMITED`。
 4. **体积核验与规范摘要**：校验字节上限、解析 JSON 并计算 `request_sha256`。
 5. **脱敏访问日志**：仅记录 `trace_id`、接口路径、调用方、机构编码、状态码、总耗时和入口剩余时限，禁止打印请求体或明文证件号。

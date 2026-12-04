@@ -109,9 +109,9 @@
 - **响应字段**：`trace_id`、`lineage_id`、`commit_lsn`、`affected_fact_count`、`compressed_redirect_count`。
 
 ### 4.6 `POST /v1/governance/reviews:decide`
-待复核事实工单审批与修正（`APPROVED` / `MODIFIED` / `REJECTED`）。
-- **请求字段**：`review_id`、`decision`（`APPROVED`、`MODIFIED` 或 `REJECTED`）、`modified_candidate`（`MODIFIED` 选填，必须为非空 JSON 对象）、`reviewer_id`、`review_note`。
-- **响应字段**：`trace_id`、`review_id`、`review_status`、`commit_lsn`。
+待复核事实工单审批与修正（同时兼容枚举决策契约与布尔快捷契约）。
+- **请求字段**：`review_id`（必填，正整数）；决策字段二选一传入 `decision`（`APPROVED`、`MODIFIED` 或 `REJECTED`）或 `approve`（`true`/`false`）；`modified_candidate`（`decision = "MODIFIED"` 或 `approve = true` 时选填，必须为非空 JSON 对象，合并覆盖原 `candidate_json` 对应属性）；操作人字段二选一传入 `reviewer_id` 或 `operator_id`（`1..64` 字符）；审批说明字段二选一传入 `review_note` 或 `reason`（`1..256` 字符）。
+- **响应字段**：`trace_id`、`review_id`、`status`（`kb_extract_review_queue` 持久化状态：`APPROVED` 或 `REJECTED`；`MODIFIED` 修正通过时落库状态为 `APPROVED`）、`review_status`（本次裁定动作结果：`APPROVED`、`MODIFIED` 或 `REJECTED`）、`commit_lsn`。
 
 ---
 

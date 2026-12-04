@@ -187,6 +187,7 @@ class KanonRuntime:
             self.storage.graph,
             self.community_builder,
             self.watermarks,
+            relational=self.storage.relational,
         )
         self.vector_consumer = DualVectorConsumer(
             self.settings,
@@ -320,13 +321,6 @@ class KanonRuntime:
                     await start_leader()
                 now_ms = int(time.time() * 1000)
                 if (
-                    last_partition_maint_ms == 0
-                    or now_ms - last_partition_maint_ms >= partition_maint_interval_ms
-                ):
-                    last_partition_maint_ms = now_ms
-                    await self.run_partition_maintenance_once()
-
-                if (
                     last_stuck_scan_ms == 0
                     or now_ms - last_stuck_scan_ms >= stuck_doc_scan_interval_ms
                 ):
@@ -343,6 +337,13 @@ class KanonRuntime:
                 await self.vector_consumer.poll_all_partitions_once(max_per_partition=200)
                 await self.retrieval.audit.flush_audit_batch(max_items=200)
                 await self.retrieval.audit.replay_spillover_to_db(max_items=100)
+
+                if (
+                    last_partition_maint_ms == 0
+                    or now_ms - last_partition_maint_ms >= partition_maint_interval_ms
+                ):
+                    last_partition_maint_ms = now_ms
+                    await self.run_partition_maintenance_once()
 
                 now_ms = int(time.time() * 1000)
                 if now_ms - last_reconcile_ms >= 5000:

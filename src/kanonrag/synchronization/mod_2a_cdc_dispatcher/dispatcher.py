@@ -43,7 +43,12 @@ class Mod2ACdcDispatcher:
         if self._outbox_scanner is None:
             return None
         val = getattr(self._outbox_scanner, "last_scn", None)
-        return int(val) if isinstance(val, int) and val > 0 else None
+        if not isinstance(val, int) or val <= 0:
+            return None
+        pending = getattr(self._outbox_scanner, "_pending_positions", None)
+        if pending and isinstance(pending, list) and int(pending[0][0]) <= val:
+            return max(0, int(pending[0][0]) - 1)
+        return int(val)
 
     async def dispatch_envelope(self, envelope: CdcEventEnvelope) -> int:
         if envelope.event_type == CdcEventType.HEARTBEAT.value and envelope.partition_id is not None:

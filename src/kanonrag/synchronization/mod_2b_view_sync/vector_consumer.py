@@ -79,6 +79,61 @@ def desensitize_fact_for_semantic_index(
     return safe_s, safe_o, safe_props
 
 
+def desensitize_entity_for_semantic_index(
+    *,
+    entity_id: str,
+    entity_type: str,
+    canonical_name: str,
+    normalized_aliases: list[str],
+    visibility_tier: str,
+    masked_doc_title: str | None,
+    docs_map: dict[str, DocumentRecord],
+) -> tuple[str, list[str]]:
+    """Mask `CROSS_ORG_CLUE` `PolicyDoc`/`Clause` titles & `doc_no` aliases in Table 8 `ENTITY` text."""
+    if entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+        return canonical_name, normalized_aliases
+    if visibility_tier == VisibilityTier.STRICT_ISOLATED.value:
+        return canonical_name, normalized_aliases
+
+    now = datetime.now(UTC)
+    tmp_ent = EntityRecord(
+        entity_id=entity_id,
+        entity_type=entity_type,
+        canonical_name=canonical_name,
+        normalized_aliases=list(normalized_aliases),
+        cert_no_hmac=None,
+        cert_no_cipher=None,
+        cert_no_masked=None,
+        risk_status="正常",
+        entity_status="VERIFIED",
+        merged_into_id=None,
+        ver_tli=1,
+        ver_lsn="0/1",
+        ver_seq=1,
+        created_at=now,
+        updated_at=now,
+    )
+    has_backed_doc = any(
+        al.startswith("DOC_ID:") and al.split(":", 1)[1] in docs_map
+        for al in normalized_aliases
+    )
+    if has_backed_doc:
+        san = sanitize_policy_entity_for_caller(tmp_ent, docs_map, _CROSS_ORG_BASELINE_PRED)
+        if san is not None:
+            return san.canonical_name, list(san.normalized_aliases)
+    if visibility_tier == VisibilityTier.CROSS_ORG_CLUE.value:
+        safe_base = masked_doc_title or "内部制度"
+        safe_al = [
+            a
+            for a in normalized_aliases
+            if a.startswith(("DOC_ID:", "CHUNK_ID:"))
+        ]
+        if safe_base not in safe_al:
+            safe_al.append(safe_base)
+        return safe_base, safe_al
+    return canonical_name, normalized_aliases
+
+
 def format_entity_semantic_text(
     entity_type: str,
     canonical_name: str,
@@ -166,9 +221,10 @@ class DualVectorConsumer:
             else:
                 flat.append(env)
 
-        # Pre-load policy endpoint metadata for any FACT_UPSERT events so CROSS_ORG_CLUE titles never leak into Table 8
+        # Pre-load policy endpoint metadata for any FACT_UPSERT / PolicyDoc ENTITY_UPSERT events
         fact_ep_ids: list[str] = []
         fact_prop_doc_ids: list[str] = []
+        ent_pol_doc_ids: list[str] = []
         for env in flat:
             if env.event_type == CdcEventType.FACT_UPSERT.value:
                 fp = env.payload
@@ -178,6 +234,17 @@ class DualVectorConsumer:
                     dv = rprops.get(dk)
                     if isinstance(dv, str) and dv:
                         fact_prop_doc_ids.append(dv)
+            elif env.event_type == CdcEventType.ENTITY_UPSERT.value:
+                ep = env.payload
+                if ep.get("entity_type") in (
+                    EntityType.POLICY_DOC.value,
+                    EntityType.CLAUSE.value,
+                ):
+                    for al in ep.get("normalized_aliases") or []:
+                        if isinstance(al, str) and al.startswith("DOC_ID:"):
+                            did = al.removeprefix("DOC_ID:")
+                            if did:
+                                ent_pol_doc_ids.append(did)
         fact_ent_map: dict[str, EntityRecord] = (
             await self._relational.get_entities_by_ids(
                 list(dict.fromkeys(fact_ep_ids)), use_primary=True
@@ -189,6 +256,7 @@ class DualVectorConsumer:
             dict.fromkeys(
                 [
                     *fact_prop_doc_ids,
+                    *ent_pol_doc_ids,
                     *(
                         al.removeprefix("DOC_ID:")
                         for e in fact_ent_map.values()
@@ -225,10 +293,19 @@ class DualVectorConsumer:
             if ev_t == CdcEventType.CHUNK_UPSERT.value:
                 sem = p["contextualized_text"]
             elif ev_t == CdcEventType.ENTITY_UPSERT.value:
+                safe_ename, safe_ealiases = desensitize_entity_for_semantic_index(
+                    entity_id=p["entity_id"],
+                    entity_type=p["entity_type"],
+                    canonical_name=p["canonical_name"],
+                    normalized_aliases=list(p.get("normalized_aliases") or []),
+                    visibility_tier=p.get("visibility_tier", VisibilityTier.PUBLIC_FULL.value),
+                    masked_doc_title=p.get("masked_doc_title"),
+                    docs_map=fact_docs_map,
+                )
                 sem = format_entity_semantic_text(
                     p["entity_type"],
-                    p["canonical_name"],
-                    list(p.get("normalized_aliases") or []),
+                    safe_ename,
+                    safe_ealiases,
                     p.get("risk_status", "正常"),
                 )
             elif ev_t == CdcEventType.FACT_UPSERT.value:

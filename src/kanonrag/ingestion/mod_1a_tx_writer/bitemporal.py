@@ -9,7 +9,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from kanonrag.core.codecs.ids import compute_bucket_id, jcs_canonicalize, make_fact_id
+from kanonrag.core.codecs.ids import (
+    compute_bucket_id,
+    jcs_canonicalize,
+    make_entity_id,
+    make_fact_id,
+)
 from kanonrag.core.domain.enums import (
     VISIBILITY_RANK,
     CdcEventType,
@@ -175,6 +180,106 @@ def intersect_document_visibility(
     )
 
 
+async def resolve_policy_backing_doc_in_tx(
+    tx: RelationalTxPort,
+    ent: EntityRecord | None,
+) -> tuple[tuple[str, list[str], list[str]] | None, str | None]:
+    """Resolve an entity's own backing `kb_documents` visibility triplet and `masked_doc_title`.
+
+    Returns `(None, None)` for non-policy entities or unindexed external (`ext_...` / `prov_...`) policy entities.
+    """
+    if ent is None or ent.entity_type not in ("PolicyDoc", "Clause"):
+        return None, None
+
+    get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
+    cand_dids: list[str] = []
+    cand_cids: list[str] = []
+    for al in ent.normalized_aliases:
+        if al.startswith("DOC_ID:"):
+            did = al.split(":", 1)[1]
+            if did and did not in cand_dids:
+                cand_dids.append(did)
+        elif al.startswith("CLAUSE:"):
+            parts = al.split(":", 2)
+            if len(parts) >= 2 and parts[1] and parts[1] not in cand_dids:
+                cand_dids.append(parts[1])
+        elif al.startswith("CHUNK_ID:"):
+            cid = al.split(":", 1)[1]
+            if cid and cid not in cand_cids:
+                cand_cids.append(cid)
+
+    found_docs: list[DocumentRecord] = []
+    seen_doc_ids: set[str] = set()
+    for did in cand_dids:
+        doc = await get_doc_fn(did)
+        if doc is not None and doc.doc_id not in seen_doc_ids:
+            seen_doc_ids.add(doc.doc_id)
+            found_docs.append(doc)
+
+    if not found_docs and cand_cids:
+        cmap = await tx.get_chunks_by_ids(cand_cids)
+        for chk in cmap.values():
+            if chk.doc_id not in seen_doc_ids:
+                doc = await get_doc_fn(chk.doc_id)
+                if doc is not None:
+                    seen_doc_ids.add(doc.doc_id)
+                    found_docs.append(doc)
+
+    if not found_docs:
+        find_by_eid_fn = getattr(tx, "find_document_by_policy_entity_id", None)
+        if callable(find_by_eid_fn):
+            doc = await find_by_eid_fn(ent.entity_id)
+            if doc is not None and doc.doc_id not in seen_doc_ids:
+                seen_doc_ids.add(doc.doc_id)
+                found_docs.append(doc)
+
+    if not found_docs:
+        find_docs_fn = getattr(tx, "find_documents_by_no_or_title", None)
+        if callable(find_docs_fn):
+            tokens = [
+                ent.canonical_name,
+                *(
+                    a
+                    for a in ent.normalized_aliases
+                    if not a.startswith(("DOC_ID:", "CLAUSE:", "CHUNK_ID:"))
+                ),
+            ]
+            for tok in tokens:
+                if not tok:
+                    continue
+                for doc in await find_docs_fn(tok):
+                    if (
+                        make_entity_id("PolicyDoc", doc_id=doc.doc_id) == ent.entity_id
+                        and doc.doc_id not in seen_doc_ids
+                    ):
+                        seen_doc_ids.add(doc.doc_id)
+                        found_docs.append(doc)
+
+    if not found_docs:
+        return None, None
+
+    vis: tuple[str, list[str], list[str]] = (
+        found_docs[0].visibility_tier,
+        [found_docs[0].org_code],
+        list(found_docs[0].acl_roles),
+    )
+    for doc in found_docs[1:]:
+        vis = intersect_visibility_triplets(
+            vis, (doc.visibility_tier, [doc.org_code], list(doc.acl_roles))
+        )
+
+    chosen_doc = next(
+        (
+            d
+            for d in found_docs
+            if make_entity_id("PolicyDoc", doc_id=d.doc_id) == ent.entity_id
+            and d.visibility_tier == vis[0]
+        ),
+        next((d for d in found_docs if d.visibility_tier == vis[0]), found_docs[0]),
+    )
+    return vis, chosen_doc.masked_doc_title
+
+
 async def cap_visibility_by_policy_endpoints(
     tx: RelationalTxPort,
     subj_ent: EntityRecord | None,
@@ -183,22 +288,10 @@ async def cap_visibility_by_policy_endpoints(
 ) -> tuple[str, list[str], list[str]]:
     """Cap fact visibility so edges touching `PolicyDoc`/`Clause` endpoints never exceed endpoint doc visibility."""
     cur = triplet
-    get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
     for ent in (subj_ent, obj_ent):
-        if ent is None or ent.entity_type not in ("PolicyDoc", "Clause"):
-            continue
-        for al in ent.normalized_aliases:
-            if al.startswith("DOC_ID:"):
-                did = al.split(":", 1)[1]
-                if not did:
-                    continue
-                doc = await get_doc_fn(did)
-                if doc is not None:
-                    cur = intersect_visibility_triplets(
-                        cur,
-                        (doc.visibility_tier, [doc.org_code], list(doc.acl_roles)),
-                    )
-                    break
+        ep_vis, _ = await resolve_policy_backing_doc_in_tx(tx, ent)
+        if ep_vis is not None:
+            cur = intersect_visibility_triplets(cur, ep_vis)
     return cur
 
 
@@ -252,17 +345,48 @@ def derive_entity_visibility(
     doc_visibility: tuple[str, list[str], list[str]] | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Compute entity-level vector visibility triplet per SPEC-003 §4 Step 4."""
-    if entity.entity_type in ("PolicyDoc", "Clause") and doc_visibility is not None:
-        return doc_visibility
-    if entity.entity_status == "PROVISIONAL":
-        unmasked = [f for f in related_facts if not f.is_masked]
-        if unmasked:
+    if entity.entity_type in ("PolicyDoc", "Clause"):
+        if doc_visibility is not None:
+            return doc_visibility
+        active_facts = [
+            f for f in related_facts if not f.is_masked and f.valid_to is None
+        ]
+        if active_facts:
             best_tier = max(
-                (f.effective_visibility_tier for f in unmasked),
+                (f.effective_visibility_tier for f in active_facts),
                 key=lambda t: VISIBILITY_RANK.get(t, 1),
             )
-            orgs = sorted({o for f in unmasked for o in f.owner_org_codes})
-            roles = sorted({r for f in unmasked for r in f.effective_acl_roles})
+            orgs = sorted({o for f in active_facts for o in f.owner_org_codes if o})
+            roles = sorted({r for f in active_facts for r in f.effective_acl_roles if r})
+            return best_tier, orgs, roles
+        restricted_hist = [
+            f
+            for f in related_facts
+            if not f.is_masked
+            and f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
+        ]
+        if restricted_hist:
+            best_tier = max(
+                (f.effective_visibility_tier for f in restricted_hist),
+                key=lambda t: VISIBILITY_RANK.get(t, 1),
+            )
+            orgs = sorted({o for f in restricted_hist for o in f.owner_org_codes if o})
+            roles = sorted({r for f in restricted_hist for r in f.effective_acl_roles if r})
+            return best_tier, orgs, roles
+        return VisibilityTier.STRICT_ISOLATED.value, [], []
+
+    if entity.entity_status == "PROVISIONAL":
+        active_facts = [
+            f for f in related_facts if not f.is_masked and f.valid_to is None
+        ]
+        pool = active_facts or [f for f in related_facts if not f.is_masked]
+        if pool:
+            best_tier = max(
+                (f.effective_visibility_tier for f in pool),
+                key=lambda t: VISIBILITY_RANK.get(t, 1),
+            )
+            orgs = sorted({o for f in pool for o in f.owner_org_codes if o})
+            roles = sorted({r for f in pool for r in f.effective_acl_roles if r})
             return best_tier, orgs, roles
         if doc_visibility is not None:
             return doc_visibility
@@ -277,11 +401,28 @@ def build_entity_cdc_envelope(
     vis_triplet: tuple[str, list[str], list[str]],
     *,
     scalar_only_change: bool = False,
+    masked_doc_title: str | None = None,
 ) -> CdcEventEnvelope:
     seq = op_counter.next_seq()
     tli, lsn_str, _, lsn_hex = tx.allocate_lsn(seq)
     entity.ver_tli, entity.ver_lsn, entity.ver_seq = tli, lsn_str, seq
     tier, orgs, roles = vis_triplet
+    payload: dict[str, Any] = {
+        "entity_id": entity.entity_id,
+        "entity_type": entity.entity_type,
+        "canonical_name": entity.canonical_name,
+        "normalized_aliases": list(entity.normalized_aliases),
+        "cert_no_masked": entity.cert_no_masked,
+        "risk_status": entity.risk_status,
+        "entity_status": entity.entity_status,
+        "merged_into_id": entity.merged_into_id,
+        "visibility_tier": tier,
+        "owner_org_codes": orgs,
+        "acl_roles": roles,
+        "masked_doc_title": masked_doc_title,
+        "bucket_id": compute_bucket_id(entity.entity_id),
+        "scalar_only_change": scalar_only_change,
+    }
     return CdcEventEnvelope(
         event_id=f"evt_{lsn_hex}",
         event_type=CdcEventType.ENTITY_UPSERT.value,
@@ -292,22 +433,38 @@ def build_entity_cdc_envelope(
         lsn_hex=lsn_hex,
         force_idempotent_overwrite=False,
         emitted_at_ms=int(time.time() * 1000),
-        payload={
-            "entity_id": entity.entity_id,
-            "entity_type": entity.entity_type,
-            "canonical_name": entity.canonical_name,
-            "normalized_aliases": list(entity.normalized_aliases),
-            "cert_no_masked": entity.cert_no_masked,
-            "risk_status": entity.risk_status,
-            "entity_status": entity.entity_status,
-            "merged_into_id": entity.merged_into_id,
-            "visibility_tier": tier,
-            "owner_org_codes": orgs,
-            "acl_roles": roles,
-            "bucket_id": compute_bucket_id(entity.entity_id),
-            "scalar_only_change": scalar_only_change,
-        },
+        payload=payload,
     )
+
+
+async def emit_entity_cdc_with_backing_doc_in_tx(
+    tx: RelationalTxPort,
+    op_counter: TxOpCounter,
+    entity: EntityRecord,
+    related_facts: list[FactRecord],
+    *,
+    scalar_only_change: bool = False,
+    fallback_non_policy_doc_vis: tuple[str, list[str], list[str]] | None = None,
+) -> CdcEventEnvelope:
+    """Resolve an entity's own `kb_documents` backing row (if `PolicyDoc`/`Clause`), upsert & emit `ENTITY_UPSERT`."""
+    own_doc_vis, own_masked_title = await resolve_policy_backing_doc_in_tx(tx, entity)
+    eff_doc_vis = (
+        own_doc_vis
+        if entity.entity_type in ("PolicyDoc", "Clause")
+        else fallback_non_policy_doc_vis
+    )
+    vis = derive_entity_visibility(entity, related_facts, doc_visibility=eff_doc_vis)
+    env = build_entity_cdc_envelope(
+        tx,
+        op_counter,
+        entity,
+        vis,
+        scalar_only_change=scalar_only_change,
+        masked_doc_title=own_masked_title,
+    )
+    await tx.upsert_entity(entity)
+    await tx.emit_cdc_event(env)
+    return env
 
 
 def build_fact_cdc_envelope(
@@ -573,6 +730,7 @@ async def apply_bitemporal_facts_in_tx(
                         eff_tier, eff_orgs, eff_roles = await cap_visibility_by_policy_endpoints(
                             tx, subj_ent, obj_ent, (eff_tier, eff_orgs, eff_roles)
                         )
+                        prev_eff_tier_co = existing.effective_visibility_tier
                         existing.has_structured_support = has_struct
                         if existing.source_channel == "STRUCTURED_SYNC":
                             existing.source_channel = "STRUCTURED_SYNC"
@@ -588,7 +746,9 @@ async def apply_bitemporal_facts_in_tx(
                         existing.owner_org_codes = eff_orgs
                         existing.effective_acl_roles = eff_roles
                         scalar_only_co = (
-                            subj_id not in renamed_ids and obj_id not in renamed_ids
+                            subj_id not in renamed_ids
+                            and obj_id not in renamed_ids
+                            and prev_eff_tier_co == eff_tier
                         )
                         env = build_fact_cdc_envelope(
                             tx,
@@ -631,8 +791,10 @@ async def apply_bitemporal_facts_in_tx(
                         and existing.valid_to is None
                         and not existing.is_masked
                     )
-                    scalar_only = (
+                    prev_eff_tier_ne = existing.effective_visibility_tier
+                    base_scalar_only = (
                         _is_scalar_only_fact_diff(existing, cand.rel_props, cand.valid_to)
+                        and not existing.is_masked
                         and subj_id not in renamed_ids
                         and obj_id not in renamed_ids
                     )
@@ -721,6 +883,7 @@ async def apply_bitemporal_facts_in_tx(
                     existing.base_owner_org_codes = list(b_orgs)
                     existing.base_acl_roles = list(b_roles)
 
+                    scalar_only = base_scalar_only and (prev_eff_tier_ne == eff_tier)
                     env = build_fact_cdc_envelope(
                         tx,
                         op_counter,
@@ -835,10 +998,15 @@ async def apply_bitemporal_facts_in_tx(
             existing_ex.table_cell_ref = existing_ex.table_cell_ref or copy.deepcopy(
                 cand.table_cell_ref
             )
+            prev_eff_tier_ex = existing_ex.effective_visibility_tier
             existing_ex.effective_visibility_tier = eff_tier_ex
             existing_ex.owner_org_codes = eff_orgs_ex
             existing_ex.effective_acl_roles = eff_roles_ex
-            scalar_only_ex = subj_id not in renamed_ids and obj_id not in renamed_ids
+            scalar_only_ex = (
+                subj_id not in renamed_ids
+                and obj_id not in renamed_ids
+                and prev_eff_tier_ex == eff_tier_ex
+            )
             env_ex = build_fact_cdc_envelope(
                 tx,
                 op_counter,
@@ -1080,6 +1248,7 @@ async def apply_bitemporal_facts_in_tx(
         )
         scalar_only = (
             _is_scalar_only_fact_diff(prev_same, cand.rel_props, n_to)
+            and prev_same.effective_visibility_tier == eff_tier
             and subj_id not in renamed_ids
             and obj_id not in renamed_ids
             if prev_same is not None and not prev_same.is_masked

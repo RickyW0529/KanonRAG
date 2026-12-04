@@ -1,4 +1,4 @@
-"""Pydantic input validation schemas for the 5 Write & Governance endpoints (`GW-WRITE` / SPEC-001 §4)."""
+"""Pydantic input validation schemas for the 6 Write & Governance endpoints (`GW-WRITE` / SPEC-001 §4)."""
 
 from __future__ import annotations
 
@@ -325,6 +325,49 @@ class ReviewDecisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     review_id: int = Field(ge=1)
-    approve: bool
-    operator_id: str = Field(min_length=1, max_length=64)
-    reason: str = Field(min_length=1, max_length=256)
+    approve: bool | None = None
+    decision: Literal["APPROVED", "MODIFIED", "REJECTED"] | None = None
+    modified_candidate: dict[str, Any] | None = None
+    operator_id: str | None = Field(default=None, min_length=1, max_length=64)
+    reviewer_id: str | None = Field(default=None, min_length=1, max_length=64)
+    reason: str | None = Field(default=None, min_length=1, max_length=256)
+    review_note: str | None = Field(default=None, min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def _chk_review_decision_contract(self) -> ReviewDecisionRequest:
+        if self.approve is None and self.decision is None:
+            raise ValueError("Either 'decision' or 'approve' must be supplied")
+        if self.approve is not None and self.decision is not None:
+            if self.approve and self.decision == "REJECTED":
+                raise ValueError("Conflicting 'approve=True' and 'decision=\"REJECTED\"'")
+            if not self.approve and self.decision in ("APPROVED", "MODIFIED"):
+                raise ValueError(f"Conflicting 'approve=False' and 'decision={self.decision!r}'")
+
+        op_val = (self.operator_id or "").strip() or (self.reviewer_id or "").strip()
+        if not op_val:
+            raise ValueError("At least one non-empty 'operator_id' or 'reviewer_id' is required")
+
+        note_val = (self.reason or "").strip() or (self.review_note or "").strip()
+        if not note_val:
+            raise ValueError("At least one non-empty 'reason' or 'review_note' is required")
+
+        eff_decision = self.decision
+        if eff_decision is None:
+            eff_decision = (
+                ("MODIFIED" if self.modified_candidate is not None else "APPROVED")
+                if self.approve
+                else "REJECTED"
+            )
+        if self.modified_candidate is not None:
+            if len(self.modified_candidate) == 0:
+                raise ValueError("modified_candidate must be a non-empty JSON object")
+            if eff_decision == "REJECTED":
+                raise ValueError("modified_candidate cannot be supplied when rejecting a review")
+            if self.decision == "APPROVED":
+                raise ValueError("Use decision='MODIFIED' when supplying modified_candidate")
+
+        self.operator_id = self.operator_id or op_val
+        self.reviewer_id = self.reviewer_id or op_val
+        self.reason = self.reason or note_val
+        self.review_note = self.review_note or note_val
+        return self

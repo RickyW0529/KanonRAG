@@ -19,10 +19,14 @@ from kanonrag.core.domain.models import (
     FactRecord,
     GraphEmbeddingRecord,
 )
-from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import derive_entity_visibility
+from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+    derive_entity_visibility,
+    intersect_visibility_triplets,
+)
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
 from kanonrag.synchronization.mod_2b_view_sync.vector_consumer import (
     DualVectorConsumer,
+    desensitize_entity_for_semantic_index,
     desensitize_fact_for_semantic_index,
     format_entity_semantic_text,
     format_fact_semantic_text,
@@ -92,13 +96,6 @@ class VectorModelSwitcher:
     ) -> None:
         if not entities:
             return
-        e_sems = [
-            format_entity_semantic_text(
-                e.entity_type, e.canonical_name, e.normalized_aliases, e.risk_status
-            )
-            for e in entities
-        ]
-        e_vecs = await self._spi.embed_passages_offline(e_sems, model_id=new_model_id)
         if aux is not None and "docs_map" in aux:
             docs_map: dict[str, DocumentRecord] = aux["docs_map"]
         else:
@@ -116,49 +113,83 @@ class VectorModelSwitcher:
             facts_by_ent: dict[str, list[FactRecord]] = aux["facts_by_ent"]
         else:
             facts_by_ent = {}
-            prov_ents = [e.entity_id for e in entities if e.entity_status == "PROVISIONAL"]
-            if prov_ents:
-                prov_set = set(prov_ents)
+            need_fact_ents = [
+                e.entity_id
+                for e in entities
+                if e.entity_status == "PROVISIONAL"
+                or e.entity_type in ("PolicyDoc", "Clause")
+            ]
+            if need_fact_ents:
+                need_set = set(need_fact_ents)
                 ro_facts = await self._relational.list_facts_for_entities_ro(
-                    prov_ents, use_primary=True
+                    need_fact_ents, use_primary=True
                 )
                 for pf in ro_facts:
-                    if pf.subj_entity_id in prov_set:
+                    if pf.subj_entity_id in need_set:
                         facts_by_ent.setdefault(pf.subj_entity_id, []).append(pf)
-                    if pf.obj_entity_id in prov_set and pf.obj_entity_id != pf.subj_entity_id:
+                    if pf.obj_entity_id in need_set and pf.obj_entity_id != pf.subj_entity_id:
                         facts_by_ent.setdefault(pf.obj_entity_id, []).append(pf)
 
-        e_recs: list[GraphEmbeddingRecord] = []
-        for e, sem, vec in zip(entities, e_sems, e_vecs, strict=True):
-            doc_vis = None
+        resolved_meta: list[tuple[str, list[str], list[str], str]] = []
+        e_sems: list[str] = []
+        for e in entities:
+            doc_vis: tuple[str, list[str], list[str]] | None = None
+            masked_title: str | None = None
+            e_docs: list[DocumentRecord] = []
             for a in e.normalized_aliases:
                 if a.startswith("DOC_ID:"):
                     d = docs_map.get(a.removeprefix("DOC_ID:"))
-                    if d:
-                        doc_vis = (d.visibility_tier, [d.org_code], list(d.acl_roles))
-                        break
+                    if d is not None:
+                        e_docs.append(d)
+            if e_docs:
+                doc_vis = (e_docs[0].visibility_tier, [e_docs[0].org_code], list(e_docs[0].acl_roles))
+                for d in e_docs[1:]:
+                    doc_vis = intersect_visibility_triplets(
+                        doc_vis, (d.visibility_tier, [d.org_code], list(d.acl_roles))
+                    )
+                chosen = next((d for d in e_docs if d.visibility_tier == doc_vis[0]), e_docs[0])
+                masked_title = chosen.masked_doc_title
             vt, vorgs, vroles = derive_entity_visibility(
                 e, facts_by_ent.get(e.entity_id, []), doc_visibility=doc_vis
             )
-            e_recs.append(
-                GraphEmbeddingRecord(
-                    model_id=new_model_id,
-                    target_type="ENTITY",
-                    target_id=e.entity_id,
-                    semantic_text=sem,
-                    embedding=vec,
-                    type_filter_code=e.entity_type,
-                    visibility_tier=vt,
-                    owner_org_codes=vorgs,
-                    acl_roles=vroles,
-                    is_active=True,
-                    ver_tli=e.ver_tli,
-                    ver_lsn=e.ver_lsn,
-                    ver_seq=e.ver_seq,
-                    updated_at=now,
-                    entity_status=e.entity_status,
-                )
+            safe_cname, safe_aliases = desensitize_entity_for_semantic_index(
+                entity_id=e.entity_id,
+                entity_type=e.entity_type,
+                canonical_name=e.canonical_name,
+                normalized_aliases=e.normalized_aliases,
+                visibility_tier=vt,
+                masked_doc_title=masked_title,
+                docs_map=docs_map,
             )
+            sem = format_entity_semantic_text(
+                e.entity_type, safe_cname, safe_aliases, e.risk_status
+            )
+            e_sems.append(sem)
+            resolved_meta.append((vt, vorgs, vroles, sem))
+
+        e_vecs = await self._spi.embed_passages_offline(e_sems, model_id=new_model_id)
+        e_recs: list[GraphEmbeddingRecord] = [
+            GraphEmbeddingRecord(
+                model_id=new_model_id,
+                target_type="ENTITY",
+                target_id=e.entity_id,
+                semantic_text=sem,
+                embedding=vec,
+                type_filter_code=e.entity_type,
+                visibility_tier=vt,
+                owner_org_codes=vorgs,
+                acl_roles=vroles,
+                is_active=True,
+                ver_tli=e.ver_tli,
+                ver_lsn=e.ver_lsn,
+                ver_seq=e.ver_seq,
+                updated_at=now,
+                entity_status=e.entity_status,
+            )
+            for e, (vt, vorgs, vroles, sem), vec in zip(
+                entities, resolved_meta, e_vecs, strict=True
+            )
+        ]
         await self._relational.upsert_graph_embeddings(e_recs, force_overwrite=True)
 
     async def _backfill_fact_page(

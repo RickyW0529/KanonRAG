@@ -297,30 +297,46 @@ class BucketReconciler:
             )
 
         if kind == "ENTITY":
+            from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+                intersect_visibility_triplets,
+            )
+
             e: EntityRecord = master_row
             master_lsn = encode_lsn_hex(e.ver_tli, e.ver_lsn, e.ver_seq)
             force = target_lsn_hex == master_lsn
             doc_vis: tuple[str, list[str], list[str]] | None = None
+            masked_title: str | None = None
             if e.entity_type in ("PolicyDoc", "Clause"):
+                cand_dids: list[str] = []
                 for al in e.normalized_aliases:
                     if al.startswith("DOC_ID:"):
                         did = al.split(":", 1)[1]
-                        dmap = await self._relational.get_documents_map([did], use_primary=True)
-                        if did in dmap:
-                            d = dmap[did]
-                            doc_vis = (d.visibility_tier, [d.org_code], list(d.acl_roles))
-                            break
+                        if did and did not in cand_dids:
+                            cand_dids.append(did)
                     elif al.startswith("CLAUSE:"):
                         parts = al.split(":", 2)
-                        if len(parts) >= 2:
-                            did = parts[1]
-                            dmap = await self._relational.get_documents_map(
-                                [did], use_primary=True
-                            )
-                            if did in dmap:
-                                d = dmap[did]
-                                doc_vis = (d.visibility_tier, [d.org_code], list(d.acl_roles))
-                                break
+                        if len(parts) >= 2 and parts[1] and parts[1] not in cand_dids:
+                            cand_dids.append(parts[1])
+                dmap = (
+                    await self._relational.get_documents_map(cand_dids, use_primary=True)
+                    if cand_dids
+                    else {}
+                )
+                e_docs = [dmap[did] for did in cand_dids if did in dmap]
+                if e_docs:
+                    doc_vis = (
+                        e_docs[0].visibility_tier,
+                        [e_docs[0].org_code],
+                        list(e_docs[0].acl_roles),
+                    )
+                    for d in e_docs[1:]:
+                        doc_vis = intersect_visibility_triplets(
+                            doc_vis, (d.visibility_tier, [d.org_code], list(d.acl_roles))
+                        )
+                    chosen = next(
+                        (d for d in e_docs if d.visibility_tier == doc_vis[0]), e_docs[0]
+                    )
+                    masked_title = chosen.masked_doc_title
             efacts = await self._relational.list_facts_for_entities_ro(
                 [e.entity_id], use_primary=True
             )
@@ -337,6 +353,7 @@ class BucketReconciler:
                 "visibility_tier": vt,
                 "owner_org_codes": vorgs,
                 "acl_roles": vroles,
+                "masked_doc_title": masked_title,
                 "bucket_id": compute_bucket_id(e.entity_id),
                 "scalar_only_change": False,
             }

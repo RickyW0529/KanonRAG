@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import date, timedelta
 
 import asyncpg
+
+logger = logging.getLogger("kanonrag.storage.partition_manager")
 
 _SAFE_MODEL_IDENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 
@@ -157,13 +160,39 @@ class PostgresPartitionManager:
                 )
                 for r in rows:
                     pname = str(r["part_name"])
+                    if not pname.startswith(f"{tbl}_p"):
+                        continue
                     sfx = pname.rsplit("_p", 1)[-1]
                     if sfx >= cutoff_sfx:
                         continue
-                    if tbl == "kb_outbox_events" and max_consumed_scn is not None:
-                        part_max_scn = await conn.fetchval(f"SELECT MAX(commit_scn) FROM {pname};")
-                        if part_max_scn is not None and int(part_max_scn) > max_consumed_scn:
+                    if tbl == "kb_outbox_events":
+                        try:
+                            part_max_scn = await conn.fetchval(
+                                f"SELECT MAX(commit_scn) FROM {pname};"
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Skipping drop of outbox partition %s: failed to query MAX(commit_scn)",
+                                pname,
+                                exc_info=True,
+                            )
                             continue
+                        if part_max_scn is not None:
+                            consumed_scn = max_consumed_scn
+                            if consumed_scn is None:
+                                try:
+                                    consumed_scn = await conn.fetchval(
+                                        "SELECT COALESCE(MAX(last_scn), 0) FROM kb_outbox_consumer_cursor;"
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "Skipping drop of outbox partition %s: failed to query kb_outbox_consumer_cursor",
+                                        pname,
+                                        exc_info=True,
+                                    )
+                                    continue
+                            if consumed_scn is None or int(part_max_scn) > int(consumed_scn):
+                                continue
                     await conn.execute(
                         f"ALTER TABLE {tbl} DETACH PARTITION {pname} CONCURRENTLY;"
                     )

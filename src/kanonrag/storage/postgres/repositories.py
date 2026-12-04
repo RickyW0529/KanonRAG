@@ -16,6 +16,7 @@ from typing import Any
 import asyncpg
 
 from kanonrag.core.codecs.lsn import ZERO_LSN_HEX, decode_lsn_hex, encode_lsn_hex, int_to_pg_lsn
+from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES
 from kanonrag.core.domain.errors import ErrorCode, KanonError
 from kanonrag.core.domain.models import (
     AuditLogRecord,
@@ -636,6 +637,39 @@ class PostgresTxSession:
         )
         return _row_to_doc(r) if r else None
 
+    async def get_document_ro(self, doc_id: str) -> DocumentRecord | None:
+        r = await self._conn.fetchrow(
+            "SELECT * FROM kb_documents WHERE doc_id = $1", doc_id
+        )
+        return _row_to_doc(r) if r else None
+
+    async def find_document_by_policy_entity_id(self, entity_id: str) -> DocumentRecord | None:
+        try:
+            if entity_id.startswith("ent_doc_"):
+                r = await self._conn.fetchrow(
+                    """
+                    SELECT * FROM kb_documents
+                    WHERE ('ent_doc_' || substr(encode(sha256(convert_to('PolicyDoc|' || doc_id, 'UTF8')), 'hex'), 1, 32)) = $1
+                    LIMIT 1
+                    """,
+                    entity_id,
+                )
+                return _row_to_doc(r) if r else None
+            if entity_id.startswith("ent_cls_"):
+                r = await self._conn.fetchrow(
+                    """
+                    SELECT d.* FROM kb_chunks c
+                    JOIN kb_documents d ON d.doc_id = c.doc_id
+                    WHERE ('ent_cls_' || substr(encode(sha256(convert_to('Clause|' || c.doc_id || '|' || c.section_path, 'UTF8')), 'hex'), 1, 32)) = $1
+                    LIMIT 1
+                    """,
+                    entity_id,
+                )
+                return _row_to_doc(r) if r else None
+        except Exception:
+            return None
+        return None
+
     async def find_documents_by_no_or_title(self, token: str) -> list[DocumentRecord]:
         rows = await self._conn.fetch(
             "SELECT * FROM kb_documents WHERE doc_no = $1 OR doc_title = $1", token
@@ -1191,14 +1225,17 @@ class PostgresRelationalStore:
                 rows = await conn.fetch("SELECT DISTINCT rel_type FROM kb_ontology_schemas")
             rels = sorted(
                 {
-                    str(r["rel_type"])
-                    for r in rows
-                    if isinstance(r.get("rel_type"), str) and str(r["rel_type"])
+                    *ALL_ACTIVE_REL_TYPES,
+                    *(
+                        str(r["rel_type"])
+                        for r in rows
+                        if isinstance(r.get("rel_type"), str) and str(r["rel_type"])
+                    ),
                 }
             )
         except Exception:
             active = await self.list_active_ontology_rules()
-            rels = sorted(active.keys())
+            rels = sorted({*ALL_ACTIVE_REL_TYPES, *active.keys()})
         self._all_ontology_rels_cache = (now_mono + 60.0, list(rels))
         return rels
 

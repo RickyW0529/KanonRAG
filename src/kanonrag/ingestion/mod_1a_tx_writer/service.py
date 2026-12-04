@@ -33,13 +33,14 @@ from kanonrag.core.domain.models import (
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     CandidateFactInput,
     TxOpCounter,
+    _resolve_existing_base_triplet,
     aggregate_fact_visibility,
     apply_bitemporal_facts_in_tx,
-    build_entity_cdc_envelope,
     build_fact_cdc_envelope,
     cap_visibility_by_policy_endpoints,
-    derive_entity_visibility,
+    emit_entity_cdc_with_backing_doc_in_tx,
     intervals_overlap,
+    resolve_policy_backing_doc_in_tx,
     resolve_tx_merge_chain,
 )
 from kanonrag.ingestion.mod_1a_tx_writer.circuit_breaker import SlidingWindowCircuitBreaker
@@ -146,10 +147,13 @@ class Mod1ATransactionService:
                     and existing.content_sha256 == payload["content_sha256"]
                     and existing.ingest_status == IngestStatus.INDEXED.value
                 ):
+                    old_doc_title = existing.doc_title
                     title_or_no_changed = (
                         existing.doc_title != payload["doc_title"]
                         or (existing.doc_no or None) != (payload.get("doc_no") or None)
                     )
+                    masked_title_changed = existing.masked_doc_title != payload["masked_doc_title"]
+                    vis_tier_changed = existing.visibility_tier != payload["visibility_tier"]
                     existing.doc_title = payload["doc_title"]
                     existing.masked_doc_title = payload["masked_doc_title"]
                     existing.doc_no = payload.get("doc_no")
@@ -164,7 +168,7 @@ class Mod1ATransactionService:
 
                     chunks = await tx.list_chunks_by_doc(doc_id, active_only=False)
                     active_cids = [chk.chunk_id for chk in chunks if chk.is_active]
-                    rel_facts = await tx.list_active_facts_referencing_chunks(active_cids)
+                    chunk_facts = await tx.list_active_facts_referencing_chunks(active_cids)
                     doc_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=doc_id)
                     clause_spath_by_eid: dict[str, str] = {}
                     for chk in chunks:
@@ -176,11 +180,36 @@ class Mod1ATransactionService:
                             )
                             clause_spath_by_eid.setdefault(cls_eid, chk.section_path)
 
+                    alias_pol_ents = await tx.find_entities_by_name_or_alias(
+                        EntityType.POLICY_DOC.value, f"DOC_ID:{doc_id}"
+                    )
+                    alias_cls_ents = await tx.find_entities_by_name_or_alias(
+                        EntityType.CLAUSE.value, f"DOC_ID:{doc_id}"
+                    )
+                    direct_doc_ent = await tx.get_entity(doc_ent_id)
+                    existing_owned_eids: set[str] = {
+                        e.entity_id for e in (*alias_pol_ents, *alias_cls_ents)
+                    }
+                    if direct_doc_ent is not None:
+                        existing_owned_eids.add(doc_ent_id)
+                    for cls_eid in clause_spath_by_eid:
+                        if await tx.get_entity(cls_eid) is not None:
+                            existing_owned_eids.add(cls_eid)
+
+                    doc_owned_eids: set[str] = (
+                        {doc_ent_id} | set(clause_spath_by_eid.keys()) | existing_owned_eids
+                    )
+                    rel_facts_by_id = {f.fact_id: f for f in chunk_facts}
+                    for peid in sorted(existing_owned_eids):
+                        for ef in await tx.list_facts_for_entity(peid):
+                            if not ef.is_masked:
+                                rel_facts_by_id.setdefault(ef.fact_id, ef)
+                    rel_facts = list(rel_facts_by_id.values())
+
                     eids = sorted(
                         {f.subj_entity_id for f in rel_facts}
                         | {f.obj_entity_id for f in rel_facts}
-                        | {doc_ent_id}
-                        | set(clause_spath_by_eid.keys())
+                        | doc_owned_eids
                     )
                     locked = await tx.lock_entities_ascending(eids)
 
@@ -201,10 +230,21 @@ class Mod1ATransactionService:
                             aliases.append(existing.doc_no)
                         d_ent.normalized_aliases = aliases
                         d_ent.updated_at = tx_now
-                    for cls_eid, spath in clause_spath_by_eid.items():
+                    for cls_eid in sorted(doc_owned_eids - {doc_ent_id}):
                         if cls_eid in locked:
                             c_ent = locked[cls_eid]
-                            new_cname = f"{existing.doc_title} {spath}"
+                            spath = clause_spath_by_eid.get(cls_eid)
+                            if spath is not None:
+                                new_cname = f"{existing.doc_title} {spath}"
+                            elif old_doc_title and c_ent.canonical_name.startswith(old_doc_title):
+                                suffix = c_ent.canonical_name[len(old_doc_title) :].strip()
+                                new_cname = (
+                                    f"{existing.doc_title} {suffix}".strip()
+                                    if suffix
+                                    else existing.doc_title
+                                )
+                            else:
+                                new_cname = c_ent.canonical_name
                             if c_ent.canonical_name != new_cname:
                                 renamed_doc_eids.add(cls_eid)
                             c_ent.canonical_name = new_cname
@@ -258,17 +298,55 @@ class Mod1ATransactionService:
 
                     if rel_facts:
                         for f in rel_facts:
-                            cmap = await tx.get_chunks_by_ids(f.source_chunk_ids)
+                            if f.valid_to is not None:
+                                prev_triplet = (
+                                    f.effective_visibility_tier,
+                                    list(f.owner_org_codes),
+                                    list(f.effective_acl_roles),
+                                )
+                                eff_t, eff_o, eff_r = await cap_visibility_by_policy_endpoints(
+                                    tx,
+                                    locked.get(f.subj_entity_id),
+                                    locked.get(f.obj_entity_id),
+                                    prev_triplet,
+                                )
+                                if (eff_t, eff_o, eff_r) != prev_triplet:
+                                    f.effective_visibility_tier = eff_t
+                                    f.owner_org_codes = eff_o
+                                    f.effective_acl_roles = eff_r
+                                    env_fh = build_fact_cdc_envelope(
+                                        tx,
+                                        op_counter,
+                                        f,
+                                        locked[f.subj_entity_id].canonical_name,
+                                        locked[f.obj_entity_id].canonical_name,
+                                    )
+                                    await tx.upsert_fact(f)
+                                    await tx.emit_cdc_event(env_fh)
+                                continue
+
+                            prev_fact_tier = f.effective_visibility_tier
+                            cmap = (
+                                await tx.get_chunks_by_ids(f.source_chunk_ids)
+                                if f.source_chunk_ids
+                                else {}
+                            )
                             has_st = (
                                 f.has_structured_support
                                 or f.source_channel == "STRUCTURED_SYNC"
                             )
+                            eb_tier, eb_orgs, eb_roles = _resolve_existing_base_triplet(f)
                             eff_t, eff_o, eff_r = aggregate_fact_visibility(
                                 source_channel="STRUCTURED_SYNC" if has_st else f.source_channel,
-                                base_tier=f.base_visibility_tier,
-                                base_orgs=f.base_owner_org_codes,
-                                base_roles=f.base_acl_roles,
+                                base_tier=eb_tier if has_st else None,
+                                base_orgs=eb_orgs if has_st else [],
+                                base_roles=eb_roles if has_st else [],
                                 active_chunks=[c for c in cmap.values() if c.is_active],
+                                fallback=(
+                                    f.effective_visibility_tier,
+                                    list(f.owner_org_codes),
+                                    list(f.effective_acl_roles),
+                                ),
                                 has_structured_support=has_st,
                             )
                             eff_t, eff_o, eff_r = await cap_visibility_by_policy_endpoints(
@@ -284,13 +362,20 @@ class Mod1ATransactionService:
                                 f.subj_entity_id in renamed_doc_eids
                                 or f.obj_entity_id in renamed_doc_eids
                             )
+                            fact_scalar_only = (
+                                not endpoint_renamed
+                                and prev_fact_tier == eff_t
+                                and not vis_tier_changed
+                                and not title_or_no_changed
+                                and not masked_title_changed
+                            )
                             env_f = build_fact_cdc_envelope(
                                 tx,
                                 op_counter,
                                 f,
                                 locked[f.subj_entity_id].canonical_name,
                                 locked[f.obj_entity_id].canonical_name,
-                                scalar_only_change=(not endpoint_renamed),
+                                scalar_only_change=fact_scalar_only,
                             )
                             await tx.upsert_fact(f)
                             await tx.emit_cdc_event(env_f)
@@ -301,29 +386,39 @@ class Mod1ATransactionService:
                         list(existing.acl_roles),
                     )
                     for eid, ent_locked in sorted(locked.items()):
-                        if eid == doc_ent_id or eid in clause_spath_by_eid:
-                            env_e = build_entity_cdc_envelope(
+                        if eid in doc_owned_eids:
+                            ent_scalar_only = (
+                                not title_or_no_changed
+                                and not masked_title_changed
+                                and not vis_tier_changed
+                            )
+                            await emit_entity_cdc_with_backing_doc_in_tx(
                                 tx,
                                 op_counter,
                                 ent_locked,
-                                doc_vis_upd,
-                                scalar_only_change=(not title_or_no_changed),
+                                [],
+                                scalar_only_change=ent_scalar_only,
                             )
-                            await tx.upsert_entity(ent_locked)
-                            await tx.emit_cdc_event(env_e)
-                        elif ent_locked.entity_status == EntityStatus.PROVISIONAL.value:
-                            efacts = await tx.list_facts_for_entity(eid)
-                            env_e = build_entity_cdc_envelope(
-                                tx,
-                                op_counter,
-                                ent_locked,
-                                derive_entity_visibility(
-                                    ent_locked, efacts, doc_visibility=doc_vis_upd
-                                ),
-                                scalar_only_change=True,
-                            )
-                            await tx.upsert_entity(ent_locked)
-                            await tx.emit_cdc_event(env_e)
+                        else:
+                            is_unindexed_policy = False
+                            if ent_locked.entity_type in ("PolicyDoc", "Clause"):
+                                own_v, _ = await resolve_policy_backing_doc_in_tx(tx, ent_locked)
+                                is_unindexed_policy = own_v is None
+                            if (
+                                ent_locked.entity_status == EntityStatus.PROVISIONAL.value
+                                or is_unindexed_policy
+                            ):
+                                efacts = await tx.list_facts_for_entity(eid)
+                                await emit_entity_cdc_with_backing_doc_in_tx(
+                                    tx,
+                                    op_counter,
+                                    ent_locked,
+                                    efacts,
+                                    scalar_only_change=(
+                                        ent_locked.entity_type not in ("PolicyDoc", "Clause")
+                                    ),
+                                    fallback_non_policy_doc_vis=doc_vis_upd,
+                                )
 
                     _, _, _, commit_lsn = tx.allocate_lsn(max(1, op_counter.seq))
                     resp = {
@@ -356,8 +451,190 @@ class Mod1ATransactionService:
                     ingested_at=tx_now,
                     invalidated_at=None,
                 )
+                reupload_meta_changed = existing is not None and (
+                    existing.visibility_tier != new_doc.visibility_tier
+                    or existing.org_code != new_doc.org_code
+                    or list(existing.acl_roles) != list(new_doc.acl_roles)
+                    or existing.doc_title != new_doc.doc_title
+                    or existing.masked_doc_title != new_doc.masked_doc_title
+                    or (existing.doc_no or None) != (new_doc.doc_no or None)
+                )
+                old_reupload_title = existing.doc_title if existing is not None else ""
+                reupload_chunks: list[ChunkRecord] = []
+                reupload_owned_eids: set[str] = set()
+                reupload_facts: list[Any] = []
+                reupload_lock_eids: list[str] = []
+                if reupload_meta_changed:
+                    reupload_chunks = await tx.list_chunks_by_doc(doc_id, active_only=False)
+                    act_rcids = [c.chunk_id for c in reupload_chunks if c.is_active]
+                    r_chunk_facts = (
+                        await tx.list_active_facts_referencing_chunks(act_rcids)
+                        if act_rcids
+                        else []
+                    )
+                    r_doc_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=doc_id)
+                    r_pol_ents = await tx.find_entities_by_name_or_alias(
+                        EntityType.POLICY_DOC.value, f"DOC_ID:{doc_id}"
+                    )
+                    r_cls_ents = await tx.find_entities_by_name_or_alias(
+                        EntityType.CLAUSE.value, f"DOC_ID:{doc_id}"
+                    )
+                    reupload_owned_eids = {e.entity_id for e in (*r_pol_ents, *r_cls_ents)}
+                    if await tx.get_entity(r_doc_eid) is not None:
+                        reupload_owned_eids.add(r_doc_eid)
+                    rf_map = {f.fact_id: f for f in r_chunk_facts}
+                    for peid in sorted(reupload_owned_eids):
+                        for ef in await tx.list_facts_for_entity(peid):
+                            if not ef.is_masked:
+                                rf_map.setdefault(ef.fact_id, ef)
+                    reupload_facts = list(rf_map.values())
+                    reupload_lock_eids = sorted(
+                        {f.subj_entity_id for f in reupload_facts}
+                        | {f.obj_entity_id for f in reupload_facts}
+                        | reupload_owned_eids
+                    )
+
                 await tx.upsert_document(new_doc)
-                await tx.lock_entities_ascending([])
+                reupload_locked = await tx.lock_entities_ascending(reupload_lock_eids)
+
+                if reupload_meta_changed:
+                    r_doc_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=doc_id)
+                    for peid in sorted(reupload_owned_eids):
+                        if peid not in reupload_locked:
+                            continue
+                        pent = reupload_locked[peid]
+                        if peid == r_doc_eid:
+                            pent.canonical_name = new_doc.doc_title
+                            p_aliases = [
+                                a for a in pent.normalized_aliases if a.startswith("DOC_ID:")
+                            ]
+                            if f"DOC_ID:{doc_id}" not in p_aliases:
+                                p_aliases.insert(0, f"DOC_ID:{doc_id}")
+                            if new_doc.doc_no and new_doc.doc_no not in p_aliases:
+                                p_aliases.append(new_doc.doc_no)
+                            pent.normalized_aliases = p_aliases
+                        elif old_reupload_title and pent.canonical_name.startswith(old_reupload_title):
+                            sfx = pent.canonical_name[len(old_reupload_title) :].strip()
+                            pent.canonical_name = (
+                                f"{new_doc.doc_title} {sfx}".strip() if sfx else new_doc.doc_title
+                            )
+                        pent.updated_at = tx_now
+
+                    for chk in reupload_chunks:
+                        chk.doc_category = new_doc.doc_category
+                        chk.org_code = new_doc.org_code
+                        chk.visibility_tier = new_doc.visibility_tier
+                        chk.acl_roles = list(new_doc.acl_roles)
+                        chk.valid_from = new_doc.valid_from
+                        chk.valid_to = new_doc.valid_to
+                        if chk.is_active:
+                            env_rc = build_chunk_cdc_envelope(
+                                tx, op_counter, chk, scalar_only_change=False
+                            )
+                            await tx.upsert_chunk(chk)
+                            await tx.emit_cdc_event(env_rc)
+                        else:
+                            await tx.upsert_chunk(chk)
+
+                    for rf in reupload_facts:
+                        if rf.valid_to is not None:
+                            prev_tr = (
+                                rf.effective_visibility_tier,
+                                list(rf.owner_org_codes),
+                                list(rf.effective_acl_roles),
+                            )
+                            ct, co, cr = await cap_visibility_by_policy_endpoints(
+                                tx,
+                                reupload_locked.get(rf.subj_entity_id),
+                                reupload_locked.get(rf.obj_entity_id),
+                                prev_tr,
+                            )
+                            if (ct, co, cr) != prev_tr:
+                                rf.effective_visibility_tier = ct
+                                rf.owner_org_codes = co
+                                rf.effective_acl_roles = cr
+                                env_rfh = build_fact_cdc_envelope(
+                                    tx,
+                                    op_counter,
+                                    rf,
+                                    reupload_locked[rf.subj_entity_id].canonical_name,
+                                    reupload_locked[rf.obj_entity_id].canonical_name,
+                                )
+                                await tx.upsert_fact(rf)
+                                await tx.emit_cdc_event(env_rfh)
+                            continue
+
+                        rcmap = (
+                            await tx.get_chunks_by_ids(rf.source_chunk_ids)
+                            if rf.source_chunk_ids
+                            else {}
+                        )
+                        r_has_st = (
+                            rf.has_structured_support or rf.source_channel == "STRUCTURED_SYNC"
+                        )
+                        rb_t, rb_o, rb_r = _resolve_existing_base_triplet(rf)
+                        ret, reo, rer = aggregate_fact_visibility(
+                            source_channel="STRUCTURED_SYNC" if r_has_st else rf.source_channel,
+                            base_tier=rb_t if r_has_st else None,
+                            base_orgs=rb_o if r_has_st else [],
+                            base_roles=rb_r if r_has_st else [],
+                            active_chunks=[c for c in rcmap.values() if c.is_active],
+                            fallback=(
+                                rf.effective_visibility_tier,
+                                list(rf.owner_org_codes),
+                                list(rf.effective_acl_roles),
+                            ),
+                            has_structured_support=r_has_st,
+                        )
+                        ret, reo, rer = await cap_visibility_by_policy_endpoints(
+                            tx,
+                            reupload_locked.get(rf.subj_entity_id),
+                            reupload_locked.get(rf.obj_entity_id),
+                            (ret, reo, rer),
+                        )
+                        rf.effective_visibility_tier = ret
+                        rf.owner_org_codes = reo
+                        rf.effective_acl_roles = rer
+                        env_rf = build_fact_cdc_envelope(
+                            tx,
+                            op_counter,
+                            rf,
+                            reupload_locked[rf.subj_entity_id].canonical_name,
+                            reupload_locked[rf.obj_entity_id].canonical_name,
+                            scalar_only_change=False,
+                        )
+                        await tx.upsert_fact(rf)
+                        await tx.emit_cdc_event(env_rf)
+
+                    new_doc_vis = (
+                        new_doc.visibility_tier,
+                        [new_doc.org_code],
+                        list(new_doc.acl_roles),
+                    )
+                    for eid, ent_locked in sorted(reupload_locked.items()):
+                        if eid in reupload_owned_eids:
+                            await emit_entity_cdc_with_backing_doc_in_tx(
+                                tx, op_counter, ent_locked, [], scalar_only_change=False
+                            )
+                        else:
+                            is_unidx = False
+                            if ent_locked.entity_type in ("PolicyDoc", "Clause"):
+                                ov, _ = await resolve_policy_backing_doc_in_tx(tx, ent_locked)
+                                is_unidx = ov is None
+                            if (
+                                ent_locked.entity_status == EntityStatus.PROVISIONAL.value
+                                or is_unidx
+                            ):
+                                efacts = await tx.list_facts_for_entity(eid)
+                                await emit_entity_cdc_with_backing_doc_in_tx(
+                                    tx,
+                                    op_counter,
+                                    ent_locked,
+                                    efacts,
+                                    scalar_only_change=False,
+                                    fallback_non_policy_doc_vis=new_doc_vis,
+                                )
+
                 seq = op_counter.next_seq()
                 tli, lsn_str, _, commit_lsn = tx.allocate_lsn(seq)
                 await tx.emit_cdc_event(
@@ -887,29 +1164,34 @@ class Mod1ATransactionService:
                         await tx.upsert_fact(cur_f)
                         await tx.emit_cdc_event(env_rf)
 
-                # 5. Emit entity CDC events with derived visibility (for prepared entities & impacted PROVISIONAL endpoints)
+                # 5. Emit entity CDC events with derived visibility (for prepared entities & impacted PROVISIONAL/unindexed-policy endpoints)
                 prepared_ids = set(prepared_by_id.keys())
-                emit_eids = sorted(
-                    prepared_ids
-                    | {
-                        eid
-                        for eid, le in locked_entities.items()
-                        if le.entity_status == EntityStatus.PROVISIONAL.value
-                    }
-                )
+                extra_emit_eids: set[str] = set()
+                for eid, le in locked_entities.items():
+                    if eid in prepared_ids:
+                        continue
+                    if le.entity_status == EntityStatus.PROVISIONAL.value:
+                        extra_emit_eids.add(eid)
+                    elif le.entity_type in ("PolicyDoc", "Clause"):
+                        own_v, _ = await resolve_policy_backing_doc_in_tx(tx, le)
+                        if own_v is None:
+                            extra_emit_eids.add(eid)
+                emit_eids = sorted(prepared_ids | extra_emit_eids)
                 for eid in emit_eids:
                     ent_locked = locked_entities[eid]
                     efacts = await tx.list_facts_for_entity(eid)
-                    is_scalar_only_ent = eid in scalar_only_ent_ids and eid not in renamed_eids
-                    env_e = build_entity_cdc_envelope(
+                    is_scalar_only_ent = (
+                        eid in scalar_only_ent_ids
+                        and eid not in renamed_eids
+                        and ent_locked.entity_type not in ("PolicyDoc", "Clause")
+                    )
+                    await emit_entity_cdc_with_backing_doc_in_tx(
                         tx,
                         op_counter,
                         ent_locked,
-                        derive_entity_visibility(ent_locked, efacts),
+                        efacts,
                         scalar_only_change=is_scalar_only_ent,
                     )
-                    await tx.upsert_entity(ent_locked)
-                    await tx.emit_cdc_event(env_e)
                     if eid in prepared_ids:
                         upserted_ent_cnt += 1
 
@@ -1034,6 +1316,16 @@ class Mod1ATransactionService:
         self, ctx: WriteRequestContext, payload: dict[str, Any]
     ) -> tuple[int, dict[str, Any]]:
         ontology_rules = await self._relational.list_active_ontology_rules()
+        raw_decision = payload.get("decision")
+        mod_cand = payload.get("modified_candidate")
+        if raw_decision is not None:
+            approve_bool = raw_decision in ("APPROVED", "MODIFIED")
+            decision_label = str(raw_decision)
+        else:
+            approve_bool = bool(payload.get("approve"))
+            decision_label = (
+                ("MODIFIED" if mod_cand else "APPROVED") if approve_bool else "REJECTED"
+            )
 
         async def _tx_body(idem_date: date) -> tuple[int, dict[str, Any]]:
             tx_now = datetime.now(UTC)
@@ -1043,9 +1335,11 @@ class Mod1ATransactionService:
                     tx,
                     op_counter,
                     review_id=int(payload["review_id"]),
-                    approve=bool(payload["approve"]),
+                    approve=approve_bool,
                     ontology_rules=ontology_rules,
                     tx_now=tx_now,
+                    modified_candidate=mod_cand if approve_bool else None,
+                    caller_org=ctx.org_code,
                     cert_hmac_key=self._settings.cert_hmac_key,
                     cert_aes_key=self._settings.cert_aes_key,
                     kms_key_version=self._settings.kms_cert_key_version,
@@ -1055,6 +1349,7 @@ class Mod1ATransactionService:
                     "trace_id": ctx.trace_id,
                     "review_id": int(payload["review_id"]),
                     "status": status.value,
+                    "review_status": decision_label if approve_bool else status.value,
                     "commit_lsn": commit_lsn,
                 }
                 await tx.mark_idempotency_completed(idem_date, ctx.idempotency_key, 200, resp)
@@ -1080,8 +1375,8 @@ class Mod1ATransactionService:
             if batch.min_page_ocr is not None:
                 doc.ocr_confidence = batch.min_page_ocr
 
-            # Pre-scan stale chunks & orphan facts, prepare entities, and lock all involved
-            # entities in ascending order BEFORE allocating LSNs or emitting any CDC events.
+            # Pre-scan stale/retained chunks, existing policy/clause entities of `batch.doc_id`,
+            # and incoming policy-endpoint facts BEFORE locking entities in ascending order.
             dead_chunks: list[ChunkRecord] = []
             dead_cids: list[str] = []
             orphan_candidates: list[Any] = []
@@ -1090,13 +1385,40 @@ class Mod1ATransactionService:
                 old_active = await tx.list_chunks_by_doc(batch.doc_id, active_only=True)
                 dead_chunks = [old_c for old_c in old_active if old_c.chunk_id not in new_cids]
                 dead_cids = [old_c.chunk_id for old_c in dead_chunks]
-                if dead_cids:
-                    orphan_candidates = await tx.list_active_facts_referencing_chunks(dead_cids)
+                old_active_cids = [old_c.chunk_id for old_c in old_active]
+                if old_active_cids:
+                    orphan_candidates = await tx.list_active_facts_referencing_chunks(
+                        old_active_cids
+                    )
+
+            doc_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=batch.doc_id)
+            existing_doc_pol = await tx.find_entities_by_name_or_alias(
+                EntityType.POLICY_DOC.value, f"DOC_ID:{batch.doc_id}"
+            )
+            existing_doc_cls = await tx.find_entities_by_name_or_alias(
+                EntityType.CLAUSE.value, f"DOC_ID:{batch.doc_id}"
+            )
+            direct_doc_ent = await tx.get_entity(doc_ent_id)
+            existing_doc_policy_eids: set[str] = {
+                e.entity_id for e in (*existing_doc_pol, *existing_doc_cls)
+            }
+            if direct_doc_ent is not None:
+                existing_doc_policy_eids.add(doc_ent_id)
+
+            policy_ep_facts: dict[str, Any] = {}
+            for peid in sorted(existing_doc_policy_eids):
+                for pf in await tx.list_facts_for_entity(peid):
+                    if not pf.is_masked:
+                        policy_ep_facts[pf.fact_id] = pf
 
             doc_vis = (doc.visibility_tier, [doc.org_code], list(doc.acl_roles))
-            involved_eids: set[str] = {
-                f.subj_entity_id for f in orphan_candidates
-            } | {f.obj_entity_id for f in orphan_candidates}
+            involved_eids: set[str] = (
+                {f.subj_entity_id for f in orphan_candidates}
+                | {f.obj_entity_id for f in orphan_candidates}
+                | existing_doc_policy_eids
+                | {f.subj_entity_id for f in policy_ep_facts.values()}
+                | {f.obj_entity_id for f in policy_ep_facts.values()}
+            )
             pending_new_batch_ents: dict[str, EntityRecord] = {}
             batch_ents_by_id: dict[str, EntityRecord] = {}
             for ent in batch.entities:
@@ -1116,15 +1438,55 @@ class Mod1ATransactionService:
                 await tx.insert_entity_if_absent(pending_new_batch_ents[new_eid])
             locked_ents = await tx.lock_entities_ascending(sorted(involved_eids))
 
+            prev_doc_ent_cname = (
+                locked_ents[doc_ent_id].canonical_name if doc_ent_id in locked_ents else ""
+            )
             for eid in sorted(batch_ents_by_id):
                 incoming = batch_ents_by_id[eid]
                 le = locked_ents[eid]
-                le.canonical_name = incoming.canonical_name
-                le.normalized_aliases = sorted(
-                    set(le.normalized_aliases) | set(incoming.normalized_aliases)
+                is_foreign_indexed_policy = (
+                    eid not in pending_new_batch_ents
+                    and le.entity_type in ("PolicyDoc", "Clause")
+                    and f"DOC_ID:{batch.doc_id}" not in le.normalized_aliases
+                    and eid != doc_ent_id
+                    and any(
+                        a.startswith("DOC_ID:")
+                        and not a.split(":", 1)[1].startswith(("ext_", "prov_"))
+                        for a in le.normalized_aliases
+                    )
                 )
-                le.updated_at = tx_now
-                await tx.upsert_entity(le)
+                if not is_foreign_indexed_policy:
+                    le.canonical_name = incoming.canonical_name
+                    le.normalized_aliases = sorted(
+                        set(le.normalized_aliases) | set(incoming.normalized_aliases)
+                    )
+                    le.updated_at = tx_now
+                    await tx.upsert_entity(le)
+
+            # Keep `DOC_ID:{batch.doc_id}` & updated doc_title prefix on any prior-version PolicyDoc/Clause entities
+            for stale_peid in sorted(existing_doc_policy_eids - set(batch_ents_by_id.keys())):
+                if stale_peid not in locked_ents:
+                    continue
+                sle = locked_ents[stale_peid]
+                if stale_peid == doc_ent_id:
+                    sle.canonical_name = doc.doc_title
+                    s_aliases = [a for a in sle.normalized_aliases if a.startswith("DOC_ID:")]
+                    if f"DOC_ID:{batch.doc_id}" not in s_aliases:
+                        s_aliases.insert(0, f"DOC_ID:{batch.doc_id}")
+                    if doc.doc_no and doc.doc_no not in s_aliases:
+                        s_aliases.append(doc.doc_no)
+                    sle.normalized_aliases = s_aliases
+                    sle.updated_at = tx_now
+                    await tx.upsert_entity(sle)
+                elif prev_doc_ent_cname and sle.canonical_name.startswith(prev_doc_ent_cname):
+                    sfx = sle.canonical_name[len(prev_doc_ent_cname) :].strip()
+                    sle.canonical_name = f"{doc.doc_title} {sfx}".strip() if sfx else doc.doc_title
+                    sle.updated_at = tx_now
+                    await tx.upsert_entity(sle)
+
+            ver_before_ep_facts = {
+                fid: (pf.ver_lsn, pf.ver_seq) for fid, pf in policy_ep_facts.items()
+            }
 
             # 1. If chunks provided (Stage 2 CHUNK_SAVE), deactivate superseded chunks on re-upload (SPEC-003 §2.2.3)
             if batch.chunks:
@@ -1143,19 +1505,25 @@ class Mod1ATransactionService:
                     dead_set = set(dead_cids)
                     for f in orphan_candidates:
                         surv = [cid for cid in f.source_chunk_ids if cid not in dead_set]
-                        smap = await tx.get_chunks_by_ids(surv)
+                        smap = await tx.get_chunks_by_ids(surv) if surv else {}
                         act_s = [ch for ch in smap.values() if ch.is_active]
                         has_st = f.has_structured_support or f.source_channel == "STRUCTURED_SYNC"
                         if not act_s and not has_st:
                             f.valid_to = max(f.valid_from + timedelta(days=1), tx_now.date())
                             f.invalidated_at = tx_now
                         else:
+                            eb_t, eb_o, eb_r = _resolve_existing_base_triplet(f)
                             et, eo, er = aggregate_fact_visibility(
                                 source_channel="STRUCTURED_SYNC" if has_st else f.source_channel,
-                                base_tier=f.base_visibility_tier,
-                                base_orgs=f.base_owner_org_codes,
-                                base_roles=f.base_acl_roles,
+                                base_tier=eb_t if has_st else None,
+                                base_orgs=eb_o if has_st else [],
+                                base_roles=eb_r if has_st else [],
                                 active_chunks=act_s,
+                                fallback=(
+                                    f.effective_visibility_tier,
+                                    list(f.owner_org_codes),
+                                    list(f.effective_acl_roles),
+                                ),
                                 has_structured_support=has_st,
                             )
                             et, eo, er = await cap_visibility_by_policy_endpoints(
@@ -1173,6 +1541,7 @@ class Mod1ATransactionService:
                             f,
                             locked_ents[f.subj_entity_id].canonical_name,
                             locked_ents[f.obj_entity_id].canonical_name,
+                            scalar_only_change=False,
                         )
                         await tx.upsert_fact(f)
                         await tx.emit_cdc_event(env_f)
@@ -1183,23 +1552,106 @@ class Mod1ATransactionService:
                     tx, op_counter, batch.facts, locked_ents, ontology_rules, tx_now
                 )
 
+            # 2b. Re-cap & re-emit incoming/outgoing facts touching `batch.doc_id`'s PolicyDoc/Clause entities
+            # (e.g. `doc_caller -[REFERS_TO]-> doc_tgt` or `SUPERSEDES` with `source_chunk_ids=[]`) not touched above.
+            for fid, old_ver in sorted(ver_before_ep_facts.items()):
+                cur_f = await tx.get_fact(fid)
+                if cur_f is None or cur_f.is_masked or (cur_f.ver_lsn, cur_f.ver_seq) != old_ver:
+                    continue
+                if cur_f.valid_to is not None:
+                    prev_tr = (
+                        cur_f.effective_visibility_tier,
+                        list(cur_f.owner_org_codes),
+                        list(cur_f.effective_acl_roles),
+                    )
+                    ct, co, cr = await cap_visibility_by_policy_endpoints(
+                        tx,
+                        locked_ents.get(cur_f.subj_entity_id),
+                        locked_ents.get(cur_f.obj_entity_id),
+                        prev_tr,
+                    )
+                    if (ct, co, cr) != prev_tr:
+                        cur_f.effective_visibility_tier = ct
+                        cur_f.owner_org_codes = co
+                        cur_f.effective_acl_roles = cr
+                        env_pfh = build_fact_cdc_envelope(
+                            tx,
+                            op_counter,
+                            cur_f,
+                            locked_ents[cur_f.subj_entity_id].canonical_name,
+                            locked_ents[cur_f.obj_entity_id].canonical_name,
+                        )
+                        await tx.upsert_fact(cur_f)
+                        await tx.emit_cdc_event(env_pfh)
+                    continue
+
+                pcmap = (
+                    await tx.get_chunks_by_ids(cur_f.source_chunk_ids)
+                    if cur_f.source_chunk_ids
+                    else {}
+                )
+                p_has_st = cur_f.has_structured_support or cur_f.source_channel == "STRUCTURED_SYNC"
+                pb_t, pb_o, pb_r = _resolve_existing_base_triplet(cur_f)
+                pet, peo, per = aggregate_fact_visibility(
+                    source_channel="STRUCTURED_SYNC" if p_has_st else cur_f.source_channel,
+                    base_tier=pb_t if p_has_st else None,
+                    base_orgs=pb_o if p_has_st else [],
+                    base_roles=pb_r if p_has_st else [],
+                    active_chunks=[c for c in pcmap.values() if c.is_active],
+                    fallback=(
+                        cur_f.effective_visibility_tier,
+                        list(cur_f.owner_org_codes),
+                        list(cur_f.effective_acl_roles),
+                    ),
+                    has_structured_support=p_has_st,
+                )
+                pet, peo, per = await cap_visibility_by_policy_endpoints(
+                    tx,
+                    locked_ents.get(cur_f.subj_entity_id),
+                    locked_ents.get(cur_f.obj_entity_id),
+                    (pet, peo, per),
+                )
+                cur_f.effective_visibility_tier = pet
+                cur_f.owner_org_codes = peo
+                cur_f.effective_acl_roles = per
+                env_pf = build_fact_cdc_envelope(
+                    tx,
+                    op_counter,
+                    cur_f,
+                    locked_ents[cur_f.subj_entity_id].canonical_name,
+                    locked_ents[cur_f.obj_entity_id].canonical_name,
+                    scalar_only_change=False,
+                )
+                await tx.upsert_fact(cur_f)
+                await tx.emit_cdc_event(env_pf)
+
             batch_ent_ids = {ent.entity_id for ent in batch.entities}
-            emit_eids = [ent.entity_id for ent in batch.entities] + sorted(
-                eid
-                for eid, le in locked_ents.items()
-                if eid not in batch_ent_ids and le.entity_status == EntityStatus.PROVISIONAL.value
-            )
+            extra_batch_emit_eids: set[str] = set(existing_doc_policy_eids - batch_ent_ids)
+            for eid, le in locked_ents.items():
+                if eid in batch_ent_ids or eid in extra_batch_emit_eids:
+                    continue
+                if le.entity_status == EntityStatus.PROVISIONAL.value:
+                    extra_batch_emit_eids.add(eid)
+                elif le.entity_type in ("PolicyDoc", "Clause"):
+                    own_v, _ = await resolve_policy_backing_doc_in_tx(tx, le)
+                    if own_v is None:
+                        extra_batch_emit_eids.add(eid)
+            emit_eids = [ent.entity_id for ent in batch.entities] + sorted(extra_batch_emit_eids)
+            seen_emit: set[str] = set()
             for eid in emit_eids:
+                if eid in seen_emit:
+                    continue
+                seen_emit.add(eid)
                 le = locked_ents[eid]
                 efacts = await tx.list_facts_for_entity(le.entity_id)
-                vis = derive_entity_visibility(
+                await emit_entity_cdc_with_backing_doc_in_tx(
+                    tx,
+                    op_counter,
                     le,
                     efacts,
-                    doc_visibility=doc_vis if eid in batch_ent_ids else None,
+                    scalar_only_change=False,
+                    fallback_non_policy_doc_vis=doc_vis if eid in batch_ent_ids else None,
                 )
-                env_e = build_entity_cdc_envelope(tx, op_counter, le, vis)
-                await tx.upsert_entity(le)
-                await tx.emit_cdc_event(env_e)
 
             if batch.mark_doc_indexed:
                 doc.ingest_status = IngestStatus.INDEXED.value

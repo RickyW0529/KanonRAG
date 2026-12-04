@@ -65,7 +65,7 @@ src/kanonrag/
 │   ├── read_gateway/                   #   小模块：只读查询网关（5 个 /v1/query/* 接口）
 │   │   ├── schemas.py
 │   │   └── router.py
-│   └── write_gateway/                  #   小模块：写入与治理网关（5 个写入与治理接口）
+│   └── write_gateway/                  #   小模块：写入与治理网关（6 个写入与治理接口）
 │       ├── schemas.py
 │       └── router.py
 ├── adapters/                           # 大模块：出站模型与文档解析适配层

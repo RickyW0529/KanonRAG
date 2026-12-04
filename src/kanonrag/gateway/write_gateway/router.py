@@ -1,4 +1,4 @@
-"""FastAPI Router for `GW-WRITE` (5 Ingestion & Governance Endpoints / SPEC-001 §4)."""
+"""FastAPI Router for `GW-WRITE` (6 Ingestion & Governance Endpoints / SPEC-001 §4)."""
 
 from __future__ import annotations
 
@@ -149,7 +149,7 @@ def create_write_gateway_router() -> APIRouter:
         try:
             validated = _validate_write_model(ReviewDecisionRequest, raw_body, ctx.trace_id)
             status_code, resp = await rt.mod_1a.decide_review_ticket(
-                ctx, validated.model_dump()
+                ctx, validated.model_dump(exclude_none=True)
             )
             if rt.auto_sync_in_standalone:
                 await rt.sync_once()
