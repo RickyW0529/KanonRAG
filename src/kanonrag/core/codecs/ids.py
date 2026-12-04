@@ -148,21 +148,27 @@ def extract_policy_doc_ids(aliases: Iterable[str]) -> list[str]:
 def make_unindexed_policy_marker(
     entity_id: str,
     visibility_triplet: tuple[str, list[str], list[str]] | None = None,
+    migrated_fact_ids: Iterable[str] | None = None,
 ) -> str:
-    """Build internal merge-lineage alias preserving an unindexed policy's ACL across MERGE/SPLIT."""
+    """Build internal merge-lineage alias preserving an unindexed policy's ACL & surviving fact IDs across MERGE/SPLIT."""
     if visibility_triplet is None:
         return f"UNINDEXED_POL:{entity_id}"
     tier, orgs, roles = visibility_triplet
     orgs_s = ",".join(sorted({o for o in orgs if o}))
     roles_s = ",".join(sorted({r for r in roles if r}))
+    if migrated_fact_ids is not None:
+        fids = sorted({fid for fid in migrated_fact_ids if fid})
+        if fids:
+            fids_s = ",".join(fids)
+            return f"UNINDEXED_POL:{entity_id}|{tier}|{orgs_s}|{roles_s}|{fids_s}"
     return f"UNINDEXED_POL:{entity_id}|{tier}|{orgs_s}|{roles_s}"
 
 
-def parse_unindexed_policy_markers(
+def parse_unindexed_policy_marker_specs(
     aliases: Iterable[str],
-) -> list[tuple[str, tuple[str, list[str], list[str]] | None]]:
-    """Parse `(entity_id, optional_visibility_triplet)` from `UNINDEXED_POL:...` aliases."""
-    out: list[tuple[str, tuple[str, list[str], list[str]] | None]] = []
+) -> list[tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None]]:
+    """Parse `(entity_id, optional_visibility_triplet, optional_migrated_fact_ids)` from `UNINDEXED_POL:...` aliases."""
+    out: list[tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None]] = []
     seen: set[str] = set()
     for al in aliases:
         if not isinstance(al, str) or not al.startswith("UNINDEXED_POL:"):
@@ -172,14 +178,26 @@ def parse_unindexed_policy_markers(
             continue
         seen.add(body)
         if "|" in body:
-            parts = body.split("|", 3)
-            if len(parts) == 4 and parts[0] and parts[1]:
+            parts = body.split("|", 4)
+            if len(parts) in (4, 5) and parts[0] and parts[1]:
                 orgs = [o for o in parts[2].split(",") if o]
                 roles = [r for r in parts[3].split(",") if r]
-                out.append((parts[0], (parts[1], orgs, roles)))
+                fids = (
+                    [f for f in parts[4].split(",") if f]
+                    if len(parts) == 5
+                    else None
+                )
+                out.append((parts[0], (parts[1], orgs, roles), fids))
                 continue
-        out.append((body, None))
+        out.append((body, None, None))
     return out
+
+
+def parse_unindexed_policy_markers(
+    aliases: Iterable[str],
+) -> list[tuple[str, tuple[str, list[str], list[str]] | None]]:
+    """Parse `(entity_id, optional_visibility_triplet)` from `UNINDEXED_POL:...` aliases."""
+    return [(eid, tr) for eid, tr, _ in parse_unindexed_policy_marker_specs(aliases)]
 
 
 def extract_unindexed_policy_markers(aliases: Iterable[str]) -> list[str]:

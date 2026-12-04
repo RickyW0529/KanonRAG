@@ -283,6 +283,50 @@ class ChannelBLexicalRecall:
                     comm_chunk_map.update(
                         await self._relational.get_chunks_map(parent_cids_to_fetch)
                     )
+                missing_p_eids = list(
+                    dict.fromkeys(
+                        eid
+                        for c in l2_comms
+                        if c.parent_community_id in parent_map
+                        for eid in parent_map[c.parent_community_id].core_entity_ids
+                        if eid not in comm_ent_map
+                    )
+                )
+                if missing_p_eids:
+                    new_p_ents = await self._relational.get_entities_by_ids(missing_p_eids)
+                    comm_ent_map.update(new_p_ents)
+                    missing_p_dids = [
+                        did
+                        for ent in new_p_ents.values()
+                        if ent.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
+                        for did in extract_policy_doc_ids(ent.normalized_aliases)
+                        if did not in comm_doc_map
+                    ]
+                    if missing_p_dids:
+                        comm_doc_map.update(
+                            await self._relational.get_documents_map(
+                                list(dict.fromkeys(missing_p_dids))
+                            )
+                        )
+                    new_p_unidx = [
+                        eid
+                        for eid, ent in new_p_ents.items()
+                        if has_unindexed_policy_lineage(
+                            ent.entity_type, ent.normalized_aliases, comm_doc_map
+                        )
+                        and eid not in comm_pol_facts_by_eid
+                    ]
+                    if new_p_unidx:
+                        for eid in new_p_unidx:
+                            comm_pol_facts_by_eid[eid] = []
+                        for pf in await self._relational.list_facts_for_entities_ro(new_p_unidx):
+                            if pf.subj_entity_id in comm_pol_facts_by_eid:
+                                comm_pol_facts_by_eid[pf.subj_entity_id].append(pf)
+                            if (
+                                pf.obj_entity_id in comm_pol_facts_by_eid
+                                and pf.obj_entity_id != pf.subj_entity_id
+                            ):
+                                comm_pol_facts_by_eid[pf.obj_entity_id].append(pf)
                 for c in l2_comms:
                     pid = c.parent_community_id
                     if not pid or pid not in parent_map:
@@ -302,19 +346,64 @@ class ChannelBLexicalRecall:
                             comm_chunk_map[cid].acl_roles,
                         )
                     ]
-                    if p_ordered and len(p_auth_chunks) == len(p_ordered):
+                    if not p_auth_chunks:
+                        continue
+                    p_all_authorized = bool(p_ordered) and len(p_auth_chunks) == len(p_ordered)
+                    safe_p_core_eids: list[str] = []
+                    for peid in pcomm.core_entity_ids:
+                        pent = comm_ent_map.get(peid)
+                        if pent is None or pent.entity_status == EntityStatus.MERGED.value:
+                            continue
+                        if pent.entity_type in (
+                            EntityType.POLICY_DOC.value,
+                            EntityType.CLAUSE.value,
+                        ):
+                            safe_ppol = sanitize_policy_entity_for_caller(
+                                pent,
+                                comm_doc_map,
+                                plan.security_predicate,
+                                related_facts=comm_pol_facts_by_eid.get(peid),
+                                disallow_secret_probe=True,
+                            )
+                            if safe_ppol is None:
+                                continue
+                        if pent.entity_status == EntityStatus.PROVISIONAL.value and not (
+                            await self._relational.has_visible_fact_for_entity(
+                                peid, plan.security_predicate
+                            )
+                        ):
+                            continue
+                        if not p_all_authorized and not any(
+                            pent.canonical_name in pchk.contextualized_text
+                            or any(
+                                al in pchk.contextualized_text
+                                for al in pent.normalized_aliases
+                                if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                            )
+                            for pchk in p_auth_chunks
+                        ):
+                            continue
+                        safe_p_core_eids.append(peid)
+
+                    if p_all_authorized and safe_p_core_eids == list(pcomm.core_entity_ids):
                         bundle.parent_community_labels[c.community_id] = pcomm.community_label
-                    elif p_auth_chunks:
+                    else:
                         p_tags = _extract_authorized_tfidf_tags(p_auth_chunks, top_k=6)
+                        p_top2_ents = [
+                            comm_ent_map[peid].canonical_name
+                            for peid in safe_p_core_eids[:2]
+                            if peid in comm_ent_map
+                        ]
                         p_sec_counter: Counter[str] = Counter()
                         for cn in p_auth_chunks:
                             for seg in cn.section_path.split(" > "):
                                 if seg.strip():
                                     p_sec_counter[seg.strip()] += 1
                         p_secs = [s for s, _ in p_sec_counter.most_common(2)] or p_tags[:2]
+                        p_ent_str = "、".join(p_top2_ents) if p_top2_ents else "综合条款"
                         sec_str = " / ".join(p_secs) if p_secs else "通用规范"
                         bundle.parent_community_labels[c.community_id] = (
-                            f"{pcomm.doc_category} | 综合条款 | {sec_str}"[:256]
+                            f"{pcomm.doc_category} | {p_ent_str} | {sec_str}"[:256]
                         )
 
         parent_ids = [

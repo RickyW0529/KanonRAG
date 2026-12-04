@@ -178,48 +178,42 @@ class PostgresPartitionManager:
                             )
                             continue
                         if part_max_scn is not None:
-                            consumed_scn = max_consumed_scn
-                            cursor_max_scn: int | None = None
-                            if consumed_scn is None:
-                                try:
-                                    cursor_max_scn = await conn.fetchval(
-                                        "SELECT COALESCE(MAX(last_scn), 0) FROM kb_outbox_consumer_cursor;"
-                                    )
-                                except Exception:
-                                    logger.warning(
-                                        "Skipping drop of outbox partition %s: failed to query kb_outbox_consumer_cursor",
-                                        pname,
-                                        exc_info=True,
-                                    )
-                                    continue
-                                consumed_scn = cursor_max_scn
-                            if consumed_scn is None or int(part_max_scn) > int(consumed_scn):
+                            if max_consumed_scn is not None and int(part_max_scn) > int(
+                                max_consumed_scn
+                            ):
                                 continue
-                            if int(part_max_scn) == int(consumed_scn):
+                            try:
+                                cursor_max_scn = await conn.fetchval(
+                                    "SELECT COALESCE(MAX(last_scn), 0) FROM kb_outbox_consumer_cursor;"
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "Skipping drop of outbox partition %s: failed to query kb_outbox_consumer_cursor",
+                                    pname,
+                                    exc_info=True,
+                                )
+                                continue
+                            if cursor_max_scn is None or int(part_max_scn) > int(cursor_max_scn):
+                                continue
+                            if int(cursor_max_scn) == int(part_max_scn) or (
+                                max_consumed_scn is not None
+                                and int(max_consumed_scn) == int(part_max_scn)
+                            ):
                                 try:
-                                    if cursor_max_scn is None:
-                                        cursor_max_scn = await conn.fetchval(
-                                            "SELECT COALESCE(MAX(last_scn), 0) FROM kb_outbox_consumer_cursor;"
-                                        )
-                                    if cursor_max_scn is None or int(cursor_max_scn) < int(
-                                        part_max_scn
+                                    part_max_seq = await conn.fetchval(
+                                        f"SELECT MAX(tx_op_seq) FROM {pname} WHERE commit_scn = $1;",
+                                        int(part_max_scn),
+                                    )
+                                    cursor_seq = await conn.fetchval(
+                                        "SELECT MAX(last_seq) FROM kb_outbox_consumer_cursor WHERE last_scn = $1;",
+                                        int(part_max_scn),
+                                    )
+                                    if (
+                                        part_max_seq is None
+                                        or cursor_seq is None
+                                        or int(part_max_seq) > int(cursor_seq)
                                     ):
                                         continue
-                                    if int(cursor_max_scn) == int(part_max_scn):
-                                        part_max_seq = await conn.fetchval(
-                                            f"SELECT MAX(tx_op_seq) FROM {pname} WHERE commit_scn = $1;",
-                                            int(part_max_scn),
-                                        )
-                                        cursor_seq = await conn.fetchval(
-                                            "SELECT MAX(last_seq) FROM kb_outbox_consumer_cursor WHERE last_scn = $1;",
-                                            int(part_max_scn),
-                                        )
-                                        if (
-                                            part_max_seq is None
-                                            or cursor_seq is None
-                                            or int(part_max_seq) > int(cursor_seq)
-                                        ):
-                                            continue
                                 except Exception:
                                     logger.warning(
                                         "Skipping drop of outbox partition %s: failed to verify intra-SCN cursor seq",

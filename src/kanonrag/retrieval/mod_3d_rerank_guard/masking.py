@@ -9,7 +9,7 @@ from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
-    parse_unindexed_policy_markers,
+    parse_unindexed_policy_marker_specs,
 )
 from kanonrag.core.domain.enums import EntityStatus, EntityType, VisibilityTier
 from kanonrag.core.domain.models import (
@@ -108,40 +108,51 @@ def sanitize_policy_entity_for_caller(
         return replace(ent, canonical_name=safe_name, normalized_aliases=safe_aliases)
 
     # Entity carries unindexed or mixed policy lineage: check markers + visible facts (fail closed!)
-    marker_items = parse_unindexed_policy_markers(ent.normalized_aliases)
-    marker_triplets = [tr for _, tr in marker_items if tr is not None]
-    if not all(
-        predicate.allow_graph_or_fact(tr[0], tr[1], tr[2]) for tr in marker_triplets
-    ):
-        return None
-    markers_full_access = all(
-        predicate.auth_fact_full_detail(tr[0], tr[1], tr[2]) for tr in marker_triplets
-    )
-
-    missing_dids = [did for did in doc_ids if did not in dmap]
-    has_complete_markers = (
-        bool(marker_items)
-        and len(marker_triplets) == len(marker_items)
-        and (bool(docs) or len(missing_dids) == 0)
-    )
-
-    if related_facts is None:
-        if not has_complete_markers:
-            return None
-        facts_full_access = markers_full_access
-    else:
-        unmasked_facts = [f for f in related_facts if not f.is_masked]
-        if not unmasked_facts:
-            if not has_complete_markers:
-                return None
-            facts_full_access = markers_full_access
-        elif bool(marker_items) or bool(docs) or len(doc_ids) > 1:
-            if has_complete_markers:
-                # Marker triplets capture the exact unindexed policy lineage without third-party citation noise
-                facts_full_access = markers_full_access
-            else:
+    marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
+    if marker_specs:
+        facts_full_access = True
+        for _, m_tr, m_fids in marker_specs:
+            m_full = True
+            if m_tr is not None:
+                if not predicate.allow_graph_or_fact(m_tr[0], m_tr[1], m_tr[2]):
+                    return None
+                m_full = predicate.auth_fact_full_detail(m_tr[0], m_tr[1], m_tr[2])
+            if m_fids is not None:
+                if related_facts is None:
+                    return None
+                fid_set = set(m_fids)
+                m_unmasked = [
+                    f
+                    for f in related_facts
+                    if not f.is_masked and f.fact_id in fid_set
+                ]
+                m_pool = [f for f in m_unmasked if f.valid_to is None] or m_unmasked
+                m_vis_facts = [
+                    f
+                    for f in m_pool
+                    if predicate.allow_graph_or_fact(
+                        f.effective_visibility_tier,
+                        f.owner_org_codes,
+                        f.effective_acl_roles,
+                    )
+                ]
+                if not m_vis_facts:
+                    return None
+                m_dyn_full = any(
+                    predicate.auth_fact_full_detail(
+                        f.effective_visibility_tier,
+                        f.owner_org_codes,
+                        f.effective_acl_roles,
+                    )
+                    for f in m_vis_facts
+                )
+                m_full = m_full and m_dyn_full
+            elif m_tr is None:
+                if related_facts is None:
+                    return None
+                unmasked_facts = [f for f in related_facts if not f.is_masked]
                 pool = [f for f in unmasked_facts if f.valid_to is None] or unmasked_facts
-                if not all(
+                if not pool or not all(
                     predicate.allow_graph_or_fact(
                         f.effective_visibility_tier,
                         f.owner_org_codes,
@@ -150,7 +161,7 @@ def sanitize_policy_entity_for_caller(
                     for f in pool
                 ):
                     return None
-                facts_full_access = markers_full_access and all(
+                m_full = all(
                     predicate.auth_fact_full_detail(
                         f.effective_visibility_tier,
                         f.owner_org_codes,
@@ -158,6 +169,32 @@ def sanitize_policy_entity_for_caller(
                     )
                     for f in pool
                 )
+            facts_full_access = facts_full_access and m_full
+    else:
+        if related_facts is None:
+            return None
+        unmasked_facts = [f for f in related_facts if not f.is_masked]
+        if not unmasked_facts:
+            return None
+        if bool(docs) or len(doc_ids) > 1:
+            pool = [f for f in unmasked_facts if f.valid_to is None] or unmasked_facts
+            if not all(
+                predicate.allow_graph_or_fact(
+                    f.effective_visibility_tier,
+                    f.owner_org_codes,
+                    f.effective_acl_roles,
+                )
+                for f in pool
+            ):
+                return None
+            facts_full_access = all(
+                predicate.auth_fact_full_detail(
+                    f.effective_visibility_tier,
+                    f.owner_org_codes,
+                    f.effective_acl_roles,
+                )
+                for f in pool
+            )
         else:
             visible_facts = [
                 f
@@ -170,7 +207,7 @@ def sanitize_policy_entity_for_caller(
             ]
             if not visible_facts:
                 return None
-            facts_full_access = markers_full_access and any(
+            facts_full_access = any(
                 predicate.auth_fact_full_detail(
                     f.effective_visibility_tier,
                     f.owner_org_codes,
@@ -178,19 +215,16 @@ def sanitize_policy_entity_for_caller(
                 )
                 for f in visible_facts
             )
-            if facts_full_access and (
-                ent.entity_id.startswith("ext_") or ent.entity_id.startswith("prov_")
+            if facts_full_access and not any(
+                f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                for f in visible_facts
             ):
-                id_parts = ent.entity_id.split("_", 2)
-                if (
-                    len(id_parts) >= 3
-                    and id_parts[1] != predicate.caller_org
-                    and not any(
-                        f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
-                        for f in visible_facts
-                    )
-                ):
-                    facts_full_access = False
+                for tok in (ent.entity_id, *doc_ids):
+                    if tok.startswith(("ext_", "prov_")):
+                        id_parts = tok.split("_", 2)
+                        if len(id_parts) >= 3 and id_parts[1] != predicate.caller_org:
+                            facts_full_access = False
+                            break
 
     if docs_full_access and facts_full_access:
         return ent

@@ -334,31 +334,33 @@ class OutboxGapBarrierScanner:
             return
         idx = min(count, len(self._pending_positions)) - 1
         scn, seq, lsn_hex = self._pending_positions[idx]
-        self._pending_positions = self._pending_positions[idx + 1 :]
         if (scn, seq) <= (self.last_scn, self.last_seq):
+            self._pending_positions = self._pending_positions[idx + 1 :]
             return
-        self.last_scn = scn
-        self.last_seq = seq
-        self.safe_dispatched_lsn_hex = max(self.safe_dispatched_lsn_hex, lsn_hex)
         try:
             async with self._borrow_conn() as conn:
-                if conn is not None:
-                    await conn.execute(
-                        """
-                        INSERT INTO kb_outbox_consumer_cursor (scanner_id, last_scn, last_seq, updated_at)
-                        VALUES ($1, $2, $3, now())
-                        ON CONFLICT (scanner_id) DO UPDATE SET
-                            last_scn = EXCLUDED.last_scn,
-                            last_seq = EXCLUDED.last_seq,
-                            updated_at = now()
-                        """,
-                        self._scanner_id,
-                        self.last_scn,
-                        self.last_seq,
-                    )
+                if conn is None:
+                    return
+                await conn.execute(
+                    """
+                    INSERT INTO kb_outbox_consumer_cursor (scanner_id, last_scn, last_seq, updated_at)
+                    VALUES ($1, $2, $3, now())
+                    ON CONFLICT (scanner_id) DO UPDATE SET
+                        last_scn = EXCLUDED.last_scn,
+                        last_seq = EXCLUDED.last_seq,
+                        updated_at = now()
+                    """,
+                    self._scanner_id,
+                    scn,
+                    seq,
+                )
         except Exception:
             await self._drop_broken_leader_session()
             raise
+        self._pending_positions = self._pending_positions[idx + 1 :]
+        self.last_scn = scn
+        self.last_seq = seq
+        self.safe_dispatched_lsn_hex = max(self.safe_dispatched_lsn_hex, lsn_hex)
         if self._cache is not None:
             set_fn = getattr(self._cache, "set_outbox_cursor", None)
             if callable(set_fn):

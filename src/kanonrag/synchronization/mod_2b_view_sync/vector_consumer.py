@@ -62,8 +62,7 @@ def desensitize_fact_for_semantic_index(
                 san = sanitize_policy_entity_for_caller(
                     ent, docs_map, _CROSS_ORG_BASELINE_PRED
                 )
-                if san is not None:
-                    return san.canonical_name
+                return san.canonical_name if san is not None else default_mask
             return raw_name
         if fact_visibility_tier == VisibilityTier.STRICT_ISOLATED.value:
             return raw_name
@@ -138,13 +137,22 @@ def desensitize_entity_for_semantic_index(
         created_at=now,
         updated_at=now,
     )
+    default_mask = "内部条款" if entity_type == EntityType.CLAUSE.value else "内部制度"
     unindexed = has_unindexed_policy_lineage(entity_type, normalized_aliases, docs_map)
     if not unindexed:
         san = sanitize_policy_entity_for_caller(tmp_ent, docs_map, _CROSS_ORG_BASELINE_PRED)
         if san is not None:
             return san.canonical_name, list(san.normalized_aliases)
+        safe_base = masked_doc_title or default_mask
+        safe_al = [
+            a
+            for a in normalized_aliases
+            if a.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+        ]
+        if safe_base not in safe_al:
+            safe_al.append(safe_base)
+        return safe_base, safe_al
     if visibility_tier == VisibilityTier.CROSS_ORG_CLUE.value:
-        default_mask = "内部条款" if entity_type == EntityType.CLAUSE.value else "内部制度"
         safe_base = masked_doc_title or default_mask
         safe_al = [
             a

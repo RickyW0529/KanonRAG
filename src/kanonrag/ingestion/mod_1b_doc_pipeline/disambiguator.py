@@ -11,7 +11,7 @@ from kanonrag.core.codecs.ids import (
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     make_entity_id,
-    parse_unindexed_policy_markers,
+    parse_unindexed_policy_marker_specs,
     uuid7_hex,
 )
 from kanonrag.core.config.settings import KanonSettings
@@ -20,6 +20,7 @@ from kanonrag.core.domain.models import DocumentRecord, EntityRecord
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     CandidateFactInput,
     intersect_document_visibility,
+    is_marker_spec_allowed_for_org,
 )
 from kanonrag.ingestion.mod_1b_doc_pipeline.chunker import safe_parse_valid_from
 from kanonrag.storage.ports.interfaces import RelationalStorePort
@@ -65,30 +66,35 @@ async def _is_policy_entity_allowed(
         ):
             return False
 
-    marker_items = parse_unindexed_policy_markers(ent.normalized_aliases)
-    for _, m_tr in marker_items:
-        if m_tr is not None:
-            m_tier, m_orgs, _ = m_tr
-            if m_tier != VisibilityTier.PUBLIC_FULL.value and eff_org not in m_orgs:
+    marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
+    if marker_specs:
+        all_facts = await relational.list_facts_for_entities_ro(
+            [ent.entity_id], use_primary=True
+        )
+        for ms in marker_specs:
+            if not is_marker_spec_allowed_for_org(ms, all_facts, eff_org):
                 return False
 
-    if has_unindexed_policy_lineage(ent.entity_type, ent.normalized_aliases, dmap):
+    if not marker_specs and has_unindexed_policy_lineage(
+        ent.entity_type, ent.normalized_aliases, dmap
+    ):
         all_facts = await relational.list_facts_for_entities_ro(
             [ent.entity_id], use_primary=True
         )
         unmasked = [f for f in all_facts if not f.is_masked]
         pool = [f for f in unmasked if f.valid_to is None] or unmasked
         if not pool:
+            if all_facts and all(eff_org in f.owner_org_codes for f in all_facts):
+                return True
             return (
                 bool(doc_ids)
-                and not marker_items
                 and all(
                     did in dmap or did.startswith((f"ext_{eff_org}_", f"prov_{eff_org}_"))
                     for did in doc_ids
                 )
             )
-        is_merged_or_mixed = bool(marker_items) or bool(dmap) or len(doc_ids) > 1
-        if is_merged_or_mixed:
+        is_mixed_dids = bool(dmap) or len(doc_ids) > 1
+        if is_mixed_dids:
             return all(
                 f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
                 or eff_org in f.owner_org_codes
@@ -436,22 +442,40 @@ async def disambiguate_document_candidates(
                             for tc in tgt_chunks
                             if tc.chunk_type == "CLAUSE_BODY"
                         ][:3]
+                raw_te = await relational.get_entities_by_ids([tgt_eid], use_primary=True)
+                raw_te_ent = raw_te.get(tgt_eid)
                 canon_te, _ = await relational.resolve_entity_chain(tgt_eid, use_primary=True)
-                if canon_te is not None and not await _is_policy_entity_allowed(
-                    relational, canon_te, doc
-                ):
+                te_disallowed = (
+                    raw_te_ent is not None
+                    and not await _is_policy_entity_allowed(relational, raw_te_ent, doc)
+                ) or (
+                    canon_te is not None
+                    and not await _is_policy_entity_allowed(relational, canon_te, doc)
+                )
+                if te_disallowed:
                     ref_key = f"{doc.org_code}_{rc['target_doc_no'] or rc['target_title']}_{uuid7_hex()[:8]}"
                     prov_doc_token = f"prov_{ref_key}"
-                    tgt_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=prov_doc_token)
-                    aliases = [f"DOC_ID:{prov_doc_token}"]
+                    if tgt_etype == EntityType.CLAUSE.value:
+                        spath_iso = str(clause_tag or rc["target_title"])
+                        tgt_eid = make_entity_id(
+                            EntityType.CLAUSE.value,
+                            doc_id=prov_doc_token,
+                            section_path=spath_iso,
+                        )
+                        aliases = [f"DOC_ID:{prov_doc_token}", f"CLAUSE:{prov_doc_token}:{spath_iso}"]
+                        iso_cname = f"{rc['target_title']} {spath_iso}".strip()
+                    else:
+                        tgt_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=prov_doc_token)
+                        aliases = [f"DOC_ID:{prov_doc_token}"]
+                        iso_cname = rc["target_title"]
                     if rc.get("target_doc_no"):
                         aliases.append(rc["target_doc_no"])
                     entities_by_id.setdefault(
                         tgt_eid,
                         EntityRecord(
                             entity_id=tgt_eid,
-                            entity_type=EntityType.POLICY_DOC.value,
-                            canonical_name=rc["target_title"],
+                            entity_type=tgt_etype,
+                            canonical_name=iso_cname,
                             normalized_aliases=aliases,
                             cert_no_hmac=None,
                             cert_no_cipher=None,

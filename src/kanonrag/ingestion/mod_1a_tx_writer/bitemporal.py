@@ -18,7 +18,7 @@ from kanonrag.core.codecs.ids import (
     jcs_canonicalize,
     make_entity_id,
     make_fact_id,
-    parse_unindexed_policy_markers,
+    parse_unindexed_policy_marker_specs,
 )
 from kanonrag.core.domain.enums import (
     VISIBILITY_RANK,
@@ -185,24 +185,108 @@ def intersect_document_visibility(
     )
 
 
+def _derive_fact_pool_union_visibility(
+    facts: list[FactRecord],
+) -> tuple[str, list[str], list[str]]:
+    unmasked = [f for f in facts if not f.is_masked]
+    pool = [f for f in unmasked if f.valid_to is None] or unmasked
+    if not pool:
+        return VisibilityTier.STRICT_ISOLATED.value, [], []
+    best_tier = max(
+        (f.effective_visibility_tier for f in pool),
+        key=lambda t: VISIBILITY_RANK.get(t, 1),
+    )
+    orgs = sorted({o for f in pool for o in f.owner_org_codes if o})
+    roles = sorted({r for f in pool for r in f.effective_acl_roles if r})
+    return best_tier, orgs, roles
+
+
+def derive_marker_spec_visibility(
+    marker_spec: tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None],
+    related_facts: list[FactRecord],
+) -> tuple[str, list[str], list[str]]:
+    """Resolve current `(tier, orgs, roles)` for a single `UNINDEXED_POL:` lineage marker."""
+    _, m_tr, m_fids = marker_spec
+    if m_fids is not None:
+        fid_set = set(m_fids)
+        dyn_vis = _derive_fact_pool_union_visibility(
+            [f for f in related_facts if f.fact_id in fid_set]
+        )
+        return intersect_visibility_triplets(m_tr, dyn_vis) if m_tr is not None else dyn_vis
+    if m_tr is not None:
+        return m_tr[0], list(m_tr[1]), list(m_tr[2])
+    return derive_strictest_policy_fact_visibility(related_facts, marker_specs=None)
+
+
+def is_marker_spec_allowed_for_org(
+    marker_spec: tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None],
+    all_entity_facts: list[FactRecord],
+    eff_org: str | None,
+) -> bool:
+    """Check whether `eff_org` may attach facts/documents to an entity carrying `marker_spec`."""
+    _, m_tr, m_fids = marker_spec
+    unmasked = [f for f in all_entity_facts if not f.is_masked]
+    if m_fids is not None:
+        fid_set = set(m_fids)
+        m_unmasked = [f for f in unmasked if f.fact_id in fid_set]
+        if m_unmasked:
+            m_tier, m_orgs, _ = derive_marker_spec_visibility(marker_spec, unmasked)
+            return m_tier == VisibilityTier.PUBLIC_FULL.value or (
+                bool(eff_org) and eff_org in m_orgs
+            )
+        if not eff_org:
+            return False
+        m_all = [f for f in all_entity_facts if f.fact_id in fid_set]
+        if m_tr is not None and m_tr[1] and eff_org not in m_tr[1]:
+            return False
+        if m_all:
+            return all(eff_org in f.owner_org_codes for f in m_all)
+        return bool(m_tr is not None and eff_org in m_tr[1])
+    m_tier, m_orgs, _ = derive_marker_spec_visibility(marker_spec, unmasked)
+    return m_tier == VisibilityTier.PUBLIC_FULL.value or (
+        bool(eff_org) and eff_org in m_orgs
+    )
+
+
 def derive_strictest_policy_fact_visibility(
     related_facts: list[FactRecord],
-    marker_triplets: list[tuple[str, list[str], list[str]]] | None = None,
+    marker_specs: list[
+        tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None]
+    ]
+    | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Intersect ACL visibility across merged/mixed unindexed policy facts and lineage markers."""
-    triplets: list[tuple[str, list[str], list[str]]] = [
-        (t, list(o), list(r)) for t, o, r in (marker_triplets or [])
-    ]
-    unmasked = [f for f in related_facts if not f.is_masked]
-    pool = [f for f in unmasked if f.valid_to is None] or unmasked
-    for f in pool:
-        triplets.append(
-            (
-                f.effective_visibility_tier,
-                list(f.owner_org_codes),
-                list(f.effective_acl_roles),
+    triplets: list[tuple[str, list[str], list[str]]] = []
+    if marker_specs:
+        for ms in marker_specs:
+            _, m_tr, m_fids = ms
+            if m_tr is None and m_fids is None:
+                unmasked = [f for f in related_facts if not f.is_masked]
+                pool = [f for f in unmasked if f.valid_to is None] or unmasked
+                if not pool:
+                    triplets.append((VisibilityTier.STRICT_ISOLATED.value, [], []))
+                else:
+                    for f in pool:
+                        triplets.append(
+                            (
+                                f.effective_visibility_tier,
+                                list(f.owner_org_codes),
+                                list(f.effective_acl_roles),
+                            )
+                        )
+            else:
+                triplets.append(derive_marker_spec_visibility(ms, related_facts))
+    else:
+        unmasked = [f for f in related_facts if not f.is_masked]
+        pool = [f for f in unmasked if f.valid_to is None] or unmasked
+        for f in pool:
+            triplets.append(
+                (
+                    f.effective_visibility_tier,
+                    list(f.owner_org_codes),
+                    list(f.effective_acl_roles),
+                )
             )
-        )
     if not triplets:
         return VisibilityTier.STRICT_ISOLATED.value, [], []
     cur = triplets[0]
@@ -222,13 +306,12 @@ def compute_policy_entity_visibility_and_mask(
 
     cand_dids = extract_policy_doc_ids(entity.normalized_aliases)
     e_docs = [docs_map[did] for did in cand_dids if did in docs_map]
-    marker_items = parse_unindexed_policy_markers(entity.normalized_aliases)
-    marker_triplets = [tr for _, tr in marker_items if tr is not None]
+    marker_specs = parse_unindexed_policy_marker_specs(entity.normalized_aliases)
     has_unindexed = has_unindexed_policy_lineage(
         entity.entity_type, entity.normalized_aliases, docs_map
     )
     is_merged_or_mixed = (
-        bool(marker_items)
+        bool(marker_specs)
         or (bool(e_docs) and has_unindexed)
         or (len(cand_dids) > 1 and has_unindexed)
     )
@@ -261,14 +344,9 @@ def compute_policy_entity_visibility_and_mask(
         return doc_vis, doc_masked_title
 
     if is_merged_or_mixed:
-        if marker_triplets and len(marker_triplets) == len(marker_items) and (
-            doc_vis is not None or len(cand_dids) <= 1
-        ):
-            unidx_vis = marker_triplets[0]
-            for mtr in marker_triplets[1:]:
-                unidx_vis = intersect_visibility_triplets(unidx_vis, mtr)
-        else:
-            unidx_vis = derive_strictest_policy_fact_visibility(related_facts, marker_triplets)
+        unidx_vis = derive_strictest_policy_fact_visibility(
+            related_facts, marker_specs or None
+        )
         vis = intersect_visibility_triplets(doc_vis, unidx_vis) if doc_vis is not None else unidx_vis
         if doc_vis is not None and unidx_vis[0] == VisibilityTier.PUBLIC_FULL.value:
             masked_title = doc_masked_title
@@ -485,17 +563,11 @@ def derive_entity_visibility(
 ) -> tuple[str, list[str], list[str]]:
     """Compute entity-level vector visibility triplet per SPEC-003 §4 Step 4."""
     if entity.entity_type in ("PolicyDoc", "Clause"):
-        marker_items = parse_unindexed_policy_markers(entity.normalized_aliases)
-        if marker_items:
-            marker_triplets = [tr for _, tr in marker_items if tr is not None]
-            if marker_triplets and len(marker_triplets) == len(marker_items):
-                unidx_vis = marker_triplets[0]
-                for mtr in marker_triplets[1:]:
-                    unidx_vis = intersect_visibility_triplets(unidx_vis, mtr)
-            else:
-                unidx_vis = derive_strictest_policy_fact_visibility(
-                    related_facts, marker_triplets
-                )
+        marker_specs = parse_unindexed_policy_marker_specs(entity.normalized_aliases)
+        if marker_specs:
+            unidx_vis = derive_strictest_policy_fact_visibility(
+                related_facts, marker_specs
+            )
             return (
                 intersect_visibility_triplets(doc_visibility, unidx_vis)
                 if doc_visibility is not None

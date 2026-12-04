@@ -276,6 +276,32 @@ class PostgresTxSession:
         )
         return [_row_to_entity(r) for r in rows]
 
+    async def find_policy_entities_by_doc_id(self, doc_id: str) -> list[EntityRecord]:
+        if not doc_id:
+            return []
+        esc = doc_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows = await self._conn.fetch(
+            """
+            SELECT * FROM kb_entities
+            WHERE entity_type IN ('PolicyDoc', 'Clause')
+              AND entity_status <> 'MERGED'
+              AND (
+                  normalized_aliases @> ARRAY[$1]::text[]
+                  OR EXISTS (
+                      SELECT 1 FROM unnest(normalized_aliases) AS al
+                      WHERE al LIKE $2 ESCAPE '\\'
+                  )
+              )
+            """,
+            f"DOC_ID:{doc_id}",
+            f"CLAUSE:{esc}:%",
+        )
+        return [
+            e
+            for r in rows
+            if doc_id in extract_policy_doc_ids((e := _row_to_entity(r)).normalized_aliases)
+        ]
+
     async def find_downstream_merged_entities(self, target_entity_id: str) -> list[EntityRecord]:
         rows = await self._conn.fetch(
             "SELECT * FROM kb_entities WHERE merged_into_id = $1 ORDER BY entity_id ASC",
@@ -1733,6 +1759,9 @@ class PostgresRelationalStore:
     async def search_entities_lexical(
         self, mention: str, entity_type: str | None = None, limit: int = 10
     ) -> list[tuple[EntityRecord, float]]:
+        norm_m = mention.strip()
+        if not norm_m or norm_m.upper().startswith(INTERNAL_ENTITY_ALIAS_PREFIXES):
+            return []
         async with self._read_pool().acquire() as conn:
             rows = await conn.fetch(
                 """

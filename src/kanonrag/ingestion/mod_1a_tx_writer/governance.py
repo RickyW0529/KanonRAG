@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import time
 import unicodedata
 from dataclasses import replace
@@ -22,6 +23,7 @@ from kanonrag.core.codecs.ids import (
     jcs_canonicalize,
     make_entity_id,
     make_unindexed_policy_marker,
+    parse_unindexed_policy_marker_specs,
     parse_unindexed_policy_markers,
     uuid7_hex,
 )
@@ -58,6 +60,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     compute_policy_entity_visibility_and_mask,
     emit_entity_cdc_with_backing_doc_in_tx,
     intervals_overlap,
+    is_marker_spec_allowed_for_org,
     is_policy_entity_fact_dependent_in_tx,
     resolve_policy_backing_doc_in_tx,
     resolve_tx_merge_chain,
@@ -101,6 +104,30 @@ async def _recompute_and_cap_fact_visibility_in_tx(
     f.owner_org_codes = eff_o
     f.effective_acl_roles = eff_r
     return eff_t, eff_o, eff_r
+
+
+_COMPANY_SUFFIX_RE = re.compile(
+    r"([\u4e00-\u9fffA-Za-z0-9]{2,24}?)(?:股份有限公司|有限责任公司|集团有限公司|控股有限公司|有限公司|集团)"
+)
+_ABOUT_PROPER_RE = re.compile(
+    r"关于([\u4e00-\u9fffA-Za-z0-9]{2,20}?)(?:项目|授信|贷款|担保|尽调|稽核|调查|风险|违约|的)"
+)
+_GENERIC_STEMS = frozenset({"企业", "公司", "客户", "机构", "商业银行", "本行", "关联方", "集团授信"})
+
+
+def extract_sensitive_stems(text: str) -> list[str]:
+    stems: list[str] = []
+    for rx in (_COMPANY_SUFFIX_RE, _ABOUT_PROPER_RE):
+        for m in rx.finditer(text):
+            cand = m.group(1).strip()
+            for prefix in ("关于", "针对", "对"):
+                if cand.startswith(prefix) and len(cand) - len(prefix) >= 2:
+                    cand = cand[len(prefix) :]
+            if len(cand) >= 2 and not cand.startswith("某") and cand not in _GENERIC_STEMS:
+                stems.append(cand)
+                if len(cand) >= 4:
+                    stems.append(cand[:4])
+    return stems
 
 
 _FORBIDDEN_MC_ACL_KEYS: frozenset[str] = frozenset(
@@ -591,10 +618,50 @@ async def execute_mask_edges_in_tx(
             await tx.emit_cdc_event(env)
             updated_ids.append(f.fact_id)
 
+    touched_fids = set(updated_ids)
     for eid, ent in sorted(locked_ents.items()):
         is_unindexed_policy = await is_policy_entity_fact_dependent_in_tx(tx, ent)
         if ent.entity_status == EntityStatus.PROVISIONAL.value or is_unindexed_policy:
             efacts = await tx.list_facts_for_entity(eid)
+            if is_unindexed_policy:
+                own_v, _ = await resolve_policy_backing_doc_in_tx(
+                    tx, ent, related_facts=efacts
+                )
+                if own_v is not None:
+                    for ef in efacts:
+                        if ef.is_masked or ef.fact_id in touched_fids:
+                            continue
+                        other_eid = (
+                            ef.obj_entity_id
+                            if ef.subj_entity_id == eid
+                            else ef.subj_entity_id
+                        )
+                        other_ent = locked_ents.get(other_eid) or await tx.get_entity(
+                            other_eid
+                        )
+                        if other_ent is None:
+                            continue
+                        ep_map = {**locked_ents, other_eid: other_ent}
+                        prev_tr = (
+                            ef.effective_visibility_tier,
+                            list(ef.owner_org_codes),
+                            list(ef.effective_acl_roles),
+                        )
+                        new_tr = await _recompute_and_cap_fact_visibility_in_tx(
+                            tx, ef, ep_map
+                        )
+                        if new_tr != prev_tr:
+                            env_ef = build_fact_cdc_envelope(
+                                tx,
+                                op_counter,
+                                ef,
+                                ep_map[ef.subj_entity_id].canonical_name,
+                                ep_map[ef.obj_entity_id].canonical_name,
+                                scalar_only_change=False,
+                            )
+                            await tx.upsert_fact(ef)
+                            await tx.emit_cdc_event(env_ef)
+                            touched_fids.add(ef.fact_id)
             await emit_entity_cdc_with_backing_doc_in_tx(tx, op_counter, ent, efacts)
 
     return updated_ids
@@ -684,7 +751,11 @@ async def execute_entity_merge_or_split_in_tx(
             affected_tokens.append(f"REDIRECT:{d_locked.entity_id}")
 
         # 3. Differential alias union onto target (CDC emitted after fact rewrites for accurate visibility)
-        extra_policy_markers: list[str] = []
+        s_own_unidx = False
+        s_pre_vis: tuple[str, list[str], list[str]] | None = None
+        t_own_unidx = False
+        t_pre_vis: tuple[str, list[str], list[str]] | None = None
+        t_pre_unmasked_fids = {tf.fact_id for tf in t_facts if not tf.is_masked}
         if tgt.entity_type in ("PolicyDoc", "Clause"):
             await resolve_policy_backing_doc_in_tx(tx, src, related_facts=s_facts)
             await resolve_policy_backing_doc_in_tx(tx, tgt, related_facts=t_facts)
@@ -693,30 +764,33 @@ async def execute_entity_merge_or_split_in_tx(
             s_dmap = {
                 did: d for did in s_dids if (d := await get_doc_fn(did)) is not None
             }
-            if has_unindexed_policy_lineage(
-                src.entity_type, src.normalized_aliases, s_dmap
-            ):
-                s_vis, _ = compute_policy_entity_visibility_and_mask(src, s_dmap, s_facts)
-                extra_policy_markers.append(
-                    make_unindexed_policy_marker(src.entity_id, s_vis)
+            s_own_unidx = (
+                not s_dids or any(did not in s_dmap for did in s_dids)
+            ) and not any(
+                meid == src.entity_id
+                for meid, _ in parse_unindexed_policy_markers(src.normalized_aliases)
+            )
+            if s_own_unidx:
+                s_pre_vis, _ = compute_policy_entity_visibility_and_mask(
+                    src, s_dmap, s_facts
                 )
             t_dids = extract_policy_doc_ids(tgt.normalized_aliases)
             t_dmap = {
                 did: d for did in t_dids if (d := await get_doc_fn(did)) is not None
             }
-            if has_unindexed_policy_lineage(
-                tgt.entity_type, tgt.normalized_aliases, t_dmap
+            t_own_unidx = (
+                not t_dids or any(did not in t_dmap for did in t_dids)
             ) and not any(
                 meid == tgt.entity_id
                 for meid, _ in parse_unindexed_policy_markers(tgt.normalized_aliases)
-            ):
-                t_vis, _ = compute_policy_entity_visibility_and_mask(tgt, t_dmap, t_facts)
-                extra_policy_markers.append(
-                    make_unindexed_policy_marker(tgt.entity_id, t_vis)
+            )
+            if t_own_unidx:
+                t_pre_vis, _ = compute_policy_entity_visibility_and_mask(
+                    tgt, t_dmap, t_facts
                 )
 
         existing_tgt_names = {tgt.canonical_name} | set(tgt.normalized_aliases)
-        cand_names = [src.canonical_name, *src.normalized_aliases, *extra_policy_markers]
+        cand_names = [src.canonical_name, *src.normalized_aliases]
         for nm in cand_names:
             if nm and nm not in existing_tgt_names:
                 tgt.normalized_aliases.append(nm)
@@ -836,10 +910,64 @@ async def execute_entity_merge_or_split_in_tx(
             await tx.emit_cdc_event(env_mig)
             rewritten_fact_cnt += 1
 
-        # If target is a PolicyDoc/Clause, re-cap pre-existing unmasked facts on target
-        # against the merged policy backing docs.
+        # Attach surviving unindexed policy lineage markers onto target, then re-cap
+        # surviving migrated + pre-existing facts against the merged policy backing docs.
         s_fact_ids = {sf.fact_id for sf in s_facts}
         if tgt.entity_type in ("PolicyDoc", "Clause"):
+            extra_policy_markers: list[str] = []
+            if s_own_unidx and s_pre_vis is not None:
+                s_surv_fids = sorted(sf.fact_id for sf in s_facts if not sf.is_masked)
+                extra_policy_markers.append(
+                    make_unindexed_policy_marker(
+                        src.entity_id,
+                        s_pre_vis,
+                        migrated_fact_ids=s_surv_fids or None,
+                    )
+                )
+            if t_own_unidx and t_pre_vis is not None:
+                t_surv_fids: list[str] = []
+                for tf_id in sorted(t_pre_unmasked_fids - s_fact_ids):
+                    cur_tf = await tx.get_fact(tf_id)
+                    if cur_tf is not None and not cur_tf.is_masked:
+                        t_surv_fids.append(tf_id)
+                extra_policy_markers.append(
+                    make_unindexed_policy_marker(
+                        tgt.entity_id,
+                        t_pre_vis,
+                        migrated_fact_ids=t_surv_fids or None,
+                    )
+                )
+            if extra_policy_markers:
+                for nm in extra_policy_markers:
+                    if nm and nm not in existing_tgt_names:
+                        tgt.normalized_aliases.append(nm)
+                        existing_tgt_names.add(nm)
+                        affected_tokens.append(f"ALIAS:{nm}")
+                await tx.upsert_entity(tgt)
+
+            for sf in s_facts:
+                if sf.is_masked:
+                    continue
+                prev_s_tr = (
+                    sf.effective_visibility_tier,
+                    list(sf.owner_org_codes),
+                    list(sf.effective_acl_roles),
+                )
+                new_s_tr = await _recompute_and_cap_fact_visibility_in_tx(
+                    tx, sf, locked
+                )
+                if new_s_tr != prev_s_tr:
+                    env_sf_cap = build_fact_cdc_envelope(
+                        tx,
+                        op_counter,
+                        sf,
+                        locked[sf.subj_entity_id].canonical_name,
+                        locked[sf.obj_entity_id].canonical_name,
+                        scalar_only_change=False,
+                    )
+                    await tx.upsert_fact(sf)
+                    await tx.emit_cdc_event(env_sf_cap)
+
             for ft in t_facts:
                 if ft.fact_id in s_fact_ids:
                     continue
@@ -1203,30 +1331,34 @@ async def _is_policy_entity_allowed_for_doc(
         ):
             return False
 
-    marker_items = parse_unindexed_policy_markers(ent.normalized_aliases)
-    for _, m_tr in marker_items:
-        if m_tr is not None:
-            m_tier, m_orgs, _ = m_tr
-            if m_tier != VisibilityTier.PUBLIC_FULL.value and (
-                not eff_org or eff_org not in m_orgs
-            ):
+    marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
+    if marker_specs:
+        all_efacts = await tx.list_facts_for_entity(ent.entity_id)
+        for ms in marker_specs:
+            if not is_marker_spec_allowed_for_org(ms, all_efacts, eff_org):
                 return False
 
-    if has_unindexed_policy_lineage(ent.entity_type, ent.normalized_aliases, dmap):
-        efacts = [f for f in await tx.list_facts_for_entity(ent.entity_id) if not f.is_masked]
+    if not marker_specs and has_unindexed_policy_lineage(
+        ent.entity_type, ent.normalized_aliases, dmap
+    ):
+        all_efacts = await tx.list_facts_for_entity(ent.entity_id)
+        efacts = [f for f in all_efacts if not f.is_masked]
         pool = [f for f in efacts if f.valid_to is None] or efacts
         if not pool:
+            if all_efacts and bool(eff_org) and all(
+                eff_org in f.owner_org_codes for f in all_efacts
+            ):
+                return True
             return (
                 bool(doc_ids)
-                and not marker_items
                 and all(
                     did in dmap
                     or (bool(eff_org) and did.startswith((f"ext_{eff_org}_", f"prov_{eff_org}_")))
                     for did in doc_ids
                 )
             )
-        is_merged_or_mixed = bool(marker_items) or bool(dmap) or len(doc_ids) > 1
-        if is_merged_or_mixed:
+        is_mixed_dids = bool(dmap) or len(doc_ids) > 1
+        if is_mixed_dids:
             return all(
                 f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
                 or (bool(eff_org) and eff_org in f.owner_org_codes)
@@ -1561,6 +1693,11 @@ async def execute_review_decision_in_tx(
             ) from exc
 
     cand = copy.deepcopy(item.candidate_json)
+    doc_vis = (doc.visibility_tier, [doc.org_code], list(doc.acl_roles)) if doc else None
+    cand_orgs = [o for o in (cand.get("owner_org_codes") or []) if isinstance(o, str) and o]
+    eff_caller_org = (
+        doc.org_code if doc is not None else (cand_orgs[0] if cand_orgs else caller_org)
+    )
     if modified_candidate:
         clean_mod = {
             k: copy.deepcopy(v)
@@ -1573,8 +1710,31 @@ async def execute_review_decision_in_tx(
         ):
             orig_sid = cand.pop("subj_entity_id", None)
             if isinstance(orig_sid, str) and orig_sid:
+                raw_orig_s = await tx.get_entity(orig_sid)
                 orig_sent = await tx.get_entity(await resolve_tx_merge_chain(tx, orig_sid))
-                if orig_sent is not None:
+                s_allowed = True
+                for chk_s in (raw_orig_s, orig_sent):
+                    if (
+                        chk_s is not None
+                        and chk_s.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
+                        and not await _is_policy_entity_allowed_for_doc(
+                            tx, chk_s, doc, caller_org=eff_caller_org
+                        )
+                    ):
+                        s_allowed = False
+                        break
+                if not s_allowed:
+                    if (
+                        "subj_name" not in clean_mod
+                        and "subj_cert_no" not in clean_mod
+                        and not cand.get("subj_name")
+                        and not cand.get("subj_cert_no")
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org non-public PolicyDoc/Clause reference forbidden in review",
+                        )
+                elif orig_sent is not None:
                     cand.setdefault("subj_type", orig_sent.entity_type)
                     cand.setdefault("subj_name", orig_sent.canonical_name)
         if (
@@ -1583,17 +1743,34 @@ async def execute_review_decision_in_tx(
         ):
             orig_oid = cand.pop("obj_entity_id", None)
             if isinstance(orig_oid, str) and orig_oid:
+                raw_orig_o = await tx.get_entity(orig_oid)
                 orig_oent = await tx.get_entity(await resolve_tx_merge_chain(tx, orig_oid))
-                if orig_oent is not None:
+                o_allowed = True
+                for chk_o in (raw_orig_o, orig_oent):
+                    if (
+                        chk_o is not None
+                        and chk_o.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
+                        and not await _is_policy_entity_allowed_for_doc(
+                            tx, chk_o, doc, caller_org=eff_caller_org
+                        )
+                    ):
+                        o_allowed = False
+                        break
+                if not o_allowed:
+                    if (
+                        "obj_name" not in clean_mod
+                        and "obj_cert_no" not in clean_mod
+                        and not cand.get("obj_name")
+                        and not cand.get("obj_cert_no")
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org non-public PolicyDoc/Clause reference forbidden in review",
+                        )
+                elif orig_oent is not None:
                     cand.setdefault("obj_type", orig_oent.entity_type)
                     cand.setdefault("obj_name", orig_oent.canonical_name)
         cand.update(clean_mod)
-
-    doc_vis = (doc.visibility_tier, [doc.org_code], list(doc.acl_roles)) if doc else None
-    cand_orgs = [o for o in (cand.get("owner_org_codes") or []) if isinstance(o, str) and o]
-    eff_caller_org = (
-        doc.org_code if doc is not None else (cand_orgs[0] if cand_orgs else caller_org)
-    )
 
     raw_co_orgs = cand.get("co_occurring_org_entity_ids")
     if raw_co_orgs is not None and (

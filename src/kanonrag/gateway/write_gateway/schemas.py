@@ -17,35 +17,16 @@ from kanonrag.core.domain.enums import (
     VisibilityTier,
     is_safe_rel_type,
 )
+from kanonrag.ingestion.mod_1a_tx_writer.governance import (
+    extract_sensitive_stems as _extract_sensitive_stems,
+)
 from kanonrag.ingestion.mod_1a_tx_writer.governance import validate_modified_candidate_fields
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _BATCH_SRC_RE = re.compile(r"^[A-Za-z0-9_:-]{2,32}$")
-_COMPANY_SUFFIX_RE = re.compile(
-    r"([\u4e00-\u9fffA-Za-z0-9]{2,24}?)(?:股份有限公司|有限责任公司|集团有限公司|控股有限公司|有限公司|集团)"
-)
-_ABOUT_PROPER_RE = re.compile(
-    r"关于([\u4e00-\u9fffA-Za-z0-9]{2,20}?)(?:项目|授信|贷款|担保|尽调|稽核|调查|风险|违约|的)"
-)
-_GENERIC_STEMS = frozenset({"企业", "公司", "客户", "机构", "商业银行", "本行", "关联方", "集团授信"})
 _ALLOWED_CATS = {c.value for c in DocCategory}
 _ALLOWED_PROVS = {p.value for p in ProvenanceType}
 _ALLOWED_VIS = {v.value for v in VisibilityTier}
-
-
-def _extract_sensitive_stems(text: str) -> list[str]:
-    stems: list[str] = []
-    for rx in (_COMPANY_SUFFIX_RE, _ABOUT_PROPER_RE):
-        for m in rx.finditer(text):
-            cand = m.group(1).strip()
-            for prefix in ("关于", "针对", "对"):
-                if cand.startswith(prefix) and len(cand) - len(prefix) >= 2:
-                    cand = cand[len(prefix) :]
-            if len(cand) >= 2 and not cand.startswith("某") and cand not in _GENERIC_STEMS:
-                stems.append(cand)
-                if len(cand) >= 4:
-                    stems.append(cand[:4])
-    return stems
 
 
 class DocumentSubmitRequest(BaseModel):
@@ -172,6 +153,16 @@ class BatchEntityInput(BaseModel):
             norm = normalize_cert_no(v)
             if len(norm) < 4:
                 raise ValueError("Normalized cert_no must be at least 4 characters")
+        return v
+
+    @field_validator("normalized_aliases")
+    @classmethod
+    def _forbid_internal_merge_markers(cls, v: list[str]) -> list[str]:
+        for al in v:
+            if isinstance(al, str) and al.strip().upper().startswith("UNINDEXED_POL:"):
+                raise ValueError(
+                    "Reserved internal alias prefix 'UNINDEXED_POL:' is forbidden in external input"
+                )
         return v
 
     @model_validator(mode="after")

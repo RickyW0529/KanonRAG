@@ -220,6 +220,17 @@ class _StandaloneTx:
             and (e.canonical_name == norm_name or norm_name in e.normalized_aliases)
         ]
 
+    async def find_policy_entities_by_doc_id(self, doc_id: str) -> list[EntityRecord]:
+        if not doc_id:
+            return []
+        return [
+            e
+            for e in self.entities.values()
+            if e.entity_type in ("PolicyDoc", "Clause")
+            and e.entity_status != "MERGED"
+            and doc_id in extract_policy_doc_ids(e.normalized_aliases)
+        ]
+
     async def find_downstream_merged_entities(self, target_entity_id: str) -> list[EntityRecord]:
         return [e for e in self.entities.values() if e.merged_into_id == target_entity_id]
 
@@ -880,14 +891,19 @@ class InMemoryRelationalStore:
     ) -> list[tuple[EntityRecord, float]]:
         scored: list[tuple[EntityRecord, float]] = []
         norm_m = mention.strip()
-        if not norm_m:
+        if not norm_m or norm_m.upper().startswith(INTERNAL_ENTITY_ALIAS_PREFIXES):
             return []
         for e in self.entities.values():
             if e.entity_status == "MERGED":
                 continue
             if entity_type and e.entity_type != entity_type:
                 continue
-            alias_exact = 1.0 if norm_m in e.normalized_aliases else 0.0
+            public_aliases = [
+                al
+                for al in e.normalized_aliases
+                if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+            ]
+            alias_exact = 1.0 if norm_m in public_aliases else 0.0
             name_exact = 1.0 if norm_m == e.canonical_name else 0.0
             sim = _trgm_similarity(e.canonical_name, norm_m)
             # Substring boost for Chinese abbreviated company names (e.g. 华东装备集团 vs 华东装备制造集团有限公司)
