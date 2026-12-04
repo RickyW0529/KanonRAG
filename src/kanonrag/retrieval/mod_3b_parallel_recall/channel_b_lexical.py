@@ -7,6 +7,7 @@ import math
 import re
 from collections import Counter
 
+from kanonrag.core.codecs.ids import extract_policy_doc_ids
 from kanonrag.core.domain.enums import EntityStatus, EntityType
 from kanonrag.core.domain.models import ChunkRecord, CommunityRecord, QueryPlan, RawRecallBundle
 from kanonrag.ingestion.mod_1b_doc_pipeline.chunker import tokenize_for_tsv
@@ -106,11 +107,10 @@ class ChannelBLexicalRecall:
             )
             doc_alias_ids = list(
                 dict.fromkeys(
-                    al.split(":", 1)[1]
+                    did
                     for ent in comm_ent_map.values()
                     if ent.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
-                    for al in ent.normalized_aliases
-                    if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+                    for did in extract_policy_doc_ids(ent.normalized_aliases)
                 )
             )
             comm_doc_map = (
@@ -155,11 +155,11 @@ class ChannelBLexicalRecall:
                         continue
                     if ent.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
                         ent_dids = [
-                            al.split(":", 1)[1]
-                            for al in ent.normalized_aliases
-                            if al.startswith("DOC_ID:") and al.split(":", 1)[1] in comm_doc_map
+                            did
+                            for did in extract_policy_doc_ids(ent.normalized_aliases)
+                            if did in comm_doc_map
                         ]
-                        if ent_dids and not any(
+                        if ent_dids and not all(
                             plan.security_predicate.allow_chunk(
                                 comm_doc_map[d].visibility_tier,
                                 comm_doc_map[d].org_code,

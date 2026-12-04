@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 
+from kanonrag.core.codecs.ids import extract_policy_doc_ids
 from kanonrag.core.config.settings import KanonSettings
-from kanonrag.core.domain.enums import EntityStatus, EntityType
+from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES, EntityStatus, EntityType
 from kanonrag.core.domain.models import (
     CandidateEntitySeed,
     EntityRecord,
@@ -38,15 +39,11 @@ class ChannelAGraphRecall:
         if ent.entity_status == EntityStatus.MERGED.value:
             return False
         if ent.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
-            doc_ids = [
-                al.split(":", 1)[1]
-                for al in ent.normalized_aliases
-                if al.startswith("DOC_ID:") and al.split(":", 1)[1]
-            ]
+            doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
             if doc_ids:
                 dmap = await self._relational.get_documents_map(doc_ids)
                 if dmap:
-                    return any(
+                    return all(
                         predicate.allow_graph_or_fact(
                             d.visibility_tier, [d.org_code], d.acl_roles
                         )
@@ -65,17 +62,13 @@ class ChannelAGraphRecall:
     ) -> EntityRecord | None:
         if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
             return ent
-        doc_ids = [
-            al.split(":", 1)[1]
-            for al in ent.normalized_aliases
-            if al.startswith("DOC_ID:") and al.split(":", 1)[1]
-        ]
+        doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
         if not doc_ids:
             return ent
         dmap = await self._relational.get_documents_map(doc_ids)
         if not dmap:
             return ent
-        if disallow_secret_probe and not any(
+        if disallow_secret_probe and not all(
             predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles)
             for d in dmap.values()
         ):
@@ -177,12 +170,22 @@ class ChannelAGraphRecall:
                         entity=safe_ent, source="VECTOR", score=vsim
                     )
 
+        eff_fact_hints: list[str] | None = None
+        if plan.rel_type_hints:
+            list_all_fn = getattr(self._relational, "list_all_ontology_rel_types", None)
+            extra_custom = (
+                [r for r in await list_all_fn() if r not in ALL_ACTIVE_REL_TYPES]
+                if callable(list_all_fn)
+                else []
+            )
+            eff_fact_hints = list(dict.fromkeys([*plan.rel_type_hints, *extra_custom]))
+
         fact_vec_hits = await self._relational.search_graph_embeddings(
             model_id,
             "FACT",
             query_vec,
             plan.security_predicate,
-            rel_type_hints=plan.rel_type_hints or None,
+            rel_type_hints=eff_fact_hints,
             limit=30,
         )
         if fact_vec_hits:

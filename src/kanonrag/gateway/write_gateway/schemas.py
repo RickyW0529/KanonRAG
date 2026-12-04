@@ -365,6 +365,69 @@ class ReviewDecisionRequest(BaseModel):
                 raise ValueError("modified_candidate cannot be supplied when rejecting a review")
             if self.decision == "APPROVED":
                 raise ValueError("Use decision='MODIFIED' when supplying modified_candidate")
+            forbidden_acl = {
+                "effective_visibility_tier",
+                "owner_org_codes",
+                "effective_acl_roles",
+            } & set(self.modified_candidate.keys())
+            if forbidden_acl:
+                raise ValueError(
+                    f"modified_candidate cannot override ACL security fields: {sorted(forbidden_acl)}"
+                )
+            for ck in ("subj_cert_no", "obj_cert_no"):
+                if ck in self.modified_candidate and self.modified_candidate[ck] is not None:
+                    raw_c = self.modified_candidate[ck]
+                    if not isinstance(raw_c, str):
+                        raise ValueError(f"{ck} in modified_candidate must be a string")
+                    norm_c = normalize_cert_no(raw_c)
+                    if not (4 <= len(norm_c) <= 64):
+                        raise ValueError(
+                            f"Normalized {ck} in modified_candidate must be 4..64 characters"
+                        )
+            for tk in ("subj_type", "obj_type"):
+                if (
+                    tk in self.modified_candidate
+                    and self.modified_candidate[tk] is not None
+                    and self.modified_candidate[tk]
+                    not in ("Company", "Person", "PolicyDoc", "Clause")
+                ):
+                    raise ValueError(
+                        f"Invalid {tk} in modified_candidate: {self.modified_candidate[tk]!r}"
+                    )
+            if "rel_type" in self.modified_candidate:
+                rt = self.modified_candidate["rel_type"]
+                if not isinstance(rt, str) or not is_safe_rel_type(rt):
+                    raise ValueError(f"Invalid rel_type in modified_candidate: {rt!r}")
+            if (
+                "rel_props" in self.modified_candidate
+                and self.modified_candidate["rel_props"] is not None
+                and not isinstance(self.modified_candidate["rel_props"], dict)
+            ):
+                raise ValueError("rel_props in modified_candidate must be a JSON object")
+            if (
+                "authority_rank" in self.modified_candidate
+                and self.modified_candidate["authority_rank"] is not None
+            ):
+                ar = self.modified_candidate["authority_rank"]
+                if isinstance(ar, bool) or not isinstance(ar, int) or not (1 <= ar <= 100):
+                    raise ValueError("authority_rank in modified_candidate must be an integer 1..100")
+            if (
+                "valid_from" in self.modified_candidate
+                and self.modified_candidate["valid_from"] is not None
+            ):
+                vf_m = date.fromisoformat(str(self.modified_candidate["valid_from"]).strip()[:10])
+                if (
+                    "valid_to" in self.modified_candidate
+                    and self.modified_candidate["valid_to"] is not None
+                ):
+                    vt_m = date.fromisoformat(str(self.modified_candidate["valid_to"]).strip()[:10])
+                    if vt_m <= vf_m:
+                        raise ValueError("valid_to must be > valid_from in modified_candidate")
+            elif (
+                "valid_to" in self.modified_candidate
+                and self.modified_candidate["valid_to"] is not None
+            ):
+                date.fromisoformat(str(self.modified_candidate["valid_to"]).strip()[:10])
 
         self.operator_id = self.operator_id or op_val
         self.reviewer_id = self.reviewer_id or op_val

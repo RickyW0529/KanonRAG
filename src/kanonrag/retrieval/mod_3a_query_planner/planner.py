@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from kanonrag.core.codecs.crypto import compute_cert_no_hmac
+from kanonrag.core.codecs.ids import extract_policy_doc_ids
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import EntityStatus, EntityType, QueryMode, RelationType
 from kanonrag.core.domain.errors import ErrorCode, KanonError
@@ -358,11 +359,7 @@ class Mod3AQueryPlanner:
                     EntityType.POLICY_DOC.value,
                     EntityType.CLAUSE.value,
                 ):
-                    doc_ids = [
-                        al.split(":", 1)[1]
-                        for al in resolved_ent.normalized_aliases
-                        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
-                    ]
+                    doc_ids = extract_policy_doc_ids(resolved_ent.normalized_aliases)
                     if doc_ids:
                         dmap = await self._relational.get_documents_map(doc_ids)
                         if dmap:

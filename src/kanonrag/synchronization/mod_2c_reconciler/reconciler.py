@@ -7,7 +7,7 @@ import hashlib
 import time
 from typing import Any
 
-from kanonrag.core.codecs.ids import compute_bucket_id
+from kanonrag.core.codecs.ids import compute_bucket_id, extract_policy_doc_ids
 from kanonrag.core.codecs.lsn import ZERO_LSN_HEX, decode_lsn_hex, encode_lsn_hex
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import CdcEventType, ExclusivityMode
@@ -307,16 +307,7 @@ class BucketReconciler:
             doc_vis: tuple[str, list[str], list[str]] | None = None
             masked_title: str | None = None
             if e.entity_type in ("PolicyDoc", "Clause"):
-                cand_dids: list[str] = []
-                for al in e.normalized_aliases:
-                    if al.startswith("DOC_ID:"):
-                        did = al.split(":", 1)[1]
-                        if did and did not in cand_dids:
-                            cand_dids.append(did)
-                    elif al.startswith("CLAUSE:"):
-                        parts = al.split(":", 2)
-                        if len(parts) >= 2 and parts[1] and parts[1] not in cand_dids:
-                            cand_dids.append(parts[1])
+                cand_dids = extract_policy_doc_ids(e.normalized_aliases)
                 dmap = (
                     await self._relational.get_documents_map(cand_dids, use_primary=True)
                     if cand_dids

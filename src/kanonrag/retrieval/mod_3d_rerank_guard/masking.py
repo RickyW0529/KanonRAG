@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
+from kanonrag.core.codecs.ids import extract_policy_doc_ids
 from kanonrag.core.domain.enums import EntityType, VisibilityTier
 from kanonrag.core.domain.models import (
     ChunkRecord,
@@ -25,60 +26,58 @@ def sanitize_policy_entity_for_caller(
     """Mask raw `doc_title` on `PolicyDoc` / `Clause` entities when caller lacks chunk-level access."""
     if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
         return ent
-    doc_ids = [
-        al.split(":", 1)[1]
-        for al in ent.normalized_aliases
-        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
-    ]
+    doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
     if not doc_ids:
         return ent
     docs = [dmap[did] for did in doc_ids if did in dmap]
     if not docs:
         return ent
 
-    if not any(
+    if not all(
         predicate.allow_graph_or_fact(d.visibility_tier, [d.org_code], d.acl_roles)
         for d in docs
     ):
         return None
 
-    if any(predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles) for d in docs):
+    if all(predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles) for d in docs):
         return ent
 
-    # Caller only has `CROSS_ORG_CLUE` visibility — replace sensitive `doc_title` with `masked_doc_title`
+    # Caller lacks chunk access to at least one backing doc — replace sensitive `doc_title` with `masked_doc_title`
     clue_doc = next(
         (
             d
             for d in docs
-            if predicate.allow_graph_or_fact(d.visibility_tier, [d.org_code], d.acl_roles)
+            if not predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles)
         ),
         docs[0],
     )
     masked_base = clue_doc.masked_doc_title or f"跨机构制度线索-{clue_doc.org_code}"
-    if ent.entity_type == EntityType.POLICY_DOC.value:
-        safe_name = masked_base
-    else:
-        suffix = ""
-        if clue_doc.doc_title and ent.canonical_name.startswith(clue_doc.doc_title):
-            suffix = ent.canonical_name[len(clue_doc.doc_title) :].strip()
-        if not suffix:
-            suffix = next(
-                (
-                    al
-                    for al in ent.normalized_aliases
-                    if not al.startswith(("DOC_ID:", "CHUNK_ID:"))
-                    and al not in {clue_doc.doc_title, clue_doc.doc_no or ""}
-                ),
-                "",
-            )
-        safe_name = f"{masked_base} {suffix}".strip() if suffix else masked_base
-
     forbidden_raw = {
         x
         for d in docs
         for x in (d.doc_title, d.doc_no)
         if x
     }
+    if ent.entity_type == EntityType.POLICY_DOC.value:
+        safe_name = masked_base
+    else:
+        suffix = ""
+        for d in docs:
+            if d.doc_title and ent.canonical_name.startswith(d.doc_title):
+                suffix = ent.canonical_name[len(d.doc_title) :].strip()
+                break
+        if not suffix:
+            suffix = next(
+                (
+                    al
+                    for al in ent.normalized_aliases
+                    if not al.startswith(("DOC_ID:", "CLAUSE:", "CHUNK_ID:"))
+                    and al not in forbidden_raw
+                ),
+                "",
+            )
+        safe_name = f"{masked_base} {suffix}".strip() if suffix else masked_base
+
     safe_aliases = [
         al
         for al in ent.normalized_aliases
@@ -104,11 +103,10 @@ class VisibilityMaskingGuard:
     ) -> dict[str, EntityRecord]:
         doc_ids = list(
             dict.fromkeys(
-                al.split(":", 1)[1]
+                did
                 for ent in entities_by_id.values()
                 if ent.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
-                for al in ent.normalized_aliases
-                if al.startswith("DOC_ID:") and al.split(":", 1)[1]
+                for did in extract_policy_doc_ids(ent.normalized_aliases)
             )
         )
         dmap = await self._relational.get_documents_map(doc_ids) if doc_ids else {}

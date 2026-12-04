@@ -292,13 +292,19 @@ class _StandaloneTx:
         ]
 
     async def list_active_facts_referencing_chunks(self, chunk_ids: list[str]) -> list[FactRecord]:
+        return await self.list_facts_referencing_chunks(chunk_ids, active_only=True)
+
+    async def list_facts_referencing_chunks(
+        self, chunk_ids: list[str], *, active_only: bool = False
+    ) -> list[FactRecord]:
         cset = set(chunk_ids)
         if not cset:
             return []
         return [
             f
             for f in self.facts.values()
-            if f.valid_to is None and bool(cset.intersection(f.source_chunk_ids))
+            if (f.valid_to is None if active_only else not f.is_masked)
+            and bool(cset.intersection(f.source_chunk_ids))
         ]
 
     async def upsert_fact(self, fact: FactRecord) -> None:

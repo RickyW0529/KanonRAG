@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from kanonrag.adapters.model_spi.client import ModelSPIClient
-from kanonrag.core.codecs.ids import jcs_canonicalize
+from kanonrag.core.codecs.ids import extract_policy_doc_ids, jcs_canonicalize
 from kanonrag.core.codecs.lsn import decode_lsn_hex
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import CdcEventType, EntityType, VisibilityTier
@@ -44,15 +44,17 @@ def desensitize_fact_for_semantic_index(
             EntityType.CLAUSE.value,
         ):
             return raw_name
-        san = sanitize_policy_entity_for_caller(ent, docs_map, _CROSS_ORG_BASELINE_PRED)
-        if san is not None:
-            return san.canonical_name
+        ep_dids = extract_policy_doc_ids(ent.normalized_aliases)
+        has_backed = any(did in docs_map for did in ep_dids)
+        if has_backed:
+            san = sanitize_policy_entity_for_caller(ent, docs_map, _CROSS_ORG_BASELINE_PRED)
+            if san is not None:
+                return san.canonical_name
         if fact_visibility_tier != VisibilityTier.STRICT_ISOLATED.value:
-            for al in ent.normalized_aliases:
-                if al.startswith("DOC_ID:"):
-                    d = docs_map.get(al.split(":", 1)[1])
-                    if d is not None:
-                        return d.masked_doc_title or f"内部制度-{d.org_code}"
+            for did in ep_dids:
+                d = docs_map.get(did)
+                if d is not None:
+                    return d.masked_doc_title or f"内部制度-{d.org_code}"
             return "内部制度"
         return raw_name
 
@@ -114,8 +116,7 @@ def desensitize_entity_for_semantic_index(
         updated_at=now,
     )
     has_backed_doc = any(
-        al.startswith("DOC_ID:") and al.split(":", 1)[1] in docs_map
-        for al in normalized_aliases
+        did in docs_map for did in extract_policy_doc_ids(normalized_aliases)
     )
     if has_backed_doc:
         san = sanitize_policy_entity_for_caller(tmp_ent, docs_map, _CROSS_ORG_BASELINE_PRED)
@@ -126,7 +127,7 @@ def desensitize_entity_for_semantic_index(
         safe_al = [
             a
             for a in normalized_aliases
-            if a.startswith(("DOC_ID:", "CHUNK_ID:"))
+            if a.startswith(("DOC_ID:", "CLAUSE:", "CHUNK_ID:"))
         ]
         if safe_base not in safe_al:
             safe_al.append(safe_base)
@@ -142,7 +143,7 @@ def format_entity_semantic_text(
 ) -> str:
     """Build deterministic ENTITY semantic_text per SPEC-006 §4.1."""
     public_aliases = sorted(
-        a for a in normalized_aliases if not a.startswith(("DOC_ID:", "CHUNK_ID:"))
+        a for a in normalized_aliases if not a.startswith(("DOC_ID:", "CLAUSE:", "CHUNK_ID:"))
     )
     return f"[{entity_type}] 标准名: {canonical_name} | 别名: {'、'.join(public_aliases)} | 风险状态: {risk_status}"
 
@@ -240,11 +241,9 @@ class DualVectorConsumer:
                     EntityType.POLICY_DOC.value,
                     EntityType.CLAUSE.value,
                 ):
-                    for al in ep.get("normalized_aliases") or []:
-                        if isinstance(al, str) and al.startswith("DOC_ID:"):
-                            did = al.removeprefix("DOC_ID:")
-                            if did:
-                                ent_pol_doc_ids.append(did)
+                    ent_pol_doc_ids.extend(
+                        extract_policy_doc_ids(list(ep.get("normalized_aliases") or []))
+                    )
         fact_ent_map: dict[str, EntityRecord] = (
             await self._relational.get_entities_by_ids(
                 list(dict.fromkeys(fact_ep_ids)), use_primary=True
@@ -258,11 +257,10 @@ class DualVectorConsumer:
                     *fact_prop_doc_ids,
                     *ent_pol_doc_ids,
                     *(
-                        al.removeprefix("DOC_ID:")
+                        did
                         for e in fact_ent_map.values()
                         if e.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
-                        for al in e.normalized_aliases
-                        if al.startswith("DOC_ID:") and al.removeprefix("DOC_ID:")
+                        for did in extract_policy_doc_ids(e.normalized_aliases)
                     ),
                 ]
             )

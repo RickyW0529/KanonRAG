@@ -434,12 +434,18 @@ class PostgresTxSession:
         return [_row_to_fact(r) for r in rows]
 
     async def list_active_facts_referencing_chunks(self, chunk_ids: list[str]) -> list[FactRecord]:
+        return await self.list_facts_referencing_chunks(chunk_ids, active_only=True)
+
+    async def list_facts_referencing_chunks(
+        self, chunk_ids: list[str], *, active_only: bool = False
+    ) -> list[FactRecord]:
         if not chunk_ids:
             return []
+        cond = "valid_to IS NULL" if active_only else "is_masked = FALSE"
         rows = await self._conn.fetch(
-            """
+            f"""
             SELECT * FROM kb_canonical_facts
-            WHERE source_chunk_ids && $1::text[] AND valid_to IS NULL
+            WHERE source_chunk_ids && $1::text[] AND {cond}
             FOR UPDATE
             """,
             chunk_ids,
@@ -644,7 +650,10 @@ class PostgresTxSession:
         return _row_to_doc(r) if r else None
 
     async def find_document_by_policy_entity_id(self, entity_id: str) -> DocumentRecord | None:
-        try:
+        if not entity_id.startswith(("ent_doc_", "ent_cls_")):
+            return None
+
+        async def _query() -> DocumentRecord | None:
             if entity_id.startswith("ent_doc_"):
                 r = await self._conn.fetchrow(
                     """
@@ -655,20 +664,25 @@ class PostgresTxSession:
                     entity_id,
                 )
                 return _row_to_doc(r) if r else None
-            if entity_id.startswith("ent_cls_"):
-                r = await self._conn.fetchrow(
-                    """
-                    SELECT d.* FROM kb_chunks c
-                    JOIN kb_documents d ON d.doc_id = c.doc_id
-                    WHERE ('ent_cls_' || substr(encode(sha256(convert_to('Clause|' || c.doc_id || '|' || c.section_path, 'UTF8')), 'hex'), 1, 32)) = $1
-                    LIMIT 1
-                    """,
-                    entity_id,
-                )
-                return _row_to_doc(r) if r else None
+            r = await self._conn.fetchrow(
+                """
+                SELECT d.* FROM kb_chunks c
+                JOIN kb_documents d ON d.doc_id = c.doc_id
+                WHERE ('ent_cls_' || substr(encode(sha256(convert_to('Clause|' || c.doc_id || '|' || c.section_path, 'UTF8')), 'hex'), 1, 32)) = $1
+                LIMIT 1
+                """,
+                entity_id,
+            )
+            return _row_to_doc(r) if r else None
+
+        tx_factory = getattr(self._conn, "transaction", None)
+        try:
+            if callable(tx_factory):
+                async with tx_factory():
+                    return await _query()
+            return await _query()
         except Exception:
             return None
-        return None
 
     async def find_documents_by_no_or_title(self, token: str) -> list[DocumentRecord]:
         rows = await self._conn.fetch(

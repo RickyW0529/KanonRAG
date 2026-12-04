@@ -11,6 +11,7 @@ from typing import Any
 
 from kanonrag.core.codecs.ids import (
     compute_bucket_id,
+    extract_policy_doc_ids,
     jcs_canonicalize,
     make_entity_id,
     make_fact_id,
@@ -192,18 +193,10 @@ async def resolve_policy_backing_doc_in_tx(
         return None, None
 
     get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
-    cand_dids: list[str] = []
+    cand_dids: list[str] = extract_policy_doc_ids(ent.normalized_aliases)
     cand_cids: list[str] = []
     for al in ent.normalized_aliases:
-        if al.startswith("DOC_ID:"):
-            did = al.split(":", 1)[1]
-            if did and did not in cand_dids:
-                cand_dids.append(did)
-        elif al.startswith("CLAUSE:"):
-            parts = al.split(":", 2)
-            if len(parts) >= 2 and parts[1] and parts[1] not in cand_dids:
-                cand_dids.append(parts[1])
-        elif al.startswith("CHUNK_ID:"):
+        if al.startswith("CHUNK_ID:"):
             cid = al.split(":", 1)[1]
             if cid and cid not in cand_cids:
                 cand_cids.append(cid)
@@ -257,6 +250,11 @@ async def resolve_policy_backing_doc_in_tx(
 
     if not found_docs:
         return None, None
+
+    for d in found_docs:
+        doc_tag = f"DOC_ID:{d.doc_id}"
+        if doc_tag not in ent.normalized_aliases:
+            ent.normalized_aliases.append(doc_tag)
 
     vis: tuple[str, list[str], list[str]] = (
         found_docs[0].visibility_tier,

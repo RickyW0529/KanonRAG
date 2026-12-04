@@ -5,11 +5,12 @@ from __future__ import annotations
 import copy
 import time
 import unicodedata
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
 from kanonrag.core.codecs.crypto import compute_cert_no_hmac, encrypt_cert_no, mask_cert_no
-from kanonrag.core.codecs.ids import compute_bucket_id, make_entity_id
+from kanonrag.core.codecs.ids import compute_bucket_id, extract_policy_doc_ids, make_entity_id
 from kanonrag.core.domain.enums import (
     CdcEventType,
     DocCategory,
@@ -40,7 +41,6 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     build_fact_cdc_envelope,
     cap_visibility_by_policy_endpoints,
     emit_entity_cdc_with_backing_doc_in_tx,
-    intersect_document_visibility,
     intervals_overlap,
     resolve_policy_backing_doc_in_tx,
     resolve_tx_merge_chain,
@@ -56,13 +56,17 @@ async def _recompute_and_cap_fact_visibility_in_tx(
     cmap = await tx.get_chunks_by_ids(f.source_chunk_ids) if f.source_chunk_ids else {}
     active_chks = [c for c in cmap.values() if c.is_active]
     has_st = f.has_structured_support or f.source_channel == "STRUCTURED_SYNC"
+    if f.valid_to is not None and not active_chks and not has_st and cmap:
+        eff_chks = [replace(c, is_active=True) for c in cmap.values()]
+    else:
+        eff_chks = active_chks
     eb_tier, eb_orgs, eb_roles = _resolve_existing_base_triplet(f)
     eff_t, eff_o, eff_r = aggregate_fact_visibility(
         source_channel="STRUCTURED_SYNC" if has_st else f.source_channel,
         base_tier=eb_tier if has_st else None,
         base_orgs=eb_orgs if has_st else [],
         base_roles=eb_roles if has_st else [],
-        active_chunks=active_chks,
+        active_chunks=eff_chks,
         fallback=(
             f.effective_visibility_tier,
             list(f.owner_org_codes),
@@ -255,7 +259,6 @@ async def execute_supersede_in_tx(
                 tx, op_counter, ent_locked, []
             )
 
-        sup_tier, sup_orgs, sup_roles = intersect_document_visibility(new_doc, old_doc)
         await apply_bitemporal_facts_in_tx(
             tx,
             op_counter,
@@ -268,9 +271,9 @@ async def execute_supersede_in_tx(
                     authority_rank=80,
                     valid_from=effective_end_date,
                     valid_to=None,
-                    base_visibility_tier=sup_tier,
-                    base_owner_org_codes=sup_orgs,
-                    base_acl_roles=sup_roles,
+                    base_visibility_tier=VisibilityTier.PUBLIC_FULL.value,
+                    base_owner_org_codes=[],
+                    base_acl_roles=[],
                 )
             ],
             locked_ents,
@@ -637,12 +640,10 @@ async def execute_entity_merge_or_split_in_tx(
             await tx.emit_cdc_event(env_mig)
             rewritten_fact_cnt += 1
 
-        # If target is a PolicyDoc/Clause that absorbed DOC_ID/CLAUSE aliases from source,
-        # re-cap pre-existing unmasked facts on target against the merged policy backing docs.
+        # If target is a PolicyDoc/Clause, re-cap pre-existing unmasked facts on target
+        # against the merged policy backing docs.
         s_fact_ids = {sf.fact_id for sf in s_facts}
-        if tgt.entity_type in ("PolicyDoc", "Clause") and any(
-            a.startswith(("DOC_ID:", "CLAUSE:")) for a in cand_names
-        ):
+        if tgt.entity_type in ("PolicyDoc", "Clause"):
             for ft in t_facts:
                 if ft.fact_id in s_fact_ids:
                     continue
@@ -769,6 +770,14 @@ async def execute_entity_merge_or_split_in_tx(
                 involved_facts[fid] = f
                 extra_eids.add(f.subj_entity_id)
                 extra_eids.add(f.obj_entity_id)
+        tgt_pre_facts = (
+            await tx.list_facts_for_entity(t_ent.entity_id)
+            if t_ent.entity_type in ("PolicyDoc", "Clause")
+            else []
+        )
+        for tf in tgt_pre_facts:
+            extra_eids.add(tf.subj_entity_id)
+            extra_eids.add(tf.obj_entity_id)
 
         locked = await tx.lock_entities_ascending(list(extra_eids))
         src = locked[s_ent.entity_id]
@@ -843,11 +852,13 @@ async def execute_entity_merge_or_split_in_tx(
             await tx.emit_cdc_event(env_f)
             reverted_cnt += 1
 
+        handled_split_fids: set[str] = set()
         for tok in tgt_cap_tokens:
             _, fid = tok.split(":", 1)
             f = involved_facts.get(fid)
             if f is None or f.is_masked:
                 continue
+            handled_split_fids.add(f.fact_id)
             await _recompute_and_cap_fact_visibility_in_tx(tx, f, locked)
             env_f = build_fact_cdc_envelope(
                 tx,
@@ -859,6 +870,30 @@ async def execute_entity_merge_or_split_in_tx(
             await tx.upsert_fact(f)
             await tx.emit_cdc_event(env_f)
             reverted_cnt += 1
+
+        if tgt.entity_type in ("PolicyDoc", "Clause"):
+            ep_fids = {tok.split(":", 1)[1] for tok in endpoint_tokens}
+            for tf in await tx.list_facts_for_entity(tgt.entity_id):
+                if tf.is_masked or tf.fact_id in handled_split_fids or tf.fact_id in ep_fids:
+                    continue
+                prev_tr = (
+                    tf.effective_visibility_tier,
+                    list(tf.owner_org_codes),
+                    list(tf.effective_acl_roles),
+                )
+                new_tr = await _recompute_and_cap_fact_visibility_in_tx(tx, tf, locked)
+                if new_tr != prev_tr:
+                    env_tf = build_fact_cdc_envelope(
+                        tx,
+                        op_counter,
+                        tf,
+                        locked[tf.subj_entity_id].canonical_name,
+                        locked[tf.obj_entity_id].canonical_name,
+                        scalar_only_change=False,
+                    )
+                    await tx.upsert_fact(tf)
+                    await tx.emit_cdc_event(env_tf)
+                    reverted_cnt += 1
 
         # Phase B: Unmask SELF_MASKED and TARGET_MASKED facts if no exclusivity overlap exists
         for tok in mask_tokens:
@@ -948,11 +983,7 @@ async def _is_policy_entity_allowed_for_doc(
 ) -> bool:
     eff_org = src_doc.org_code if src_doc is not None else caller_org
     get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
-    doc_ids = [
-        al.split(":", 1)[1]
-        for al in ent.normalized_aliases
-        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
-    ]
+    doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
     found_docs: list[DocumentRecord] = []
     for ref_doc_id in doc_ids:
         ref_doc = await get_doc_fn(ref_doc_id)
@@ -1037,27 +1068,66 @@ async def _prepare_review_endpoint_in_tx(
     tx_now: datetime,
 ) -> tuple[str, EntityRecord | None]:
     """Resolve or prepare a new endpoint entity in memory (persisted in ascending order before lock)."""
+    eff_org = src_doc.org_code if src_doc is not None else caller_org
     if explicit_id:
         resolved = await resolve_tx_merge_chain(tx, explicit_id)
+        existing_exp = await tx.get_entity(resolved)
+        if existing_exp is None:
+            raise KanonError(
+                code=ErrorCode.RESOURCE_NOT_FOUND,
+                message=f"Referenced endpoint entity {explicit_id!r} not found",
+            )
+        if existing_exp.entity_type in (
+            EntityType.POLICY_DOC.value,
+            EntityType.CLAUSE.value,
+        ) and not await _is_policy_entity_allowed_for_doc(
+            tx, existing_exp, src_doc, caller_org=eff_org
+        ):
+            raise KanonError(
+                code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                message="Cross-org non-public PolicyDoc/Clause reference forbidden in review",
+            )
         return resolved, None
 
-    eff_org = src_doc.org_code if src_doc is not None else caller_org
     etype = raw_type or EntityType.COMPANY.value
+    if etype not in (
+        EntityType.COMPANY.value,
+        EntityType.PERSON.value,
+        EntityType.POLICY_DOC.value,
+        EntityType.CLAUSE.value,
+    ):
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message=f"Unsupported entity_type in review candidate: {etype!r}",
+        )
     norm_name = _normalize_review_name(raw_name or "未知实体")
     if raw_cert:
-        hmac_hex = compute_cert_no_hmac(raw_cert, cert_hmac_key)
+        if etype in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+            raise KanonError(
+                code=ErrorCode.INVALID_ARGUMENT,
+                message=f"{etype} endpoint cannot carry cert_no",
+            )
+        try:
+            hmac_hex = compute_cert_no_hmac(raw_cert, cert_hmac_key)
+            cipher_blob = encrypt_cert_no(raw_cert, cert_aes_key, kms_key_version)
+            masked_str = mask_cert_no(raw_cert)
+            eid = make_entity_id(etype, cert_no_hmac=hmac_hex)
+        except ValueError as exc:
+            raise KanonError(
+                code=ErrorCode.INVALID_ARGUMENT,
+                message=f"Invalid certificate number in review candidate: {exc}",
+            ) from exc
         found = await tx.find_entity_by_cert_hmac(etype, hmac_hex)
         if found is not None:
             return await resolve_tx_merge_chain(tx, found.entity_id), None
-        eid = make_entity_id(etype, cert_no_hmac=hmac_hex)
         ent = EntityRecord(
             entity_id=eid,
             entity_type=etype,
             canonical_name=norm_name,
             normalized_aliases=[],
             cert_no_hmac=hmac_hex,
-            cert_no_cipher=encrypt_cert_no(raw_cert, cert_aes_key, kms_key_version),
-            cert_no_masked=mask_cert_no(raw_cert),
+            cert_no_cipher=cipher_blob,
+            cert_no_masked=masked_str,
             risk_status="正常",
             entity_status=EntityStatus.VERIFIED.value,
             merged_into_id=None,
@@ -1112,13 +1182,20 @@ async def _prepare_review_endpoint_in_tx(
         if len(allowed_matches) == 1:
             return allowed_matches[0].entity_id, None
         ext_doc_key = f"ext_{eff_org}_{norm_name}" if eff_org else f"ext_{norm_name}"
-        eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
+        if etype == EntityType.CLAUSE.value:
+            eid = make_entity_id(
+                EntityType.CLAUSE.value, doc_id=ext_doc_key, section_path=norm_name
+            )
+            ext_etype = EntityType.CLAUSE.value
+        else:
+            eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
+            ext_etype = EntityType.POLICY_DOC.value
         existing_ext = await tx.get_entity(eid)
         if existing_ext is not None:
             return await resolve_tx_merge_chain(tx, existing_ext.entity_id), None
         ent = EntityRecord(
             entity_id=eid,
-            entity_type=EntityType.POLICY_DOC.value,
+            entity_type=ext_etype,
             canonical_name=norm_name,
             normalized_aliases=[f"DOC_ID:{ext_doc_key}"],
             cert_no_hmac=None,
@@ -1190,17 +1267,32 @@ async def execute_review_decision_in_tx(
 
     cand = copy.deepcopy(item.candidate_json)
     if modified_candidate:
+        clean_mod = {
+            k: copy.deepcopy(v)
+            for k, v in modified_candidate.items()
+            if k not in ("effective_visibility_tier", "owner_org_codes", "effective_acl_roles")
+        }
         if (
-            any(k in modified_candidate for k in ("subj_name", "subj_type", "subj_cert_no"))
-            and "subj_entity_id" not in modified_candidate
+            any(k in clean_mod for k in ("subj_name", "subj_type", "subj_cert_no"))
+            and "subj_entity_id" not in clean_mod
         ):
-            cand.pop("subj_entity_id", None)
+            orig_sid = cand.pop("subj_entity_id", None)
+            if isinstance(orig_sid, str) and orig_sid:
+                orig_sent = await tx.get_entity(await resolve_tx_merge_chain(tx, orig_sid))
+                if orig_sent is not None:
+                    cand.setdefault("subj_type", orig_sent.entity_type)
+                    cand.setdefault("subj_name", orig_sent.canonical_name)
         if (
-            any(k in modified_candidate for k in ("obj_name", "obj_type", "obj_cert_no"))
-            and "obj_entity_id" not in modified_candidate
+            any(k in clean_mod for k in ("obj_name", "obj_type", "obj_cert_no"))
+            and "obj_entity_id" not in clean_mod
         ):
-            cand.pop("obj_entity_id", None)
-        cand.update(copy.deepcopy(modified_candidate))
+            orig_oid = cand.pop("obj_entity_id", None)
+            if isinstance(orig_oid, str) and orig_oid:
+                orig_oent = await tx.get_entity(await resolve_tx_merge_chain(tx, orig_oid))
+                if orig_oent is not None:
+                    cand.setdefault("obj_type", orig_oent.entity_type)
+                    cand.setdefault("obj_name", orig_oent.canonical_name)
+        cand.update(clean_mod)
 
     doc = await tx.get_document(item.doc_id) if item.doc_id else None
     doc_vis = (doc.visibility_tier, [doc.org_code], list(doc.acl_roles)) if doc else None
@@ -1311,7 +1403,24 @@ async def execute_review_decision_in_tx(
     obj_created = obj_new is not None
 
     default_rank = 80 if (doc is None or doc.doc_category == DocCategory.POLICY.value) else 50
-    rank = int(cand.get("authority_rank", default_rank))
+    try:
+        rank = int(cand.get("authority_rank", default_rank))
+    except (TypeError, ValueError) as exc:
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message=f"Invalid authority_rank in review candidate: {cand.get('authority_rank')!r}",
+        ) from exc
+    if not (1 <= rank <= 100):
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message=f"authority_rank must be between 1 and 100; got {rank}",
+        )
+    raw_props = cand.get("rel_props")
+    if raw_props is not None and not isinstance(raw_props, dict):
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message="rel_props in review candidate must be a JSON object",
+        )
     fallback_date = doc.publish_date if doc is not None else tx_now.date()
     if modified_candidate and "valid_from" in modified_candidate and modified_candidate["valid_from"]:
         try:

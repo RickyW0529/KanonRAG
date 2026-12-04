@@ -193,6 +193,29 @@ class PostgresPartitionManager:
                                     continue
                             if consumed_scn is None or int(part_max_scn) > int(consumed_scn):
                                 continue
+                            if max_consumed_scn is None and int(part_max_scn) == int(consumed_scn):
+                                try:
+                                    part_max_seq = await conn.fetchval(
+                                        f"SELECT MAX(tx_op_seq) FROM {pname} WHERE commit_scn = $1;",
+                                        int(part_max_scn),
+                                    )
+                                    cursor_seq = await conn.fetchval(
+                                        "SELECT MAX(last_seq) FROM kb_outbox_consumer_cursor WHERE last_scn = $1;",
+                                        int(consumed_scn),
+                                    )
+                                except Exception:
+                                    logger.warning(
+                                        "Skipping drop of outbox partition %s: failed to verify intra-SCN cursor seq",
+                                        pname,
+                                        exc_info=True,
+                                    )
+                                    continue
+                                if (
+                                    part_max_seq is None
+                                    or cursor_seq is None
+                                    or int(part_max_seq) > int(cursor_seq)
+                                ):
+                                    continue
                     await conn.execute(
                         f"ALTER TABLE {tbl} DETACH PARTITION {pname} CONCURRENTLY;"
                     )

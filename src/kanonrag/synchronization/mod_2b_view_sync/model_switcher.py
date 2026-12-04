@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from kanonrag.adapters.model_spi.client import ModelSPIClient
+from kanonrag.core.codecs.ids import extract_policy_doc_ids
 from kanonrag.core.codecs.lsn import ZERO_LSN_HEX
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import EntityType, ModelSwitchStage
@@ -101,10 +102,9 @@ class VectorModelSwitcher:
         else:
             docs_map = await self._relational.get_documents_map(
                 [
-                    a.removeprefix("DOC_ID:")
+                    did
                     for e in entities
-                    for a in e.normalized_aliases
-                    if a.startswith("DOC_ID:")
+                    for did in extract_policy_doc_ids(e.normalized_aliases)
                 ],
                 use_primary=True,
             )
@@ -135,12 +135,11 @@ class VectorModelSwitcher:
         for e in entities:
             doc_vis: tuple[str, list[str], list[str]] | None = None
             masked_title: str | None = None
-            e_docs: list[DocumentRecord] = []
-            for a in e.normalized_aliases:
-                if a.startswith("DOC_ID:"):
-                    d = docs_map.get(a.removeprefix("DOC_ID:"))
-                    if d is not None:
-                        e_docs.append(d)
+            e_docs: list[DocumentRecord] = [
+                docs_map[did]
+                for did in extract_policy_doc_ids(e.normalized_aliases)
+                if did in docs_map
+            ]
             if e_docs:
                 doc_vis = (e_docs[0].visibility_tier, [e_docs[0].org_code], list(e_docs[0].acl_roles))
                 for d in e_docs[1:]:
@@ -213,11 +212,10 @@ class VectorModelSwitcher:
         else:
             pol_dids = sorted(
                 {
-                    a.removeprefix("DOC_ID:")
+                    did
                     for e in ent_map.values()
                     if e.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
-                    for a in e.normalized_aliases
-                    if a.startswith("DOC_ID:") and a.removeprefix("DOC_ID:")
+                    for did in extract_policy_doc_ids(e.normalized_aliases)
                 }
             )
             docs_map = (

@@ -117,6 +117,26 @@ def make_chunk_id(
     return "chk_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:36]
 
 
+def extract_policy_doc_ids(aliases: list[str] | tuple[str, ...] | set[str]) -> list[str]:
+    """Extract unique backing `doc_id` tokens from `DOC_ID:<did>` and `CLAUSE:<did>:...` aliases."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for al in aliases:
+        if not isinstance(al, str):
+            continue
+        did = ""
+        if al.startswith("DOC_ID:"):
+            did = al.split(":", 1)[1]
+        elif al.startswith("CLAUSE:"):
+            parts = al.split(":", 2)
+            if len(parts) >= 2:
+                did = parts[1]
+        if did and did not in seen:
+            seen.add(did)
+            out.append(did)
+    return out
+
+
 def make_community_id(
     doc_category: str,
     community_level: int,

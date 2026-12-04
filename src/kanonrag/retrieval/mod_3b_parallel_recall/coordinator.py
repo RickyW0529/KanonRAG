@@ -6,7 +6,7 @@ import asyncio
 
 from kanonrag.adapters.model_spi.client import ModelSPIClient
 from kanonrag.core.config.settings import KanonSettings
-from kanonrag.core.domain.enums import DegradedOperator
+from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES, DegradedOperator
 from kanonrag.core.domain.errors import ErrorCode, KanonError
 from kanonrag.core.domain.models import QueryPlan, RawRecallBundle, ReadRequestContext
 from kanonrag.retrieval.mod_3b_parallel_recall.channel_a_graph import ChannelAGraphRecall
@@ -52,6 +52,17 @@ class Mod3BParallelRecallCoordinator:
                 ctx.mark_degraded(DegradedOperator.EMBEDDING_RECALL_SKIPPED.value)
                 return None
 
+        async def _expand_with_custom_rels(hints: list[str] | None) -> list[str] | None:
+            if not hints:
+                return None
+            list_all_fn = getattr(self.channel_a._relational, "list_all_ontology_rel_types", None)
+            extra_custom = (
+                [r for r in await list_all_fn() if r not in ALL_ACTIVE_REL_TYPES]
+                if callable(list_all_fn)
+                else []
+            )
+            return list(dict.fromkeys([*hints, *extra_custom]))
+
         async def _run_a() -> None:
             await self.channel_a.locate_seeds_symbolic(plan, bundle)
             q_vec = await _await_embed()
@@ -63,7 +74,7 @@ class Mod3BParallelRecallCoordinator:
                     seed_ids=seeds,
                     as_of_valid_date=plan.as_of_valid_date,
                     as_of_ingested_at=plan.as_of_ingested_at,
-                    rel_types=plan.rel_type_hints or None,
+                    rel_types=await _expand_with_custom_rels(plan.rel_type_hints),
                     hops=2,
                     predicate=plan.security_predicate,
                     bundle=bundle,
@@ -86,7 +97,7 @@ class Mod3BParallelRecallCoordinator:
                                 seed_ids=seeds,
                                 as_of_valid_date=sq.as_of_valid_date,
                                 as_of_ingested_at=None,
-                                rel_types=sq.rel_filter or None,
+                                rel_types=await _expand_with_custom_rels(sq.rel_filter),
                                 hops=1,
                                 predicate=plan.security_predicate,
                                 bundle=bundle,
