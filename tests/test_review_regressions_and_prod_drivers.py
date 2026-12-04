@@ -20,6 +20,7 @@ from kanonrag.adapters.doc_parser.layout_merger import (
     merge_cross_page_tables,
 )
 from kanonrag.app import KanonRuntime, create_app
+from kanonrag.core.codecs.crypto import sign_governance_override_token
 from kanonrag.core.codecs.ids import compute_bucket_id, jcs_canonicalize
 from kanonrag.core.codecs.lsn import decode_lsn_hex, encode_lsn_hex
 from kanonrag.core.config.settings import KanonSettings
@@ -1530,6 +1531,7 @@ async def test_submit_document_metadata_update_and_supersede_single_post_lock_sc
         "content_uri": "mem://meta1",
         "content_sha256": doc_sha,
     }
+    upd_req_sha = hashlib.sha256(json.dumps(upd_payload, sort_keys=True).encode()).hexdigest()
     ctx_upd = WriteRequestContext(
         trace_id="trc_meta_upd",
         endpoint="/v1/ingestion/documents",
@@ -1537,9 +1539,14 @@ async def test_submit_document_metadata_update_and_supersede_single_post_lock_sc
         org_code="ORG_SEC",
         access_roles=["ROLE_SEC"],
         idempotency_key="idem-meta-upd-1",
-        request_sha256=hashlib.sha256(json.dumps(upd_payload, sort_keys=True).encode()).hexdigest(),
+        request_sha256=upd_req_sha,
         recv_epoch_ms=1000,
         deadline_epoch_ms=9999999999999,
+        governance_override_token=sign_governance_override_token(
+            batch_source="DOC_GOV_OVERRIDE",
+            secret="prod-custom-gov-secret-v2",
+            request_sha256=upd_req_sha,
+        ),
     )
     code, resp = await mod_1a.submit_document(ctx_upd, upd_payload)
     assert code == 200

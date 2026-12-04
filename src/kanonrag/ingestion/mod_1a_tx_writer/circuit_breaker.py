@@ -78,6 +78,31 @@ class SlidingWindowCircuitBreaker:
         self._local_consumed_tokens[digest] = ("committed", "", exp_bound)
         return True
 
+    async def try_reserve_override_token(
+        self,
+        override_token: str | None,
+        *,
+        batch_source: str,
+        request_sha256: str,
+        idempotency_key: str = "",
+        now: datetime | None = None,
+    ) -> bool:
+        """Verify and reserve a single-use administrative `gov2` override token."""
+        if not override_token:
+            return False
+        now_sec = int(now.timestamp()) if now is not None else int(time.time())
+        if not verify_governance_override_token(
+            override_token,
+            batch_source=batch_source,
+            secret=self._settings.governance_override_secret,
+            request_sha256=request_sha256,
+            now_sec=now_sec,
+        ):
+            return False
+        return await self._try_reserve_or_consume_token(
+            override_token, now_sec, idempotency_key
+        )
+
     async def finalize_override_token(
         self,
         override_token: str | None,

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 
-from kanonrag.core.codecs.ids import extract_policy_doc_ids
+from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_policy_doc_ids,
+    has_unindexed_policy_lineage,
+)
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES, EntityStatus, EntityType
 from kanonrag.core.domain.models import (
@@ -39,16 +43,14 @@ class ChannelAGraphRecall:
         if ent.entity_status == EntityStatus.MERGED.value:
             return False
         if ent.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
-            doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
-            if doc_ids:
-                dmap = await self._relational.get_documents_map(doc_ids)
-                if dmap:
-                    return all(
-                        predicate.allow_graph_or_fact(
-                            d.visibility_tier, [d.org_code], d.acl_roles
-                        )
-                        for d in dmap.values()
-                    )
+            safe_pol = await self.sanitize_entity_for_caller(ent, predicate)
+            if safe_pol is None:
+                return False
+            if ent.entity_status == EntityStatus.PROVISIONAL.value:
+                return await self._relational.has_visible_fact_for_entity(
+                    ent.entity_id, predicate
+                )
+            return True
         if ent.entity_status == EntityStatus.PROVISIONAL.value:
             return await self._relational.has_visible_fact_for_entity(ent.entity_id, predicate)
         return True
@@ -60,20 +62,22 @@ class ChannelAGraphRecall:
         *,
         disallow_secret_probe: bool = False,
     ) -> EntityRecord | None:
+        if ent.entity_status == EntityStatus.MERGED.value:
+            return None
         if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
             return ent
         doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
-        if not doc_ids:
-            return ent
-        dmap = await self._relational.get_documents_map(doc_ids)
-        if not dmap:
-            return ent
-        if disallow_secret_probe and not all(
-            predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles)
-            for d in dmap.values()
-        ):
-            return None
-        return sanitize_policy_entity_for_caller(ent, dmap, predicate)
+        dmap = await self._relational.get_documents_map(doc_ids) if doc_ids else {}
+        rel_facts: list[FactRecord] | None = None
+        if has_unindexed_policy_lineage(ent.entity_type, ent.normalized_aliases, dmap):
+            rel_facts = await self._relational.list_facts_for_entities_ro([ent.entity_id])
+        return sanitize_policy_entity_for_caller(
+            ent,
+            dmap,
+            predicate,
+            related_facts=rel_facts,
+            disallow_secret_probe=disallow_secret_probe,
+        )
 
     async def locate_seeds_symbolic(self, plan: QueryPlan, bundle: RawRecallBundle) -> None:
         # Sub-channel A1: Exact cert_no_hmac, explicit seed_entity_ids, and lexical trigram search
@@ -104,6 +108,8 @@ class ChannelAGraphRecall:
 
         for mention in plan.extracted_entity_mentions:
             m_name = mention.get("name") or ""
+            if not m_name or m_name.upper().startswith(INTERNAL_ENTITY_ALIAS_PREFIXES):
+                continue
             m_type = mention.get("type_hint")
             hits = await self._relational.search_entities_lexical(
                 m_name, entity_type=m_type, limit=10
@@ -114,19 +120,27 @@ class ChannelAGraphRecall:
                 safe_ent = await self.sanitize_entity_for_caller(ent, plan.security_predicate)
                 if safe_ent is None:
                     continue
-                # Unauthorized CROSS_ORG_CLUE PolicyDoc/Clause: reject matches induced by secret raw doc_title
+                public_safe_aliases = [
+                    al
+                    for al in safe_ent.normalized_aliases
+                    if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                ]
+                # Reject matches induced only by internal aliases or masked secret raw doc_title
                 if (
-                    safe_ent.canonical_name != ent.canonical_name
-                    and m_name not in safe_ent.canonical_name
-                    and not any(
-                        m_name in al
-                        for al in safe_ent.normalized_aliases
-                        if not al.startswith(("DOC_ID:", "CHUNK_ID:"))
+                    m_name not in safe_ent.canonical_name
+                    and not any(m_name in al for al in public_safe_aliases)
+                    and (
+                        safe_ent.canonical_name != ent.canonical_name
+                        or any(
+                            m_name in al
+                            for al in safe_ent.normalized_aliases
+                            if al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                        )
                     )
                 ):
                     continue
                 is_exact = (safe_ent.canonical_name == m_name) or (
-                    m_name in safe_ent.normalized_aliases
+                    m_name in public_safe_aliases
                 )
                 src = "EXACT" if is_exact else "TRGM"
                 prev = bundle.seed_candidates.get(safe_ent.entity_id)

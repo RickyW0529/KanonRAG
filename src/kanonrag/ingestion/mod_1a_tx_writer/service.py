@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from kanonrag.core.codecs.crypto import compute_cert_no_hmac, encrypt_cert_no, mask_cert_no
-from kanonrag.core.codecs.ids import make_entity_id, make_fact_id
+from kanonrag.core.codecs.ids import extract_policy_doc_ids, make_entity_id, make_fact_id, uuid7_hex
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import (
     CdcEventType,
@@ -39,12 +39,15 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     build_fact_cdc_envelope,
     cap_visibility_by_policy_endpoints,
     emit_entity_cdc_with_backing_doc_in_tx,
+    intersect_visibility_triplets,
     intervals_overlap,
+    is_policy_entity_fact_dependent_in_tx,
     resolve_policy_backing_doc_in_tx,
     resolve_tx_merge_chain,
 )
 from kanonrag.ingestion.mod_1a_tx_writer.circuit_breaker import SlidingWindowCircuitBreaker
 from kanonrag.ingestion.mod_1a_tx_writer.governance import (
+    _is_policy_entity_allowed_for_doc,
     _recompute_and_cap_fact_visibility_in_tx,
     build_chunk_cdc_envelope,
     execute_entity_merge_or_split_in_tx,
@@ -99,27 +102,102 @@ class Mod1ATransactionService:
         publish_date = date.fromisoformat(payload["publish_date"])
         prov = payload["provenance_type"]
         doc_id = payload["doc_id"]
+        doc_override_src = "DOC_GOV_OVERRIDE"
+        used_doc_override = False
+        if payload["org_code"] != ctx.org_code:
+            if await self._breaker.try_reserve_override_token(
+                ctx.governance_override_token,
+                batch_source=doc_override_src,
+                request_sha256=ctx.request_sha256,
+                idempotency_key=ctx.idempotency_key,
+            ):
+                used_doc_override = True
+            else:
+                raise KanonError(
+                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                    message=f"Caller org_code {ctx.org_code!r} cannot submit document on behalf of {payload['org_code']!r}",
+                    trace_id=ctx.trace_id,
+                )
 
         enqueue_parse_task: dict[str, Any] | None = None
 
         async def _tx_body(idem_date: date) -> tuple[int, dict[str, Any]]:
-            nonlocal enqueue_parse_task
+            nonlocal enqueue_parse_task, used_doc_override
             tx_now = datetime.now(UTC)
             op_counter = TxOpCounter()
 
             async with self._relational.transaction() as tx:
                 list_chunk_facts_fn = getattr(tx, "list_facts_referencing_chunks", None)
+                existing = await tx.get_document(doc_id)
+                if existing is not None and existing.org_code != ctx.org_code:
+                    if used_doc_override or await self._breaker.try_reserve_override_token(
+                        ctx.governance_override_token,
+                        batch_source=doc_override_src,
+                        request_sha256=ctx.request_sha256,
+                        idempotency_key=ctx.idempotency_key,
+                    ):
+                        used_doc_override = True
+                    else:
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message=f"Caller org_code {ctx.org_code!r} cannot overwrite document {doc_id!r} owned by {existing.org_code!r}",
+                            trace_id=ctx.trace_id,
+                        )
                 if prov == ProvenanceType.AI_DERIVED_SUMMARY.value:
+                    b_tier = payload["visibility_tier"]
+                    b_org = payload["org_code"]
+                    b_roles = list(payload.get("acl_roles") or [])
+                    b_title = payload["doc_title"]
+                    b_masked_title = payload["masked_doc_title"]
+                    b_doc_no = payload.get("doc_no")
+                    if existing is not None:
+                        eff_bt, eff_borgs, eff_broles = intersect_visibility_triplets(
+                            (b_tier, [b_org], b_roles),
+                            (
+                                existing.visibility_tier,
+                                [existing.org_code],
+                                list(existing.acl_roles),
+                            ),
+                        )
+                        b_tier = eff_bt
+                        b_org = eff_borgs[0] if eff_borgs else existing.org_code
+                        b_roles = eff_broles
+                        b_title = existing.doc_title
+                        b_doc_no = (
+                            existing.doc_no
+                            if existing.doc_no is not None
+                            else payload.get("doc_no")
+                        )
+                        if existing.visibility_tier == VisibilityTier.CROSS_ORG_CLUE.value:
+                            b_masked_title = existing.masked_doc_title
+                        elif (
+                            payload["visibility_tier"] == VisibilityTier.CROSS_ORG_CLUE.value
+                            and b_masked_title.strip().lower() != existing.doc_title.strip().lower()
+                            and not (existing.doc_no and existing.doc_no in b_masked_title)
+                        ):
+                            b_masked_title = payload["masked_doc_title"]
+                        elif (
+                            existing.masked_doc_title
+                            and existing.masked_doc_title.strip().lower()
+                            != existing.doc_title.strip().lower()
+                            and not (
+                                existing.doc_no and existing.doc_no in existing.masked_doc_title
+                            )
+                        ):
+                            b_masked_title = existing.masked_doc_title
+                        else:
+                            b_masked_title = f"内部制度-{b_org}"
+
                     blocked_doc = DocumentRecord(
                         doc_id=doc_id,
-                        doc_title=payload["doc_title"],
-                        masked_doc_title=payload["masked_doc_title"],
-                        doc_no=payload.get("doc_no"),
+                        doc_title=b_title,
+                        masked_doc_title=b_masked_title,
+                        doc_no=b_doc_no,
                         doc_category=payload["doc_category"],
                         provenance_type=prov,
-                        visibility_tier=payload["visibility_tier"],
-                        org_code=payload["org_code"],
-                        acl_roles=list(payload.get("acl_roles") or []),
+                        visibility_tier=b_tier,
+                        org_code=b_org,
+                        acl_roles=b_roles,
                         ocr_confidence=0.00,
                         ingest_status=IngestStatus.BLOCKED.value,
                         publish_date=publish_date,
@@ -226,14 +304,22 @@ class Mod1ATransactionService:
                         if ent_l.entity_status == EntityStatus.MERGED.value:
                             continue
                         if eid in b_owned_eids:
-                            await emit_entity_cdc_with_backing_doc_in_tx(
-                                tx, op_counter, ent_l, [], scalar_only_change=False
-                            )
-                        elif ent_l.entity_status == EntityStatus.PROVISIONAL.value:
                             efacts = await tx.list_facts_for_entity(eid)
                             await emit_entity_cdc_with_backing_doc_in_tx(
                                 tx, op_counter, ent_l, efacts, scalar_only_change=False
                             )
+                        else:
+                            is_unindexed_policy = await is_policy_entity_fact_dependent_in_tx(
+                                tx, ent_l
+                            )
+                            if (
+                                ent_l.entity_status == EntityStatus.PROVISIONAL.value
+                                or is_unindexed_policy
+                            ):
+                                efacts = await tx.list_facts_for_entity(eid)
+                                await emit_entity_cdc_with_backing_doc_in_tx(
+                                    tx, op_counter, ent_l, efacts, scalar_only_change=False
+                                )
 
                     _, _, _, commit_lsn = tx.allocate_lsn(max(1, op_counter.seq))
                     resp = {
@@ -245,7 +331,6 @@ class Mod1ATransactionService:
                     await tx.mark_idempotency_completed(idem_date, ctx.idempotency_key, 200, resp)
                     return 200, resp
 
-                existing = await tx.get_document(doc_id)
                 # Metadata-only update on already INDEXED document with identical SHA-256 (SPEC-003 §2.2)
                 if (
                     existing is not None
@@ -253,6 +338,7 @@ class Mod1ATransactionService:
                     and existing.ingest_status == IngestStatus.INDEXED.value
                 ):
                     old_doc_title = existing.doc_title
+                    old_doc_no = existing.doc_no
                     title_or_no_changed = (
                         existing.doc_title != payload["doc_title"]
                         or (existing.doc_no or None) != (payload.get("doc_no") or None)
@@ -339,8 +425,16 @@ class Mod1ATransactionService:
                         if d_ent.canonical_name != existing.doc_title:
                             renamed_doc_eids.add(doc_ent_id)
                         d_ent.canonical_name = existing.doc_title
+                        stale_own = {
+                            x
+                            for x in (old_doc_title, old_doc_no)
+                            if x and x not in (existing.doc_title, existing.doc_no)
+                        }
                         aliases = [
-                            a for a in d_ent.normalized_aliases if a.startswith("DOC_ID:")
+                            a
+                            for a in d_ent.normalized_aliases
+                            if a not in stale_own
+                            and not a.startswith(f"UNINDEXED_POL:{doc_ent_id}")
                         ]
                         if f"DOC_ID:{doc_id}" not in aliases:
                             aliases.insert(0, f"DOC_ID:{doc_id}")
@@ -493,18 +587,18 @@ class Mod1ATransactionService:
                                 and not masked_title_changed
                                 and not vis_tier_changed
                             )
+                            efacts = await tx.list_facts_for_entity(eid)
                             await emit_entity_cdc_with_backing_doc_in_tx(
                                 tx,
                                 op_counter,
                                 ent_locked,
-                                [],
+                                efacts,
                                 scalar_only_change=ent_scalar_only,
                             )
                         else:
-                            is_unindexed_policy = False
-                            if ent_locked.entity_type in ("PolicyDoc", "Clause"):
-                                own_v, _ = await resolve_policy_backing_doc_in_tx(tx, ent_locked)
-                                is_unindexed_policy = own_v is None
+                            is_unindexed_policy = await is_policy_entity_fact_dependent_in_tx(
+                                tx, ent_locked
+                            )
                             if (
                                 ent_locked.entity_status == EntityStatus.PROVISIONAL.value
                                 or is_unindexed_policy
@@ -575,6 +669,7 @@ class Mod1ATransactionService:
                     )
                 ) or (existing is None and bool(reupload_owned_eids))
                 old_reupload_title = existing.doc_title if existing is not None else ""
+                old_reupload_no = existing.doc_no if existing is not None else None
                 reupload_chunks: list[ChunkRecord] = []
                 reupload_facts: list[Any] = []
                 reupload_lock_eids: list[str] = []
@@ -614,8 +709,16 @@ class Mod1ATransactionService:
                             continue
                         if peid == r_doc_eid:
                             pent.canonical_name = new_doc.doc_title
+                            r_stale_own = {
+                                x
+                                for x in (old_reupload_title, old_reupload_no)
+                                if x and x not in (new_doc.doc_title, new_doc.doc_no)
+                            }
                             p_aliases = [
-                                a for a in pent.normalized_aliases if a.startswith("DOC_ID:")
+                                a
+                                for a in pent.normalized_aliases
+                                if a not in r_stale_own
+                                and not a.startswith(f"UNINDEXED_POL:{r_doc_eid}")
                             ]
                             if f"DOC_ID:{doc_id}" not in p_aliases:
                                 p_aliases.insert(0, f"DOC_ID:{doc_id}")
@@ -693,14 +796,14 @@ class Mod1ATransactionService:
                     )
                     for eid, ent_locked in sorted(reupload_locked.items()):
                         if eid in reupload_owned_eids:
+                            efacts = await tx.list_facts_for_entity(eid)
                             await emit_entity_cdc_with_backing_doc_in_tx(
-                                tx, op_counter, ent_locked, [], scalar_only_change=False
+                                tx, op_counter, ent_locked, efacts, scalar_only_change=False
                             )
                         else:
-                            is_unidx = False
-                            if ent_locked.entity_type in ("PolicyDoc", "Clause"):
-                                ov, _ = await resolve_policy_backing_doc_in_tx(tx, ent_locked)
-                                is_unidx = ov is None
+                            is_unidx = await is_policy_entity_fact_dependent_in_tx(
+                                tx, ent_locked
+                            )
                             if (
                                 ent_locked.entity_status == EntityStatus.PROVISIONAL.value
                                 or is_unidx
@@ -753,7 +856,24 @@ class Mod1ATransactionService:
                 await tx.mark_idempotency_completed(idem_date, ctx.idempotency_key, 202, resp)
                 return 202, resp
 
-        status_code, body = await self._idem.execute_idempotent(ctx, _tx_body)
+        try:
+            status_code, body = await self._idem.execute_idempotent(ctx, _tx_body)
+        except Exception:
+            if used_doc_override:
+                await self._breaker.release_override_token(
+                    ctx.governance_override_token,
+                    batch_source=doc_override_src,
+                    request_sha256=ctx.request_sha256,
+                    idempotency_key=ctx.idempotency_key,
+                )
+            raise
+        if used_doc_override:
+            await self._breaker.finalize_override_token(
+                ctx.governance_override_token,
+                batch_source=doc_override_src,
+                request_sha256=ctx.request_sha256,
+                idempotency_key=ctx.idempotency_key,
+            )
         if enqueue_parse_task is not None:
             await self._publish_parse_task_with_retry(enqueue_parse_task)
         return status_code, body
@@ -998,6 +1118,20 @@ class Mod1ATransactionService:
                             batch_cert_to_eid[(etype, cert_hmac)] = eid
                         else:
                             if eid:
+                                raw_pre_ent = await tx.get_entity(eid)
+                                if (
+                                    raw_pre_ent is not None
+                                    and raw_pre_ent.entity_type in ("PolicyDoc", "Clause")
+                                    and eid not in new_entities_by_id
+                                    and not await _is_policy_entity_allowed_for_doc(
+                                        tx, raw_pre_ent, None, caller_org=ctx.org_code
+                                    )
+                                ):
+                                    raise KanonError(
+                                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                                        message="Cross-org modification of non-public PolicyDoc/Clause forbidden",
+                                        trace_id=ctx.trace_id,
+                                    )
                                 eid = await resolve_tx_merge_chain(tx, eid)
                             else:
                                 eid = make_entity_id(etype)
@@ -1009,6 +1143,19 @@ class Mod1ATransactionService:
                         ) from exc
 
                     existing_ent = prepared_by_id.get(eid) or await tx.get_entity(eid)
+                    if (
+                        existing_ent is not None
+                        and existing_ent.entity_type in ("PolicyDoc", "Clause")
+                        and eid not in new_entities_by_id
+                        and not await _is_policy_entity_allowed_for_doc(
+                            tx, existing_ent, None, caller_org=ctx.org_code
+                        )
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org modification of non-public PolicyDoc/Clause forbidden",
+                            trace_id=ctx.trace_id,
+                        )
                     eff_cert_hmac = cert_hmac or (
                         existing_ent.cert_no_hmac if existing_ent else None
                     )
@@ -1080,6 +1227,20 @@ class Mod1ATransactionService:
                         updated_at=tx_now,
                     )
                     if existing_ent is None and await tx.get_entity(eid) is None:
+                        if etype in ("PolicyDoc", "Clause"):
+                            own_b_vis, _ = await resolve_policy_backing_doc_in_tx(tx, ent_rec)
+                            dids_new = extract_policy_doc_ids(ent_rec.normalized_aliases)
+                            if (
+                                own_b_vis is not None
+                                or any(d.startswith(("ext_", "prov_")) for d in dids_new)
+                            ) and not await _is_policy_entity_allowed_for_doc(
+                                tx, ent_rec, None, caller_org=ctx.org_code
+                            ):
+                                raise KanonError(
+                                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                                    message="Cross-org registration of non-public PolicyDoc/Clause forbidden",
+                                    trace_id=ctx.trace_id,
+                                )
                         new_entities_by_id[eid] = ent_rec
                     prepared_by_id[eid] = ent_rec
                     involved_eids.add(eid)
@@ -1106,7 +1267,33 @@ class Mod1ATransactionService:
                                     message="Subject entity with supplied cert_no not found in kb_entities",
                                 )
                             s_id = found_s.entity_id
+                    raw_s_ent = await tx.get_entity(s_id) if s_id not in new_entities_by_id else None
+                    if (
+                        raw_s_ent is not None
+                        and raw_s_ent.entity_type in ("PolicyDoc", "Clause")
+                        and not await _is_policy_entity_allowed_for_doc(
+                            tx, raw_s_ent, None, caller_org=ctx.org_code
+                        )
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org attachment to non-public PolicyDoc/Clause forbidden",
+                            trace_id=ctx.trace_id,
+                        )
                     s_id = await resolve_tx_merge_chain(tx, s_id)
+                    res_s_ent = await tx.get_entity(s_id) if s_id not in new_entities_by_id else None
+                    if (
+                        res_s_ent is not None
+                        and res_s_ent.entity_type in ("PolicyDoc", "Clause")
+                        and not await _is_policy_entity_allowed_for_doc(
+                            tx, res_s_ent, None, caller_org=ctx.org_code
+                        )
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org attachment to non-public PolicyDoc/Clause forbidden",
+                            trace_id=ctx.trace_id,
+                        )
 
                     o_id = f_in.get("obj_entity_id")
                     if not o_id:
@@ -1127,7 +1314,33 @@ class Mod1ATransactionService:
                                     message="Object entity with supplied cert_no not found in kb_entities",
                                 )
                             o_id = found_o.entity_id
+                    raw_o_ent = await tx.get_entity(o_id) if o_id not in new_entities_by_id else None
+                    if (
+                        raw_o_ent is not None
+                        and raw_o_ent.entity_type in ("PolicyDoc", "Clause")
+                        and not await _is_policy_entity_allowed_for_doc(
+                            tx, raw_o_ent, None, caller_org=ctx.org_code
+                        )
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org attachment to non-public PolicyDoc/Clause forbidden",
+                            trace_id=ctx.trace_id,
+                        )
                     o_id = await resolve_tx_merge_chain(tx, o_id)
+                    res_o_ent = await tx.get_entity(o_id) if o_id not in new_entities_by_id else None
+                    if (
+                        res_o_ent is not None
+                        and res_o_ent.entity_type in ("PolicyDoc", "Clause")
+                        and not await _is_policy_entity_allowed_for_doc(
+                            tx, res_o_ent, None, caller_org=ctx.org_code
+                        )
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org attachment to non-public PolicyDoc/Clause forbidden",
+                            trace_id=ctx.trace_id,
+                        )
 
                     involved_eids.add(s_id)
                     involved_eids.add(o_id)
@@ -1254,8 +1467,8 @@ class Mod1ATransactionService:
                         extra_emit_eids.add(eid)
                     elif le.entity_type in ("PolicyDoc", "Clause"):
                         before_al = list(le.normalized_aliases)
-                        own_v, _ = await resolve_policy_backing_doc_in_tx(tx, le)
-                        if own_v is None or le.normalized_aliases != before_al:
+                        fact_dep = await is_policy_entity_fact_dependent_in_tx(tx, le)
+                        if fact_dep or le.normalized_aliases != before_al:
                             extra_emit_eids.add(eid)
                 emit_eids = sorted(prepared_ids | extra_emit_eids)
                 for eid in emit_eids:
@@ -1325,6 +1538,7 @@ class Mod1ATransactionService:
                     effective_end_date=eff_end,
                     ontology_rules=ontology_rules,
                     tx_now=tx_now,
+                    caller_org=ctx.org_code,
                 )
                 _, _, _, commit_lsn = tx.allocate_lsn(max(1, op_counter.seq))
                 resp = {
@@ -1513,10 +1727,45 @@ class Mod1ATransactionService:
                 involved_eids.add(ent.entity_id)
 
             for cf in batch.facts:
-                cf.subj_entity_id = await resolve_tx_merge_chain(tx, cf.subj_entity_id)
-                cf.obj_entity_id = await resolve_tx_merge_chain(tx, cf.obj_entity_id)
-                involved_eids.add(cf.subj_entity_id)
-                involved_eids.add(cf.obj_entity_id)
+                for attr in ("subj_entity_id", "obj_entity_id"):
+                    orig_ep = getattr(cf, attr)
+                    resolved_ep = await resolve_tx_merge_chain(tx, orig_ep)
+                    if resolved_ep not in existing_doc_policy_eids and resolved_ep != doc_ent_id:
+                        ep_ent = await tx.get_entity(resolved_ep)
+                        if (
+                            ep_ent is not None
+                            and ep_ent.entity_type in ("PolicyDoc", "Clause")
+                            and resolved_ep not in pending_new_batch_ents
+                            and not await _is_policy_entity_allowed_for_doc(
+                                tx, ep_ent, doc, caller_org=doc.org_code
+                            )
+                        ):
+                            iso_key = f"ext_{doc.org_code}_{ep_ent.canonical_name}_{uuid7_hex()[:8]}"
+                            iso_eid = make_entity_id(
+                                EntityType.POLICY_DOC.value, doc_id=iso_key
+                            )
+                            iso_ent = EntityRecord(
+                                entity_id=iso_eid,
+                                entity_type=EntityType.POLICY_DOC.value,
+                                canonical_name=ep_ent.canonical_name,
+                                normalized_aliases=[f"DOC_ID:{iso_key}"],
+                                cert_no_hmac=None,
+                                cert_no_cipher=None,
+                                cert_no_masked=None,
+                                risk_status="正常",
+                                entity_status=EntityStatus.PROVISIONAL.value,
+                                merged_into_id=None,
+                                ver_tli=1,
+                                ver_lsn="0/1",
+                                ver_seq=1,
+                                created_at=tx_now,
+                                updated_at=tx_now,
+                            )
+                            pending_new_batch_ents[iso_eid] = iso_ent
+                            batch_ents_by_id[iso_eid] = iso_ent
+                            resolved_ep = iso_eid
+                    setattr(cf, attr, resolved_ep)
+                    involved_eids.add(resolved_ep)
 
             for new_eid in sorted(pending_new_batch_ents):
                 await tx.insert_entity_if_absent(pending_new_batch_ents[new_eid])
@@ -1534,9 +1783,8 @@ class Mod1ATransactionService:
                     and f"DOC_ID:{batch.doc_id}" not in le.normalized_aliases
                     and eid != doc_ent_id
                     and any(
-                        a.startswith("DOC_ID:")
-                        and not a.split(":", 1)[1].startswith(("ext_", "prov_"))
-                        for a in le.normalized_aliases
+                        not did.startswith(("ext_", "prov_"))
+                        for did in extract_policy_doc_ids(le.normalized_aliases)
                     )
                 )
                 if not is_foreign_indexed_policy:
@@ -1556,7 +1804,17 @@ class Mod1ATransactionService:
                     continue
                 if stale_peid == doc_ent_id:
                     sle.canonical_name = doc.doc_title
-                    s_aliases = [a for a in sle.normalized_aliases if a.startswith("DOC_ID:")]
+                    s_stale_own = (
+                        {prev_doc_ent_cname}
+                        if prev_doc_ent_cname and prev_doc_ent_cname != doc.doc_title
+                        else set()
+                    )
+                    s_aliases = [
+                        a
+                        for a in sle.normalized_aliases
+                        if a not in s_stale_own
+                        and not a.startswith(f"UNINDEXED_POL:{doc_ent_id}")
+                    ]
                     if f"DOC_ID:{batch.doc_id}" not in s_aliases:
                         s_aliases.insert(0, f"DOC_ID:{batch.doc_id}")
                     if doc.doc_no and doc.doc_no not in s_aliases:
@@ -1689,12 +1947,11 @@ class Mod1ATransactionService:
             for eid, le in locked_ents.items():
                 if eid in batch_ent_ids or eid in extra_batch_emit_eids:
                     continue
-                if le.entity_status == EntityStatus.PROVISIONAL.value:
+                if le.entity_status == EntityStatus.PROVISIONAL.value or (
+                    le.entity_type in ("PolicyDoc", "Clause")
+                    and await is_policy_entity_fact_dependent_in_tx(tx, le)
+                ):
                     extra_batch_emit_eids.add(eid)
-                elif le.entity_type in ("PolicyDoc", "Clause"):
-                    own_v, _ = await resolve_policy_backing_doc_in_tx(tx, le)
-                    if own_v is None:
-                        extra_batch_emit_eids.add(eid)
             emit_eids = [ent.entity_id for ent in batch.entities] + sorted(extra_batch_emit_eids)
             seen_emit: set[str] = set()
             for eid in emit_eids:

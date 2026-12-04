@@ -6,7 +6,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 from kanonrag.adapters.model_spi.client import ModelSPIClient
-from kanonrag.core.codecs.ids import extract_policy_doc_ids, jcs_canonicalize
+from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_policy_doc_ids,
+    has_unindexed_policy_lineage,
+    jcs_canonicalize,
+    parse_unindexed_policy_markers,
+)
 from kanonrag.core.codecs.lsn import decode_lsn_hex
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import CdcEventType, EntityType, VisibilityTier
@@ -44,18 +50,35 @@ def desensitize_fact_for_semantic_index(
             EntityType.CLAUSE.value,
         ):
             return raw_name
+        default_mask = (
+            "内部条款" if ent.entity_type == EntityType.CLAUSE.value else "内部制度"
+        )
         ep_dids = extract_policy_doc_ids(ent.normalized_aliases)
-        has_backed = any(did in docs_map for did in ep_dids)
-        if has_backed:
-            san = sanitize_policy_entity_for_caller(ent, docs_map, _CROSS_ORG_BASELINE_PRED)
-            if san is not None:
-                return san.canonical_name
-        if fact_visibility_tier != VisibilityTier.STRICT_ISOLATED.value:
-            for did in ep_dids:
-                d = docs_map.get(did)
-                if d is not None:
-                    return d.masked_doc_title or f"内部制度-{d.org_code}"
-            return "内部制度"
+        unindexed = has_unindexed_policy_lineage(
+            ent.entity_type, ent.normalized_aliases, docs_map
+        )
+        if not unindexed:
+            if fact_visibility_tier != VisibilityTier.STRICT_ISOLATED.value:
+                san = sanitize_policy_entity_for_caller(
+                    ent, docs_map, _CROSS_ORG_BASELINE_PRED
+                )
+                if san is not None:
+                    return san.canonical_name
+            return raw_name
+        if fact_visibility_tier == VisibilityTier.STRICT_ISOLATED.value:
+            return raw_name
+        if fact_visibility_tier == VisibilityTier.CROSS_ORG_CLUE.value:
+            return default_mask
+        # PUBLIC_FULL fact: preserve real external law/policy name unless a backed doc or merge marker is restricted
+        if any(
+            docs_map[did].visibility_tier != VisibilityTier.PUBLIC_FULL.value
+            for did in ep_dids
+            if did in docs_map
+        ) or any(
+            tr is not None and tr[0] != VisibilityTier.PUBLIC_FULL.value
+            for _, tr in parse_unindexed_policy_markers(ent.normalized_aliases)
+        ):
+            return default_mask
         return raw_name
 
     safe_s = _mask_policy_ep(ent_map.get(subj_id), subj_name)
@@ -115,19 +138,18 @@ def desensitize_entity_for_semantic_index(
         created_at=now,
         updated_at=now,
     )
-    has_backed_doc = any(
-        did in docs_map for did in extract_policy_doc_ids(normalized_aliases)
-    )
-    if has_backed_doc:
+    unindexed = has_unindexed_policy_lineage(entity_type, normalized_aliases, docs_map)
+    if not unindexed:
         san = sanitize_policy_entity_for_caller(tmp_ent, docs_map, _CROSS_ORG_BASELINE_PRED)
         if san is not None:
             return san.canonical_name, list(san.normalized_aliases)
     if visibility_tier == VisibilityTier.CROSS_ORG_CLUE.value:
-        safe_base = masked_doc_title or "内部制度"
+        default_mask = "内部条款" if entity_type == EntityType.CLAUSE.value else "内部制度"
+        safe_base = masked_doc_title or default_mask
         safe_al = [
             a
             for a in normalized_aliases
-            if a.startswith(("DOC_ID:", "CLAUSE:", "CHUNK_ID:"))
+            if a.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
         ]
         if safe_base not in safe_al:
             safe_al.append(safe_base)
@@ -143,7 +165,7 @@ def format_entity_semantic_text(
 ) -> str:
     """Build deterministic ENTITY semantic_text per SPEC-006 §4.1."""
     public_aliases = sorted(
-        a for a in normalized_aliases if not a.startswith(("DOC_ID:", "CLAUSE:", "CHUNK_ID:"))
+        a for a in normalized_aliases if not a.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
     )
     return f"[{entity_type}] 标准名: {canonical_name} | 别名: {'、'.join(public_aliases)} | 风险状态: {risk_status}"
 

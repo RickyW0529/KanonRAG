@@ -7,10 +7,21 @@ import math
 import re
 from collections import Counter
 
-from kanonrag.core.codecs.ids import extract_policy_doc_ids
+from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_policy_doc_ids,
+    has_unindexed_policy_lineage,
+)
 from kanonrag.core.domain.enums import EntityStatus, EntityType
-from kanonrag.core.domain.models import ChunkRecord, CommunityRecord, QueryPlan, RawRecallBundle
+from kanonrag.core.domain.models import (
+    ChunkRecord,
+    CommunityRecord,
+    FactRecord,
+    QueryPlan,
+    RawRecallBundle,
+)
 from kanonrag.ingestion.mod_1b_doc_pipeline.chunker import tokenize_for_tsv
+from kanonrag.retrieval.mod_3d_rerank_guard.masking import sanitize_policy_entity_for_caller
 from kanonrag.storage.ports.interfaces import RelationalStorePort
 
 _WORD_SPLIT_RE = re.compile(r"[\u4e00-\u9fff]{2,8}|[A-Za-z0-9_.-]{2,32}")
@@ -33,7 +44,7 @@ def _extract_authorized_tfidf_tags(chunks: list[ChunkRecord], top_k: int = 12) -
     n_docs = len(chunks)
     scored: list[tuple[float, str]] = []
     for term, tf in tf_total.items():
-        if term.startswith(("DOC_ID:", "CHUNK_ID:")) or len(term) < 2:
+        if term.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES) or len(term) < 2:
             continue
         idf = math.log(1.0 + n_docs / float(doc_freq[term]))
         scored.append((tf * idf, term))
@@ -118,6 +129,27 @@ class ChannelBLexicalRecall:
                 if doc_alias_ids
                 else {}
             )
+            comm_unindexed_pol_eids = [
+                eid
+                for eid, ent in comm_ent_map.items()
+                if has_unindexed_policy_lineage(
+                    ent.entity_type, ent.normalized_aliases, comm_doc_map
+                )
+            ]
+            comm_pol_facts_by_eid: dict[str, list[FactRecord]] = {
+                eid: [] for eid in comm_unindexed_pol_eids
+            }
+            if comm_unindexed_pol_eids:
+                for pf in await self._relational.list_facts_for_entities_ro(
+                    comm_unindexed_pol_eids
+                ):
+                    if pf.subj_entity_id in comm_pol_facts_by_eid:
+                        comm_pol_facts_by_eid[pf.subj_entity_id].append(pf)
+                    if (
+                        pf.obj_entity_id in comm_pol_facts_by_eid
+                        and pf.obj_entity_id != pf.subj_entity_id
+                    ):
+                        comm_pol_facts_by_eid[pf.obj_entity_id].append(pf)
 
             kw_set = set(terms)
             ent_set = set(seed_eids)
@@ -154,19 +186,14 @@ class ChannelBLexicalRecall:
                     if ent is None or ent.entity_status == EntityStatus.MERGED.value:
                         continue
                     if ent.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
-                        ent_dids = [
-                            did
-                            for did in extract_policy_doc_ids(ent.normalized_aliases)
-                            if did in comm_doc_map
-                        ]
-                        if ent_dids and not all(
-                            plan.security_predicate.allow_chunk(
-                                comm_doc_map[d].visibility_tier,
-                                comm_doc_map[d].org_code,
-                                comm_doc_map[d].acl_roles,
-                            )
-                            for d in ent_dids
-                        ):
+                        safe_pol = sanitize_policy_entity_for_caller(
+                            ent,
+                            comm_doc_map,
+                            plan.security_predicate,
+                            related_facts=comm_pol_facts_by_eid.get(eid),
+                            disallow_secret_probe=True,
+                        )
+                        if safe_pol is None:
                             continue
                     if ent.entity_status == EntityStatus.PROVISIONAL.value and not (
                         await self._relational.has_visible_fact_for_entity(
@@ -176,7 +203,11 @@ class ChannelBLexicalRecall:
                         continue
                     if not all_members_authorized and not any(
                         ent.canonical_name in chk.contextualized_text
-                        or any(al in chk.contextualized_text for al in ent.normalized_aliases if not al.startswith(("DOC_ID:", "CHUNK_ID:")))
+                        or any(
+                            al in chk.contextualized_text
+                            for al in ent.normalized_aliases
+                            if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                        )
                         for chk in auth_chunks
                     ):
                         continue

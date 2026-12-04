@@ -5,8 +5,13 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
-from kanonrag.core.codecs.ids import extract_policy_doc_ids
-from kanonrag.core.domain.enums import EntityType, VisibilityTier
+from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_policy_doc_ids,
+    has_unindexed_policy_lineage,
+    parse_unindexed_policy_markers,
+)
+from kanonrag.core.domain.enums import EntityStatus, EntityType, VisibilityTier
 from kanonrag.core.domain.models import (
     ChunkRecord,
     DocumentRecord,
@@ -22,71 +27,198 @@ def sanitize_policy_entity_for_caller(
     ent: EntityRecord,
     dmap: dict[str, DocumentRecord],
     predicate: SecurityFilterPredicate,
+    *,
+    related_facts: list[FactRecord] | None = None,
+    disallow_secret_probe: bool = False,
 ) -> EntityRecord | None:
-    """Mask raw `doc_title` on `PolicyDoc` / `Clause` entities when caller lacks chunk-level access."""
+    """Enforce visibility and mask raw titles on `PolicyDoc` / `Clause` (indexed, unindexed, or mixed)."""
+    if ent.entity_status == EntityStatus.MERGED.value:
+        return None
     if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
         return ent
-    doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
-    if not doc_ids:
-        return ent
-    docs = [dmap[did] for did in doc_ids if did in dmap]
-    if not docs:
-        return ent
 
+    doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
+    docs = [dmap[did] for did in doc_ids if did in dmap]
     if not all(
         predicate.allow_graph_or_fact(d.visibility_tier, [d.org_code], d.acl_roles)
         for d in docs
     ):
         return None
-
-    if all(predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles) for d in docs):
-        return ent
-
-    # Caller lacks chunk access to at least one backing doc — replace sensitive `doc_title` with `masked_doc_title`
-    clue_doc = next(
-        (
-            d
-            for d in docs
-            if not predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles)
-        ),
-        docs[0],
+    docs_full_access = all(
+        predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles) for d in docs
     )
-    masked_base = clue_doc.masked_doc_title or f"跨机构制度线索-{clue_doc.org_code}"
-    forbidden_raw = {
-        x
-        for d in docs
-        for x in (d.doc_title, d.doc_no)
-        if x
-    }
-    if ent.entity_type == EntityType.POLICY_DOC.value:
-        safe_name = masked_base
+    unindexed = has_unindexed_policy_lineage(ent.entity_type, ent.normalized_aliases, dmap)
+
+    if not unindexed:
+        if docs_full_access:
+            return ent
+        if disallow_secret_probe:
+            return None
+
+        clue_doc = next(
+            (
+                d
+                for d in docs
+                if not predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles)
+            ),
+            docs[0],
+        )
+        masked_base = clue_doc.masked_doc_title or f"跨机构制度线索-{clue_doc.org_code}"
+        if ent.entity_type == EntityType.POLICY_DOC.value:
+            safe_name = masked_base
+        elif ent.canonical_name == masked_base or ent.canonical_name.startswith(
+            f"{masked_base} "
+        ):
+            safe_name = ent.canonical_name
+        elif len(docs) == 1:
+            d0 = docs[0]
+            suffix = ""
+            if d0.doc_title and ent.canonical_name.startswith(d0.doc_title):
+                suffix = ent.canonical_name[len(d0.doc_title) :].strip()
+            if not suffix:
+                for al in ent.normalized_aliases:
+                    if al.startswith("CLAUSE:"):
+                        parts = al.split(":", 2)
+                        if len(parts) == 3 and parts[2].strip():
+                            suffix = parts[2].strip()
+                            break
+            if not suffix:
+                forbidden_raw = {x for x in (d0.doc_title, d0.doc_no) if x}
+                suffix = next(
+                    (
+                        al
+                        for al in ent.normalized_aliases
+                        if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                        and al not in forbidden_raw
+                        and not (d0.doc_title and d0.doc_title in al)
+                    ),
+                    "",
+                )
+            safe_name = f"{masked_base} {suffix}".strip() if suffix else masked_base
+        else:
+            safe_name = masked_base
+
+        safe_aliases = [
+            al
+            for al in ent.normalized_aliases
+            if al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+        ]
+        if masked_base not in safe_aliases:
+            safe_aliases.append(masked_base)
+        return replace(ent, canonical_name=safe_name, normalized_aliases=safe_aliases)
+
+    # Entity carries unindexed or mixed policy lineage: check markers + visible facts (fail closed!)
+    marker_items = parse_unindexed_policy_markers(ent.normalized_aliases)
+    marker_triplets = [tr for _, tr in marker_items if tr is not None]
+    if not all(
+        predicate.allow_graph_or_fact(tr[0], tr[1], tr[2]) for tr in marker_triplets
+    ):
+        return None
+    markers_full_access = all(
+        predicate.auth_fact_full_detail(tr[0], tr[1], tr[2]) for tr in marker_triplets
+    )
+
+    missing_dids = [did for did in doc_ids if did not in dmap]
+    has_complete_markers = (
+        bool(marker_items)
+        and len(marker_triplets) == len(marker_items)
+        and (bool(docs) or len(missing_dids) == 0)
+    )
+
+    if related_facts is None:
+        if not has_complete_markers:
+            return None
+        facts_full_access = markers_full_access
     else:
-        suffix = ""
-        for d in docs:
-            if d.doc_title and ent.canonical_name.startswith(d.doc_title):
-                suffix = ent.canonical_name[len(d.doc_title) :].strip()
-                break
-        if not suffix:
-            suffix = next(
-                (
-                    al
-                    for al in ent.normalized_aliases
-                    if not al.startswith(("DOC_ID:", "CLAUSE:", "CHUNK_ID:"))
-                    and al not in forbidden_raw
-                ),
-                "",
+        unmasked_facts = [f for f in related_facts if not f.is_masked]
+        if not unmasked_facts:
+            if not has_complete_markers:
+                return None
+            facts_full_access = markers_full_access
+        elif bool(marker_items) or bool(docs) or len(doc_ids) > 1:
+            if has_complete_markers:
+                # Marker triplets capture the exact unindexed policy lineage without third-party citation noise
+                facts_full_access = markers_full_access
+            else:
+                pool = [f for f in unmasked_facts if f.valid_to is None] or unmasked_facts
+                if not all(
+                    predicate.allow_graph_or_fact(
+                        f.effective_visibility_tier,
+                        f.owner_org_codes,
+                        f.effective_acl_roles,
+                    )
+                    for f in pool
+                ):
+                    return None
+                facts_full_access = markers_full_access and all(
+                    predicate.auth_fact_full_detail(
+                        f.effective_visibility_tier,
+                        f.owner_org_codes,
+                        f.effective_acl_roles,
+                    )
+                    for f in pool
+                )
+        else:
+            visible_facts = [
+                f
+                for f in unmasked_facts
+                if predicate.allow_graph_or_fact(
+                    f.effective_visibility_tier,
+                    f.owner_org_codes,
+                    f.effective_acl_roles,
+                )
+            ]
+            if not visible_facts:
+                return None
+            facts_full_access = markers_full_access and any(
+                predicate.auth_fact_full_detail(
+                    f.effective_visibility_tier,
+                    f.owner_org_codes,
+                    f.effective_acl_roles,
+                )
+                for f in visible_facts
             )
-        safe_name = f"{masked_base} {suffix}".strip() if suffix else masked_base
+            if facts_full_access and (
+                ent.entity_id.startswith("ext_") or ent.entity_id.startswith("prov_")
+            ):
+                id_parts = ent.entity_id.split("_", 2)
+                if (
+                    len(id_parts) >= 3
+                    and id_parts[1] != predicate.caller_org
+                    and not any(
+                        f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                        for f in visible_facts
+                    )
+                ):
+                    facts_full_access = False
+
+    if docs_full_access and facts_full_access:
+        return ent
+    if disallow_secret_probe:
+        return None
+
+    default_mask = "内部条款" if ent.entity_type == EntityType.CLAUSE.value else "内部制度"
+    if facts_full_access and docs and not docs_full_access:
+        clue_doc = next(
+            (
+                d
+                for d in docs
+                if not predicate.allow_chunk(d.visibility_tier, d.org_code, d.acl_roles)
+            ),
+            docs[0],
+        )
+        masked_base = clue_doc.masked_doc_title or default_mask
+    else:
+        masked_base = default_mask
 
     safe_aliases = [
         al
         for al in ent.normalized_aliases
-        if al not in forbidden_raw
-        and not any(raw_t and raw_t in al for raw_t in (d.doc_title for d in docs if d.doc_title))
+        if al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
     ]
     if masked_base not in safe_aliases:
         safe_aliases.append(masked_base)
-    return replace(ent, canonical_name=safe_name, normalized_aliases=safe_aliases)
+    return replace(ent, canonical_name=masked_base, normalized_aliases=safe_aliases)
 
 
 class VisibilityMaskingGuard:
@@ -110,9 +242,28 @@ class VisibilityMaskingGuard:
             )
         )
         dmap = await self._relational.get_documents_map(doc_ids) if doc_ids else {}
+        unindexed_eids = [
+            eid
+            for eid, ent in entities_by_id.items()
+            if has_unindexed_policy_lineage(ent.entity_type, ent.normalized_aliases, dmap)
+        ]
+        facts_by_eid: dict[str, list[FactRecord]] = {eid: [] for eid in unindexed_eids}
+        if unindexed_eids:
+            loaded_facts = await self._relational.list_facts_for_entities_ro(unindexed_eids)
+            for f in loaded_facts:
+                if f.subj_entity_id in facts_by_eid:
+                    facts_by_eid[f.subj_entity_id].append(f)
+                if f.obj_entity_id in facts_by_eid and f.obj_entity_id != f.subj_entity_id:
+                    facts_by_eid[f.obj_entity_id].append(f)
+
         out: dict[str, EntityRecord] = {}
         for eid, ent in entities_by_id.items():
-            safe_ent = sanitize_policy_entity_for_caller(ent, dmap, predicate)
+            safe_ent = sanitize_policy_entity_for_caller(
+                ent,
+                dmap,
+                predicate,
+                related_facts=facts_by_eid.get(eid),
+            )
             if safe_ent is not None:
                 out[eid] = safe_ent
         return out

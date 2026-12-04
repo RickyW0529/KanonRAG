@@ -10,7 +10,11 @@ from typing import Any
 import igraph as ig
 import leidenalg
 
-from kanonrag.core.codecs.ids import make_community_id
+from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_policy_doc_ids,
+    make_community_id,
+)
 from kanonrag.core.codecs.lsn import decode_lsn_hex
 from kanonrag.core.domain.enums import ChunkType
 from kanonrag.core.domain.models import ChunkRecord, CommunityRecord, EntityRecord, FactRecord
@@ -190,7 +194,7 @@ class TopicCommunityBuilder:
         n_docs = len(chunks)
         scored: list[tuple[float, str]] = []
         for term, tf in tf_total.items():
-            if term.startswith(("DOC_ID:", "CHUNK_ID:")) or len(term) < 2:
+            if term.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES) or len(term) < 2:
                 continue
             idf = math.log(1.0 + n_docs / float(doc_freq[term]))
             scored.append((tf * idf, term))
@@ -312,11 +316,7 @@ class TopicCommunityBuilder:
                     if al.startswith("CHUNK_ID:"):
                         subj_cids.add(al.split(":", 1)[1])
                 if not subj_cids:
-                    s_dids = {
-                        al.split(":", 1)[1]
-                        for al in s_ent.normalized_aliases
-                        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
-                    }
+                    s_dids = set(extract_policy_doc_ids(s_ent.normalized_aliases))
                     subj_cids.update(c.chunk_id for c in biz_chunks if c.doc_id in s_dids)
             o_ent = ent_map.get(f.obj_entity_id)
             if o_ent is not None:
@@ -324,11 +324,7 @@ class TopicCommunityBuilder:
                     if al.startswith("CHUNK_ID:"):
                         obj_cids.add(al.split(":", 1)[1])
                 if not obj_cids:
-                    o_dids = {
-                        al.split(":", 1)[1]
-                        for al in o_ent.normalized_aliases
-                        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
-                    }
+                    o_dids = set(extract_policy_doc_ids(o_ent.normalized_aliases))
                     obj_cids.update(c.chunk_id for c in biz_chunks if c.doc_id in o_dids)
             for sc in subj_cids:
                 su_idx = idx_of.get(("CHUNK", sc))

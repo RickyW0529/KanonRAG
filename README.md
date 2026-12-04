@@ -21,7 +21,7 @@ uv sync --python 3.11 --extra dev
 # 2. 运行零外部依赖端到端演示（覆盖双时态入库、文档抽取、跨机构线索脱敏与历史快照回溯）
 uv run kanonrag demo
 
-# 3. 启动本地 HTTP 接口服务（默认监听 http://127.0.0.1:8000，挂载全部 10 个 /v1/* 接口）
+# 3. 启动本地 HTTP 接口服务（默认监听 http://127.0.0.1:8000，挂载全部 11 个 /v1/* 接口）
 uv run kanonrag serve --host 127.0.0.1 --port 8000
 
 # 4. 运行自动化测试套件
@@ -136,7 +136,7 @@ src/kanonrag/
 
 ## 入站与出站接口总览
 
-### 入站 HTTP 接口（10 个）
+### 入站 HTTP 接口（11 个）
 
 | 网关池 | 方法与路径 | 说明 |
 | :--- | :--- | :--- |
@@ -150,6 +150,7 @@ src/kanonrag/
 | `GW-WRITE` | `POST /v1/governance/versions:supersede` | 制度文件换版废止，单事务失活旧切片、建立 `SUPERSEDES` 边并重算或闭合关联事实 |
 | `GW-WRITE` | `POST /v1/governance/edges:mask` | 错误关系在线屏蔽（迁入 `:HIST_REL` 归档层）与排他冲突核验恢复 |
 | `GW-WRITE` | `POST /v1/governance/entities:merge` | 实体正向归并（含单跳路径压缩）与按 LIFO 顺序校验的可逆拆分 |
+| `GW-WRITE` | `POST /v1/governance/reviews:decide` | 灰区待复核候选关系人工审批（通过、修正通过或驳回），单事务落库或关闭工单 |
 
 ### 出站模型服务 SPI（4 个）
 
@@ -161,7 +162,7 @@ src/kanonrag/
 
 - [快速上手指南](docs/quickstart.md)：本地单机启动、CLI 工具与完整 `curl` 调用示例。
 - [系统架构说明](docs/architecture.md)：网关层、出站适配层与四大一级子系统的内部机制与参数边界。
-- [接口参考手册](docs/api-reference.md)：请求头规范、统一错误码、10 个入站接口与 4 个出站 SPI 报文结构。
+- [接口参考手册](docs/api-reference.md)：请求头规范、统一错误码、11 个入站接口与 4 个出站 SPI 报文结构。
 - [存储模型与生产部署](docs/storage-and-deployment.md)：14 张关系表、Neo4j 双层边结构、Redis Lua 水位线、零停机换模及信创部署配置。
 
 ---

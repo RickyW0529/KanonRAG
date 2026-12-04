@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from kanonrag.adapters.model_spi.client import ModelSPIClient
-from kanonrag.core.codecs.ids import extract_policy_doc_ids
+from kanonrag.core.codecs.ids import extract_policy_doc_ids, has_unindexed_policy_lineage
 from kanonrag.core.codecs.lsn import ZERO_LSN_HEX
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import EntityType, ModelSwitchStage
@@ -21,8 +21,8 @@ from kanonrag.core.domain.models import (
     GraphEmbeddingRecord,
 )
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+    compute_policy_entity_visibility_and_mask,
     derive_entity_visibility,
-    intersect_visibility_triplets,
 )
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
 from kanonrag.synchronization.mod_2b_view_sync.vector_consumer import (
@@ -110,7 +110,29 @@ class VectorModelSwitcher:
             )
 
         if aux is not None and "facts_by_ent" in aux:
-            facts_by_ent: dict[str, list[FactRecord]] = aux["facts_by_ent"]
+            facts_by_ent: dict[str, list[FactRecord]] = dict(aux["facts_by_ent"])
+            missing_fact_ents = [
+                e.entity_id
+                for e in entities
+                if (
+                    e.entity_status == "PROVISIONAL"
+                    or has_unindexed_policy_lineage(
+                        e.entity_type, e.normalized_aliases, docs_map
+                    )
+                )
+                and e.entity_id not in facts_by_ent
+            ]
+            if missing_fact_ents:
+                miss_set = set(missing_fact_ents)
+                for eid in missing_fact_ents:
+                    facts_by_ent.setdefault(eid, [])
+                for pf in await self._relational.list_facts_for_entities_ro(
+                    missing_fact_ents, use_primary=True
+                ):
+                    if pf.subj_entity_id in miss_set:
+                        facts_by_ent.setdefault(pf.subj_entity_id, []).append(pf)
+                    if pf.obj_entity_id in miss_set and pf.obj_entity_id != pf.subj_entity_id:
+                        facts_by_ent.setdefault(pf.obj_entity_id, []).append(pf)
         else:
             facts_by_ent = {}
             need_fact_ents = [
@@ -133,24 +155,15 @@ class VectorModelSwitcher:
         resolved_meta: list[tuple[str, list[str], list[str], str]] = []
         e_sems: list[str] = []
         for e in entities:
-            doc_vis: tuple[str, list[str], list[str]] | None = None
-            masked_title: str | None = None
-            e_docs: list[DocumentRecord] = [
-                docs_map[did]
-                for did in extract_policy_doc_ids(e.normalized_aliases)
-                if did in docs_map
-            ]
-            if e_docs:
-                doc_vis = (e_docs[0].visibility_tier, [e_docs[0].org_code], list(e_docs[0].acl_roles))
-                for d in e_docs[1:]:
-                    doc_vis = intersect_visibility_triplets(
-                        doc_vis, (d.visibility_tier, [d.org_code], list(d.acl_roles))
-                    )
-                chosen = next((d for d in e_docs if d.visibility_tier == doc_vis[0]), e_docs[0])
-                masked_title = chosen.masked_doc_title
-            vt, vorgs, vroles = derive_entity_visibility(
-                e, facts_by_ent.get(e.entity_id, []), doc_visibility=doc_vis
-            )
+            if e.entity_type in ("PolicyDoc", "Clause"):
+                (vt, vorgs, vroles), masked_title = compute_policy_entity_visibility_and_mask(
+                    e, docs_map, facts_by_ent.get(e.entity_id, [])
+                )
+            else:
+                masked_title = None
+                vt, vorgs, vroles = derive_entity_visibility(
+                    e, facts_by_ent.get(e.entity_id, []), doc_visibility=None
+                )
             safe_cname, safe_aliases = desensitize_entity_for_semantic_index(
                 entity_id=e.entity_id,
                 entity_type=e.entity_type,

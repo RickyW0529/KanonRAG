@@ -8,8 +8,16 @@ import math
 import os
 import re
 import time
+from collections.abc import Iterable, Mapping
 from datetime import date
 from typing import Any
+
+INTERNAL_ENTITY_ALIAS_PREFIXES: tuple[str, ...] = (
+    "DOC_ID:",
+    "CLAUSE:",
+    "CHUNK_ID:",
+    "UNINDEXED_POL:",
+)
 
 _SAFE_S3_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
 
@@ -117,7 +125,7 @@ def make_chunk_id(
     return "chk_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:36]
 
 
-def extract_policy_doc_ids(aliases: list[str] | tuple[str, ...] | set[str]) -> list[str]:
+def extract_policy_doc_ids(aliases: Iterable[str]) -> list[str]:
     """Extract unique backing `doc_id` tokens from `DOC_ID:<did>` and `CLAUSE:<did>:...` aliases."""
     out: list[str] = []
     seen: set[str] = set()
@@ -135,6 +143,71 @@ def extract_policy_doc_ids(aliases: list[str] | tuple[str, ...] | set[str]) -> l
             seen.add(did)
             out.append(did)
     return out
+
+
+def make_unindexed_policy_marker(
+    entity_id: str,
+    visibility_triplet: tuple[str, list[str], list[str]] | None = None,
+) -> str:
+    """Build internal merge-lineage alias preserving an unindexed policy's ACL across MERGE/SPLIT."""
+    if visibility_triplet is None:
+        return f"UNINDEXED_POL:{entity_id}"
+    tier, orgs, roles = visibility_triplet
+    orgs_s = ",".join(sorted({o for o in orgs if o}))
+    roles_s = ",".join(sorted({r for r in roles if r}))
+    return f"UNINDEXED_POL:{entity_id}|{tier}|{orgs_s}|{roles_s}"
+
+
+def parse_unindexed_policy_markers(
+    aliases: Iterable[str],
+) -> list[tuple[str, tuple[str, list[str], list[str]] | None]]:
+    """Parse `(entity_id, optional_visibility_triplet)` from `UNINDEXED_POL:...` aliases."""
+    out: list[tuple[str, tuple[str, list[str], list[str]] | None]] = []
+    seen: set[str] = set()
+    for al in aliases:
+        if not isinstance(al, str) or not al.startswith("UNINDEXED_POL:"):
+            continue
+        body = al.split(":", 1)[1]
+        if not body or body in seen:
+            continue
+        seen.add(body)
+        if "|" in body:
+            parts = body.split("|", 3)
+            if len(parts) == 4 and parts[0] and parts[1]:
+                orgs = [o for o in parts[2].split(",") if o]
+                roles = [r for r in parts[3].split(",") if r]
+                out.append((parts[0], (parts[1], orgs, roles)))
+                continue
+        out.append((body, None))
+    return out
+
+
+def extract_unindexed_policy_markers(aliases: Iterable[str]) -> list[str]:
+    """Extract absorbed unindexed policy entity IDs from `UNINDEXED_POL:...` aliases."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for eid, _ in parse_unindexed_policy_markers(aliases):
+        if eid not in seen:
+            seen.add(eid)
+            out.append(eid)
+    return out
+
+
+def has_unindexed_policy_lineage(
+    entity_type: str,
+    aliases: Iterable[str],
+    docs_map: Mapping[str, Any],
+) -> bool:
+    """Return True when a `PolicyDoc`/`Clause` lacks full `kb_documents` backing or carries merged unindexed policy lineage."""
+    if entity_type not in ("PolicyDoc", "Clause"):
+        return False
+    alias_list = list(aliases)
+    if extract_unindexed_policy_markers(alias_list):
+        return True
+    dids = extract_policy_doc_ids(alias_list)
+    if not dids:
+        return True
+    return any(did not in docs_map for did in dids)
 
 
 def make_community_id(

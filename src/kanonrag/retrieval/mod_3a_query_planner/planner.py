@@ -7,7 +7,11 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from kanonrag.core.codecs.crypto import compute_cert_no_hmac
-from kanonrag.core.codecs.ids import extract_policy_doc_ids
+from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_policy_doc_ids,
+    has_unindexed_policy_lineage,
+)
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import EntityStatus, EntityType, QueryMode, RelationType
 from kanonrag.core.domain.errors import ErrorCode, KanonError
@@ -277,6 +281,67 @@ class Mod3AQueryPlanner:
         predicate = build_security_predicate(ctx)
         results: list[dict[str, Any]] = []
 
+        async def _sanitize_and_check_visible(
+            cand_ent: EntityRecord, *, probed_norm_name: str | None
+        ) -> EntityRecord | None:
+            if cand_ent.entity_status == EntityStatus.MERGED.value:
+                return None
+            if probed_norm_name and probed_norm_name.upper().startswith(
+                INTERNAL_ENTITY_ALIAS_PREFIXES
+            ):
+                return None
+            out_ent: EntityRecord | None = cand_ent
+            if cand_ent.entity_type in (
+                EntityType.POLICY_DOC.value,
+                EntityType.CLAUSE.value,
+            ):
+                doc_ids = extract_policy_doc_ids(cand_ent.normalized_aliases)
+                dmap = await self._relational.get_documents_map(doc_ids) if doc_ids else {}
+                rel_facts = (
+                    await self._relational.list_facts_for_entities_ro([cand_ent.entity_id])
+                    if has_unindexed_policy_lineage(
+                        cand_ent.entity_type, cand_ent.normalized_aliases, dmap
+                    )
+                    else None
+                )
+                out_ent = sanitize_policy_entity_for_caller(
+                    cand_ent, dmap, predicate, related_facts=rel_facts
+                )
+                if out_ent is None:
+                    return None
+                if probed_norm_name:
+                    public_norm_aliases = {
+                        normalize_entity_name(al)
+                        for al in out_ent.normalized_aliases
+                        if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                    }
+                    if (
+                        probed_norm_name != normalize_entity_name(out_ent.canonical_name)
+                        and probed_norm_name not in public_norm_aliases
+                    ):
+                        return None
+            elif probed_norm_name:
+                public_norm_aliases = {
+                    normalize_entity_name(al)
+                    for al in out_ent.normalized_aliases
+                    if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                }
+                if (
+                    probed_norm_name != normalize_entity_name(out_ent.canonical_name)
+                    and probed_norm_name not in public_norm_aliases
+                    and out_ent.entity_type != EntityType.COMPANY.value
+                ):
+                    return None
+            if (
+                out_ent is not None
+                and out_ent.entity_status == EntityStatus.PROVISIONAL.value
+                and not await self._relational.has_visible_fact_for_entity(
+                    out_ent.entity_id, predicate
+                )
+            ):
+                return None
+            return out_ent
+
         for item in items:
             mkey: str = item["mention_key"]
             etype: str | None = item.get("entity_type")
@@ -301,21 +366,39 @@ class Mod3AQueryPlanner:
                 for st in search_types:
                     found = await self._relational.find_entity_by_cert_hmac_ro(st, chmac)
                     if found is not None:
-                        resolved_ent, redirected_from = await self._relational.resolve_entity_chain(
+                        cand_resolved, cand_redir = await self._relational.resolve_entity_chain(
                             found.entity_id
                         )
-                        match_type = "EXACT_CERT"
-                        break
+                        if cand_resolved is not None:
+                            safe_cert_ent = await _sanitize_and_check_visible(
+                                cand_resolved, probed_norm_name=None
+                            )
+                            if safe_cert_ent is not None:
+                                resolved_ent = safe_cert_ent
+                                redirected_from = cand_redir
+                                match_type = "EXACT_CERT"
+                                break
 
             # 2. Name / Alias / Co-occurring Org 1~2 hop disambiguation
             norm_n = normalize_entity_name(raw_name) if raw_name else ""
-            if resolved_ent is None and raw_name:
+            if (
+                resolved_ent is None
+                and raw_name
+                and norm_n
+                and not norm_n.upper().startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+            ):
                 search_types = [etype] if etype else [EntityType.COMPANY.value, EntityType.PERSON.value]
-                cands: list[EntityRecord] = []
+                raw_cands: list[EntityRecord] = []
                 for st in search_types:
-                    cands.extend(
+                    raw_cands.extend(
                         await self._relational.find_entities_by_name_or_alias_ro(st, norm_n)
                     )
+
+                cands: list[EntityRecord] = []
+                for rc in raw_cands:
+                    sc = await _sanitize_and_check_visible(rc, probed_norm_name=norm_n)
+                    if sc is not None:
+                        cands.append(sc)
 
                 if cands:
                     person_cands = [c for c in cands if c.entity_type == EntityType.PERSON.value]
@@ -348,53 +431,18 @@ class Mod3AQueryPlanner:
                     lex_hits = await self._relational.search_entities_lexical(
                         norm_n, entity_type=EntityType.COMPANY.value, limit=2
                     )
-                    if len(lex_hits) == 1 and lex_hits[0][1] >= 0.70:
-                        resolved_ent = lex_hits[0][0]
+                    vis_lex: list[tuple[EntityRecord, float]] = []
+                    for lent, lsc in lex_hits:
+                        slent = await _sanitize_and_check_visible(lent, probed_norm_name=None)
+                        if slent is not None:
+                            vis_lex.append((slent, lsc))
+                    if len(vis_lex) == 1 and vis_lex[0][1] >= 0.70:
+                        resolved_ent = vis_lex[0][0]
                         match_type = "ALIAS_MATCH"
 
-            # SPEC-008 §5.2.2: PROVISIONAL & PolicyDoc/Clause strict-isolation + CROSS_ORG_CLUE title masking guard
-            if resolved_ent is not None:
-                visible = True
-                if resolved_ent.entity_type in (
-                    EntityType.POLICY_DOC.value,
-                    EntityType.CLAUSE.value,
-                ):
-                    doc_ids = extract_policy_doc_ids(resolved_ent.normalized_aliases)
-                    if doc_ids:
-                        dmap = await self._relational.get_documents_map(doc_ids)
-                        if dmap:
-                            orig_ent = resolved_ent
-                            safe_ent = sanitize_policy_entity_for_caller(
-                                orig_ent, dmap, predicate
-                            )
-                            if safe_ent is None:
-                                visible = False
-                            else:
-                                # Block probing by secret raw `doc_title` / `doc_no` when caller lacks chunk access
-                                if (
-                                    safe_ent.canonical_name != orig_ent.canonical_name
-                                    and raw_name
-                                    and norm_n != normalize_entity_name(safe_ent.canonical_name)
-                                    and norm_n
-                                    not in {
-                                        normalize_entity_name(al)
-                                        for al in safe_ent.normalized_aliases
-                                        if not al.startswith(("DOC_ID:", "CHUNK_ID:"))
-                                    }
-                                ):
-                                    visible = False
-                                else:
-                                    resolved_ent = safe_ent
-                if visible and resolved_ent is not None and (
-                    resolved_ent.entity_status == EntityStatus.PROVISIONAL.value
-                ):
-                    visible = await self._relational.has_visible_fact_for_entity(
-                        resolved_ent.entity_id, predicate
-                    )
-                if not visible:
-                    resolved_ent = None
-                    redirected_from = None
-                    match_type = "UNRESOLVED"
+            if resolved_ent is None:
+                redirected_from = None
+                match_type = "UNRESOLVED"
 
             results.append(
                 {

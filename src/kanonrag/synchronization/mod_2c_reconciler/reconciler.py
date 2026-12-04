@@ -17,7 +17,10 @@ from kanonrag.core.domain.models import (
     EntityRecord,
     FactRecord,
 )
-from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import derive_entity_visibility
+from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+    compute_policy_entity_visibility_and_mask,
+    derive_entity_visibility,
+)
 from kanonrag.storage.ports.interfaces import (
     GraphStorePort,
     RelationalStorePort,
@@ -297,14 +300,12 @@ class BucketReconciler:
             )
 
         if kind == "ENTITY":
-            from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
-                intersect_visibility_triplets,
-            )
-
             e: EntityRecord = master_row
             master_lsn = encode_lsn_hex(e.ver_tli, e.ver_lsn, e.ver_seq)
             force = target_lsn_hex == master_lsn
-            doc_vis: tuple[str, list[str], list[str]] | None = None
+            efacts = await self._relational.list_facts_for_entities_ro(
+                [e.entity_id], use_primary=True
+            )
             masked_title: str | None = None
             if e.entity_type in ("PolicyDoc", "Clause"):
                 cand_dids = extract_policy_doc_ids(e.normalized_aliases)
@@ -313,25 +314,11 @@ class BucketReconciler:
                     if cand_dids
                     else {}
                 )
-                e_docs = [dmap[did] for did in cand_dids if did in dmap]
-                if e_docs:
-                    doc_vis = (
-                        e_docs[0].visibility_tier,
-                        [e_docs[0].org_code],
-                        list(e_docs[0].acl_roles),
-                    )
-                    for d in e_docs[1:]:
-                        doc_vis = intersect_visibility_triplets(
-                            doc_vis, (d.visibility_tier, [d.org_code], list(d.acl_roles))
-                        )
-                    chosen = next(
-                        (d for d in e_docs if d.visibility_tier == doc_vis[0]), e_docs[0]
-                    )
-                    masked_title = chosen.masked_doc_title
-            efacts = await self._relational.list_facts_for_entities_ro(
-                [e.entity_id], use_primary=True
-            )
-            vt, vorgs, vroles = derive_entity_visibility(e, efacts, doc_visibility=doc_vis)
+                (vt, vorgs, vroles), masked_title = compute_policy_entity_visibility_and_mask(
+                    e, dmap, efacts
+                )
+            else:
+                vt, vorgs, vroles = derive_entity_visibility(e, efacts, doc_visibility=None)
             inner_payload = {
                 "entity_id": e.entity_id,
                 "entity_type": e.entity_type,

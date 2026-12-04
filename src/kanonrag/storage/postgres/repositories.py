@@ -15,6 +15,11 @@ from typing import Any
 
 import asyncpg
 
+from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_policy_doc_ids,
+    has_unindexed_policy_lineage,
+)
 from kanonrag.core.codecs.lsn import ZERO_LSN_HEX, decode_lsn_hex, encode_lsn_hex, int_to_pg_lsn
 from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES
 from kanonrag.core.domain.errors import ErrorCode, KanonError
@@ -982,9 +987,11 @@ class PostgresRelationalStore:
         self._lsn_history: list[tuple[int, str]] = []
         self._last_lsn_probe_ms: int = 0
         self._ontology_cache: tuple[float, dict[str, OntologySchemaRule]] | None = None
+        self._all_ontology_rels_cache: tuple[float, list[str]] | None = None
 
     def invalidate_ontology_cache(self) -> None:
         self._ontology_cache = None
+        self._all_ontology_rels_cache = None
 
     def _record_flush_lsn(self, now_ms: int, lsn_hex: str) -> None:
         self._last_flush_lsn_hex = lsn_hex
@@ -1313,7 +1320,11 @@ class PostgresRelationalStore:
         for r in rows:
             for cand in (r["canonical_name"], *(r["normalized_aliases"] or [])):
                 t = str(cand).strip()
-                if len(t) >= 2 and not t.startswith(("DOC_ID:", "CHUNK_ID:")) and t not in seen:
+                if (
+                    len(t) >= 2
+                    and not t.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                    and t not in seen
+                ):
                     seen.add(t)
                     terms.append(t)
                     if len(terms) >= limit:
@@ -2340,10 +2351,9 @@ class PostgresRelationalStore:
                     ents_page = [_row_to_entity(r) for r in e_rows]
                     ent_doc_ids = sorted(
                         {
-                            a.removeprefix("DOC_ID:")
+                            did
                             for e in ents_page
-                            for a in e.normalized_aliases
-                            if a.startswith("DOC_ID:") and a.removeprefix("DOC_ID:")
+                            for did in extract_policy_doc_ids(e.normalized_aliases)
                         }
                     )
                     ent_docs_map: dict[str, DocumentRecord] = {}
@@ -2353,24 +2363,36 @@ class PostgresRelationalStore:
                             ent_doc_ids,
                         )
                         ent_docs_map = {str(dr["doc_id"]): _row_to_doc(dr) for dr in d_rows}
-                    prov_eids = [e.entity_id for e in ents_page if e.entity_status == "PROVISIONAL"]
-                    facts_by_ent: dict[str, list[FactRecord]] = {}
-                    if prov_eids:
+                    need_fact_eids = [
+                        e.entity_id
+                        for e in ents_page
+                        if e.entity_status == "PROVISIONAL"
+                        or has_unindexed_policy_lineage(
+                            e.entity_type, e.normalized_aliases, ent_docs_map
+                        )
+                    ]
+                    facts_by_ent: dict[str, list[FactRecord]] = {
+                        eid: [] for eid in need_fact_eids
+                    }
+                    if need_fact_eids:
                         pf_rows = await conn.fetch(
                             """
                             SELECT * FROM kb_canonical_facts
                             WHERE subj_entity_id = ANY($1::varchar[])
                                OR obj_entity_id = ANY($1::varchar[])
                             """,
-                            prov_eids,
+                            need_fact_eids,
                         )
-                        prov_set = set(prov_eids)
+                        need_fact_set = set(need_fact_eids)
                         for pfr in pf_rows:
                             pf = _row_to_fact(pfr)
-                            if pf.subj_entity_id in prov_set:
-                                facts_by_ent.setdefault(pf.subj_entity_id, []).append(pf)
-                            if pf.obj_entity_id in prov_set and pf.obj_entity_id != pf.subj_entity_id:
-                                facts_by_ent.setdefault(pf.obj_entity_id, []).append(pf)
+                            if pf.subj_entity_id in need_fact_set:
+                                facts_by_ent[pf.subj_entity_id].append(pf)
+                            if (
+                                pf.obj_entity_id in need_fact_set
+                                and pf.obj_entity_id != pf.subj_entity_id
+                            ):
+                                facts_by_ent[pf.obj_entity_id].append(pf)
                     yield "ENTITY", snap_hex, ents_page, {
                         "docs_map": ent_docs_map,
                         "facts_by_ent": facts_by_ent,
@@ -2405,11 +2427,10 @@ class PostgresRelationalStore:
                     pol_doc_ids = sorted(
                         {
                             *(
-                                a.removeprefix("DOC_ID:")
+                                did
                                 for e in ep_map.values()
                                 if e.entity_type in ("PolicyDoc", "Clause")
-                                for a in e.normalized_aliases
-                                if a.startswith("DOC_ID:") and a.removeprefix("DOC_ID:")
+                                for did in extract_policy_doc_ids(e.normalized_aliases)
                             ),
                             *(
                                 dv

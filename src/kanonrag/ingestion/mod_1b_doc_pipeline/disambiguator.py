@@ -7,7 +7,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 from kanonrag.core.codecs.crypto import compute_cert_no_hmac, encrypt_cert_no, mask_cert_no
-from kanonrag.core.codecs.ids import make_entity_id
+from kanonrag.core.codecs.ids import (
+    extract_policy_doc_ids,
+    has_unindexed_policy_lineage,
+    make_entity_id,
+    parse_unindexed_policy_markers,
+    uuid7_hex,
+)
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import DocCategory, EntityStatus, EntityType, VisibilityTier
 from kanonrag.core.domain.models import DocumentRecord, EntityRecord
@@ -34,23 +40,65 @@ def _can_doc_reference_target(src_doc: DocumentRecord, tgt_doc: DocumentRecord) 
 async def _is_policy_entity_allowed(
     relational: RelationalStorePort, ent: EntityRecord, src_doc: DocumentRecord
 ) -> bool:
-    doc_ids = [
-        al.split(":", 1)[1]
-        for al in ent.normalized_aliases
-        if al.startswith("DOC_ID:") and al.split(":", 1)[1]
-    ]
-    if doc_ids:
-        dmap = await relational.get_documents_map(doc_ids, use_primary=True)
-        if dmap:
-            return all(_can_doc_reference_target(src_doc, ref_doc) for ref_doc in dmap.values())
-        for ref_doc_id in doc_ids:
-            if ref_doc_id.startswith(("ext_", "prov_")):
-                if not ref_doc_id.startswith((f"ext_{src_doc.org_code}_", f"prov_{src_doc.org_code}_")):
-                    return False
-            elif ent.entity_status == EntityStatus.PROVISIONAL.value:
-                return False
+    if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
         return True
-    return ent.entity_status != EntityStatus.PROVISIONAL.value
+    eff_org = src_doc.org_code
+    doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
+    dmap = await relational.get_documents_map(doc_ids, use_primary=True) if doc_ids else {}
+    if not dmap and not doc_ids:
+        # Check if entity_id deterministically matches an indexed/queued PolicyDoc in kb_documents
+        raw_matches = await relational.find_documents_by_no_or_title_ro(
+            ent.canonical_name, use_primary=True
+        )
+        for cand_d in raw_matches:
+            if make_entity_id(EntityType.POLICY_DOC.value, doc_id=cand_d.doc_id) == ent.entity_id:
+                dmap[cand_d.doc_id] = cand_d
+                doc_ids.append(cand_d.doc_id)
+
+    for ref_doc in dmap.values():
+        if not _can_doc_reference_target(src_doc, ref_doc):
+            return False
+
+    for ref_doc_id in doc_ids:
+        if ref_doc_id.startswith(("ext_", "prov_")) and not ref_doc_id.startswith(
+            (f"ext_{eff_org}_", f"prov_{eff_org}_")
+        ):
+            return False
+
+    marker_items = parse_unindexed_policy_markers(ent.normalized_aliases)
+    for _, m_tr in marker_items:
+        if m_tr is not None:
+            m_tier, m_orgs, _ = m_tr
+            if m_tier != VisibilityTier.PUBLIC_FULL.value and eff_org not in m_orgs:
+                return False
+
+    if has_unindexed_policy_lineage(ent.entity_type, ent.normalized_aliases, dmap):
+        all_facts = await relational.list_facts_for_entities_ro(
+            [ent.entity_id], use_primary=True
+        )
+        unmasked = [f for f in all_facts if not f.is_masked]
+        pool = [f for f in unmasked if f.valid_to is None] or unmasked
+        if not pool:
+            return (
+                bool(doc_ids)
+                and not marker_items
+                and all(
+                    did in dmap or did.startswith((f"ext_{eff_org}_", f"prov_{eff_org}_"))
+                    for did in doc_ids
+                )
+            )
+        is_merged_or_mixed = bool(marker_items) or bool(dmap) or len(doc_ids) > 1
+        if is_merged_or_mixed:
+            return all(
+                f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                or eff_org in f.owner_org_codes
+                for f in pool
+            )
+        return any(
+            f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value for f in pool
+        ) or all(eff_org in f.owner_org_codes for f in pool)
+
+    return True
 
 
 async def disambiguate_document_candidates(
@@ -161,12 +209,32 @@ async def disambiguate_document_candidates(
                 entities_by_id.setdefault(allowed_matches[0].entity_id, allowed_matches[0])
                 return allowed_matches[0].entity_id
             ext_doc_key = f"ext_{doc.org_code}_{norm_name}"
-            eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
+            if m_type == EntityType.CLAUSE.value:
+                eid = make_entity_id(
+                    EntityType.CLAUSE.value, doc_id=ext_doc_key, section_path=norm_name
+                )
+                ext_etype = EntityType.CLAUSE.value
+            else:
+                eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
+                ext_etype = EntityType.POLICY_DOC.value
+            canon_ext, _ = await relational.resolve_entity_chain(eid, use_primary=True)
+            if canon_ext is not None:
+                if await _is_policy_entity_allowed(relational, canon_ext, doc):
+                    entities_by_id.setdefault(canon_ext.entity_id, canon_ext)
+                    return canon_ext.entity_id
+                ext_doc_key = f"{ext_doc_key}_{uuid7_hex()[:8]}"
+                eid = (
+                    make_entity_id(
+                        EntityType.CLAUSE.value, doc_id=ext_doc_key, section_path=norm_name
+                    )
+                    if ext_etype == EntityType.CLAUSE.value
+                    else make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
+                )
             entities_by_id.setdefault(
                 eid,
                 EntityRecord(
                     entity_id=eid,
-                    entity_type=EntityType.POLICY_DOC.value,
+                    entity_type=ext_etype,
                     canonical_name=norm_name,
                     normalized_aliases=[f"DOC_ID:{ext_doc_key}"],
                     cert_no_hmac=None,
@@ -368,10 +436,45 @@ async def disambiguate_document_candidates(
                             for tc in tgt_chunks
                             if tc.chunk_type == "CLAUSE_BODY"
                         ][:3]
-                te_map = await relational.get_entities_by_ids([tgt_eid], use_primary=True)
-                existing_te = te_map.get(tgt_eid)
-                if existing_te:
-                    entities_by_id.setdefault(tgt_eid, existing_te)
+                canon_te, _ = await relational.resolve_entity_chain(tgt_eid, use_primary=True)
+                if canon_te is not None and not await _is_policy_entity_allowed(
+                    relational, canon_te, doc
+                ):
+                    ref_key = f"{doc.org_code}_{rc['target_doc_no'] or rc['target_title']}_{uuid7_hex()[:8]}"
+                    prov_doc_token = f"prov_{ref_key}"
+                    tgt_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=prov_doc_token)
+                    aliases = [f"DOC_ID:{prov_doc_token}"]
+                    if rc.get("target_doc_no"):
+                        aliases.append(rc["target_doc_no"])
+                    entities_by_id.setdefault(
+                        tgt_eid,
+                        EntityRecord(
+                            entity_id=tgt_eid,
+                            entity_type=EntityType.POLICY_DOC.value,
+                            canonical_name=rc["target_title"],
+                            normalized_aliases=aliases,
+                            cert_no_hmac=None,
+                            cert_no_cipher=None,
+                            cert_no_masked=None,
+                            risk_status="正常",
+                            entity_status=EntityStatus.PROVISIONAL.value,
+                            merged_into_id=None,
+                            ver_tli=1,
+                            ver_lsn="0/1",
+                            ver_seq=1,
+                            created_at=now,
+                            updated_at=now,
+                        ),
+                    )
+                    hit_cids = []
+                    target_doc_id_val = ""
+                    ref_tier = doc.visibility_tier
+                    ref_orgs = [doc.org_code]
+                    ref_roles = list(doc.acl_roles)
+                elif canon_te is not None:
+                    tgt_eid = canon_te.entity_id
+                    entities_by_id.setdefault(tgt_eid, canon_te)
+                    target_doc_id_val = tgt_doc.doc_id
                 else:
                     entities_by_id.setdefault(
                         tgt_eid,
@@ -393,37 +496,51 @@ async def disambiguate_document_candidates(
                             updated_at=now,
                         ),
                     )
-                target_doc_id_val = tgt_doc.doc_id
+                    target_doc_id_val = tgt_doc.doc_id
             else:
                 # External or unauthorized policy: create isolated PROVISIONAL PolicyDoc entity (SPEC-004 §3.3.3)
                 ref_key = f"{doc.org_code}_{rc['target_doc_no'] or rc['target_title']}"
                 prov_doc_token = f"prov_{ref_key}"
                 tgt_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=prov_doc_token)
-                aliases = [f"DOC_ID:{prov_doc_token}"]
-                if rc.get("target_doc_no"):
-                    aliases.append(rc["target_doc_no"])
-                entities_by_id.setdefault(
-                    tgt_eid,
-                    EntityRecord(
-                        entity_id=tgt_eid,
-                        entity_type=EntityType.POLICY_DOC.value,
-                        canonical_name=rc["target_title"],
-                        normalized_aliases=aliases,
-                        cert_no_hmac=None,
-                        cert_no_cipher=None,
-                        cert_no_masked=None,
-                        risk_status="正常",
-                        entity_status=EntityStatus.PROVISIONAL.value,
-                        merged_into_id=None,
-                        ver_tli=1,
-                        ver_lsn="0/1",
-                        ver_seq=1,
-                        created_at=now,
-                        updated_at=now,
-                    ),
-                )
-                hit_cids = []
-                target_doc_id_val = ""
+                canon_prov, _ = await relational.resolve_entity_chain(tgt_eid, use_primary=True)
+                if canon_prov is not None:
+                    if await _is_policy_entity_allowed(relational, canon_prov, doc):
+                        tgt_eid = canon_prov.entity_id
+                        entities_by_id.setdefault(tgt_eid, canon_prov)
+                        hit_cids = []
+                        target_doc_id_val = ""
+                    else:
+                        prov_doc_token = f"{prov_doc_token}_{uuid7_hex()[:8]}"
+                        tgt_eid = make_entity_id(
+                            EntityType.POLICY_DOC.value, doc_id=prov_doc_token
+                        )
+                        canon_prov = None
+                if canon_prov is None:
+                    aliases = [f"DOC_ID:{prov_doc_token}"]
+                    if rc.get("target_doc_no"):
+                        aliases.append(rc["target_doc_no"])
+                    entities_by_id.setdefault(
+                        tgt_eid,
+                        EntityRecord(
+                            entity_id=tgt_eid,
+                            entity_type=EntityType.POLICY_DOC.value,
+                            canonical_name=rc["target_title"],
+                            normalized_aliases=aliases,
+                            cert_no_hmac=None,
+                            cert_no_cipher=None,
+                            cert_no_masked=None,
+                            risk_status="正常",
+                            entity_status=EntityStatus.PROVISIONAL.value,
+                            merged_into_id=None,
+                            ver_tli=1,
+                            ver_lsn="0/1",
+                            ver_seq=1,
+                            created_at=now,
+                            updated_at=now,
+                        ),
+                    )
+                    hit_cids = []
+                    target_doc_id_val = ""
 
             if tgt_eid != rc["subj_entity_id"]:
                 fact_inputs.append(

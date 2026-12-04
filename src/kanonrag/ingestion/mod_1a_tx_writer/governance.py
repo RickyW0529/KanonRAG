@@ -9,8 +9,22 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from kanonrag.core.codecs.crypto import compute_cert_no_hmac, encrypt_cert_no, mask_cert_no
-from kanonrag.core.codecs.ids import compute_bucket_id, extract_policy_doc_ids, make_entity_id
+from kanonrag.core.codecs.crypto import (
+    compute_cert_no_hmac,
+    encrypt_cert_no,
+    mask_cert_no,
+    normalize_cert_no,
+)
+from kanonrag.core.codecs.ids import (
+    compute_bucket_id,
+    extract_policy_doc_ids,
+    has_unindexed_policy_lineage,
+    jcs_canonicalize,
+    make_entity_id,
+    make_unindexed_policy_marker,
+    parse_unindexed_policy_markers,
+    uuid7_hex,
+)
 from kanonrag.core.domain.enums import (
     CdcEventType,
     DocCategory,
@@ -21,6 +35,7 @@ from kanonrag.core.domain.enums import (
     RelationType,
     ReviewStatus,
     VisibilityTier,
+    is_safe_rel_type,
 )
 from kanonrag.core.domain.errors import ErrorCode, KanonError
 from kanonrag.core.domain.models import (
@@ -40,8 +55,10 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     build_entity_cdc_envelope,
     build_fact_cdc_envelope,
     cap_visibility_by_policy_endpoints,
+    compute_policy_entity_visibility_and_mask,
     emit_entity_cdc_with_backing_doc_in_tx,
     intervals_overlap,
+    is_policy_entity_fact_dependent_in_tx,
     resolve_policy_backing_doc_in_tx,
     resolve_tx_merge_chain,
 )
@@ -84,6 +101,143 @@ async def _recompute_and_cap_fact_visibility_in_tx(
     f.owner_org_codes = eff_o
     f.effective_acl_roles = eff_r
     return eff_t, eff_o, eff_r
+
+
+_FORBIDDEN_MC_ACL_KEYS: frozenset[str] = frozenset(
+    {"effective_visibility_tier", "owner_org_codes", "effective_acl_roles"}
+)
+_ALLOWED_MC_KEYS: frozenset[str] = frozenset(
+    {
+        "subj_name",
+        "obj_name",
+        "subj_entity_id",
+        "obj_entity_id",
+        "subj_type",
+        "obj_type",
+        "subj_cert_no",
+        "obj_cert_no",
+        "rel_type",
+        "rel_sub_type",
+        "external_biz_key",
+        "rel_props",
+        "verbatim_quote",
+        "table_cell_ref",
+        "co_occurring_org_entity_ids",
+        "authority_rank",
+        "valid_from",
+        "valid_to",
+        "evidence_type",
+    }
+)
+
+
+def validate_modified_candidate_fields(mc: Any) -> None:
+    """Strictly validate every field & type in `modified_candidate` (`400 INVALID_ARGUMENT` on violation)."""
+    if not isinstance(mc, dict) or len(mc) == 0:
+        raise ValueError("modified_candidate must be a non-empty JSON object")
+    forbidden_acl = _FORBIDDEN_MC_ACL_KEYS & set(mc.keys())
+    if forbidden_acl:
+        raise ValueError(
+            f"modified_candidate cannot override ACL security fields: {sorted(forbidden_acl)}"
+        )
+    unknown = set(mc.keys()) - _ALLOWED_MC_KEYS
+    if unknown:
+        raise ValueError(f"Unsupported fields in modified_candidate: {sorted(unknown)}")
+
+    for nk in ("subj_name", "obj_name"):
+        if nk in mc:
+            v = mc[nk]
+            if not isinstance(v, str) or not v.strip() or len(v) > 256:
+                raise ValueError(f"{nk} in modified_candidate must be a non-empty string (<=256 chars)")
+
+    for ik in ("subj_entity_id", "obj_entity_id"):
+        if ik in mc:
+            v = mc[ik]
+            if not isinstance(v, str) or not v.strip() or len(v) > 64:
+                raise ValueError(f"{ik} in modified_candidate must be a non-empty string (<=64 chars)")
+
+    for tk in ("subj_type", "obj_type"):
+        if tk in mc:
+            v = mc[tk]
+            if not isinstance(v, str) or v not in ("Company", "Person", "PolicyDoc", "Clause"):
+                raise ValueError(f"Invalid {tk} in modified_candidate: {v!r}")
+
+    for ck in ("subj_cert_no", "obj_cert_no"):
+        if ck in mc and mc[ck] is not None:
+            raw_c = mc[ck]
+            if not isinstance(raw_c, str):
+                raise ValueError(f"{ck} in modified_candidate must be a string")
+            norm_c = normalize_cert_no(raw_c)
+            if not (4 <= len(norm_c) <= 64):
+                raise ValueError(
+                    f"Normalized {ck} in modified_candidate must be 4..64 characters"
+                )
+
+    if "rel_type" in mc:
+        rt = mc["rel_type"]
+        if not isinstance(rt, str) or not is_safe_rel_type(rt):
+            raise ValueError(f"Invalid rel_type in modified_candidate: {rt!r}")
+
+    if "rel_sub_type" in mc and mc["rel_sub_type"] is not None:
+        rst = mc["rel_sub_type"]
+        if not isinstance(rst, str) or len(rst) > 64:
+            raise ValueError("rel_sub_type in modified_candidate must be a string (<=64 chars) or null")
+
+    if "external_biz_key" in mc and mc["external_biz_key"] is not None:
+        ebk = mc["external_biz_key"]
+        if not isinstance(ebk, str) or len(ebk) > 128:
+            raise ValueError("external_biz_key in modified_candidate must be a string (<=128 chars) or null")
+
+    if (
+        "verbatim_quote" in mc
+        and mc["verbatim_quote"] is not None
+        and not isinstance(mc["verbatim_quote"], str)
+    ):
+        raise ValueError("verbatim_quote in modified_candidate must be a string or null")
+
+    if "rel_props" in mc and mc["rel_props"] is not None:
+        if not isinstance(mc["rel_props"], dict):
+            raise ValueError("rel_props in modified_candidate must be a JSON object or null")
+        jcs_canonicalize(mc["rel_props"])
+
+    if "table_cell_ref" in mc and mc["table_cell_ref"] is not None:
+        if not isinstance(mc["table_cell_ref"], dict):
+            raise ValueError("table_cell_ref in modified_candidate must be a JSON object or null")
+        jcs_canonicalize(mc["table_cell_ref"])
+
+    if "co_occurring_org_entity_ids" in mc and mc["co_occurring_org_entity_ids"] is not None:
+        co = mc["co_occurring_org_entity_ids"]
+        if not isinstance(co, list) or not all(
+            isinstance(x, str) and bool(x.strip()) and len(x) <= 64 for x in co
+        ):
+            raise ValueError(
+                "co_occurring_org_entity_ids in modified_candidate must be a list of non-empty strings or null"
+            )
+
+    if "authority_rank" in mc:
+        ar = mc["authority_rank"]
+        if isinstance(ar, bool) or not isinstance(ar, int) or not (1 <= ar <= 100):
+            raise ValueError("authority_rank in modified_candidate must be an integer 1..100")
+
+    if "evidence_type" in mc and mc["evidence_type"] is not None:
+        ev_t = mc["evidence_type"]
+        if not isinstance(ev_t, str) or ev_t not in ("TEXT_QUOTE", "TABLE_CELL"):
+            raise ValueError("evidence_type in modified_candidate must be 'TEXT_QUOTE' or 'TABLE_CELL'")
+
+    vf_m: date | None = None
+    if "valid_from" in mc:
+        vf_raw = mc["valid_from"]
+        if not isinstance(vf_raw, str) or not vf_raw.strip():
+            raise ValueError("valid_from in modified_candidate must be a valid ISO date string")
+        vf_m = date.fromisoformat(vf_raw.strip())
+
+    if "valid_to" in mc and mc["valid_to"] is not None:
+        vt_raw = mc["valid_to"]
+        if not isinstance(vt_raw, str) or not vt_raw.strip():
+            raise ValueError("valid_to in modified_candidate must be a valid ISO date string or null")
+        vt_m = date.fromisoformat(vt_raw.strip())
+        if vf_m is not None and vt_m <= vf_m:
+            raise ValueError("valid_to must be > valid_from in modified_candidate")
 
 
 def _normalize_review_name(name: str) -> str:
@@ -151,12 +305,18 @@ async def execute_supersede_in_tx(
     effective_end_date: date,
     ontology_rules: dict[str, OntologySchemaRule],
     tx_now: datetime,
+    caller_org: str | None = None,
 ) -> dict[str, int]:
     old_doc = await tx.get_document(old_doc_id)
     if old_doc is None:
         raise KanonError(
             code=ErrorCode.RESOURCE_NOT_FOUND,
             message=f"old_doc_id {old_doc_id!r} does not exist",
+        )
+    if caller_org is not None and old_doc.org_code != caller_org:
+        raise KanonError(
+            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+            message=f"Caller org_code {caller_org!r} cannot supersede document {old_doc_id!r} owned by {old_doc.org_code!r}",
         )
     if effective_end_date <= old_doc.valid_from:
         raise KanonError(
@@ -171,6 +331,15 @@ async def execute_supersede_in_tx(
             raise KanonError(
                 code=ErrorCode.RESOURCE_NOT_FOUND,
                 message=f"new_doc_id {new_doc_id!r} does not exist",
+            )
+        if (
+            caller_org is not None
+            and new_doc.org_code != caller_org
+            and new_doc.visibility_tier != VisibilityTier.PUBLIC_FULL.value
+        ):
+            raise KanonError(
+                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                message=f"Caller org_code {caller_org!r} cannot link non-public replacement document {new_doc_id!r}",
             )
 
     # Pre-scan chunks & affected facts and lock all involved entities in ascending order
@@ -341,10 +510,9 @@ async def execute_supersede_in_tx(
         )
         for eid in impacted_ep_eids:
             ent_locked = locked_ents[eid]
-            is_unindexed_policy = False
-            if ent_locked.entity_type in ("PolicyDoc", "Clause"):
-                own_v, _ = await resolve_policy_backing_doc_in_tx(tx, ent_locked)
-                is_unindexed_policy = own_v is None
+            is_unindexed_policy = await is_policy_entity_fact_dependent_in_tx(
+                tx, ent_locked
+            )
             if ent_locked.entity_status == EntityStatus.PROVISIONAL.value or is_unindexed_policy:
                 efacts = await tx.list_facts_for_entity(eid)
                 await emit_entity_cdc_with_backing_doc_in_tx(
@@ -424,10 +592,7 @@ async def execute_mask_edges_in_tx(
             updated_ids.append(f.fact_id)
 
     for eid, ent in sorted(locked_ents.items()):
-        is_unindexed_policy = False
-        if ent.entity_type in ("PolicyDoc", "Clause"):
-            own_v, _ = await resolve_policy_backing_doc_in_tx(tx, ent)
-            is_unindexed_policy = own_v is None
+        is_unindexed_policy = await is_policy_entity_fact_dependent_in_tx(tx, ent)
         if ent.entity_status == EntityStatus.PROVISIONAL.value or is_unindexed_policy:
             efacts = await tx.list_facts_for_entity(eid)
             await emit_entity_cdc_with_backing_doc_in_tx(tx, op_counter, ent, efacts)
@@ -519,8 +684,39 @@ async def execute_entity_merge_or_split_in_tx(
             affected_tokens.append(f"REDIRECT:{d_locked.entity_id}")
 
         # 3. Differential alias union onto target (CDC emitted after fact rewrites for accurate visibility)
+        extra_policy_markers: list[str] = []
+        if tgt.entity_type in ("PolicyDoc", "Clause"):
+            await resolve_policy_backing_doc_in_tx(tx, src, related_facts=s_facts)
+            await resolve_policy_backing_doc_in_tx(tx, tgt, related_facts=t_facts)
+            get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
+            s_dids = extract_policy_doc_ids(src.normalized_aliases)
+            s_dmap = {
+                did: d for did in s_dids if (d := await get_doc_fn(did)) is not None
+            }
+            if has_unindexed_policy_lineage(
+                src.entity_type, src.normalized_aliases, s_dmap
+            ):
+                s_vis, _ = compute_policy_entity_visibility_and_mask(src, s_dmap, s_facts)
+                extra_policy_markers.append(
+                    make_unindexed_policy_marker(src.entity_id, s_vis)
+                )
+            t_dids = extract_policy_doc_ids(tgt.normalized_aliases)
+            t_dmap = {
+                did: d for did in t_dids if (d := await get_doc_fn(did)) is not None
+            }
+            if has_unindexed_policy_lineage(
+                tgt.entity_type, tgt.normalized_aliases, t_dmap
+            ) and not any(
+                meid == tgt.entity_id
+                for meid, _ in parse_unindexed_policy_markers(tgt.normalized_aliases)
+            ):
+                t_vis, _ = compute_policy_entity_visibility_and_mask(tgt, t_dmap, t_facts)
+                extra_policy_markers.append(
+                    make_unindexed_policy_marker(tgt.entity_id, t_vis)
+                )
+
         existing_tgt_names = {tgt.canonical_name} | set(tgt.normalized_aliases)
-        cand_names = [src.canonical_name, *src.normalized_aliases]
+        cand_names = [src.canonical_name, *src.normalized_aliases, *extra_policy_markers]
         for nm in cand_names:
             if nm and nm not in existing_tgt_names:
                 tgt.normalized_aliases.append(nm)
@@ -981,31 +1177,66 @@ async def _is_policy_entity_allowed_for_doc(
     src_doc: DocumentRecord | None,
     caller_org: str | None = None,
 ) -> bool:
+    if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+        return True
     eff_org = src_doc.org_code if src_doc is not None else caller_org
+    await resolve_policy_backing_doc_in_tx(tx, ent)
     get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
     doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
-    found_docs: list[DocumentRecord] = []
+    dmap: dict[str, DocumentRecord] = {}
     for ref_doc_id in doc_ids:
         ref_doc = await get_doc_fn(ref_doc_id)
         if ref_doc is not None:
-            found_docs.append(ref_doc)
-    if found_docs:
-        return all(
+            dmap[ref_doc_id] = ref_doc
+
+    for d in dmap.values():
+        if not (
             (eff_org is not None and d.org_code == eff_org)
             or d.visibility_tier == VisibilityTier.PUBLIC_FULL.value
-            for d in found_docs
-        )
-    if doc_ids:
-        for ref_doc_id in doc_ids:
-            if ref_doc_id.startswith(("ext_", "prov_")):
-                if not eff_org or not ref_doc_id.startswith(
-                    (f"ext_{eff_org}_", f"prov_{eff_org}_")
-                ):
-                    return False
-            elif ent.entity_status == EntityStatus.PROVISIONAL.value:
+        ):
+            return False
+
+    for ref_doc_id in doc_ids:
+        if ref_doc_id.startswith(("ext_", "prov_")) and (
+            not eff_org
+            or not ref_doc_id.startswith((f"ext_{eff_org}_", f"prov_{eff_org}_"))
+        ):
+            return False
+
+    marker_items = parse_unindexed_policy_markers(ent.normalized_aliases)
+    for _, m_tr in marker_items:
+        if m_tr is not None:
+            m_tier, m_orgs, _ = m_tr
+            if m_tier != VisibilityTier.PUBLIC_FULL.value and (
+                not eff_org or eff_org not in m_orgs
+            ):
                 return False
-        return True
-    return ent.entity_status != EntityStatus.PROVISIONAL.value
+
+    if has_unindexed_policy_lineage(ent.entity_type, ent.normalized_aliases, dmap):
+        efacts = [f for f in await tx.list_facts_for_entity(ent.entity_id) if not f.is_masked]
+        pool = [f for f in efacts if f.valid_to is None] or efacts
+        if not pool:
+            return (
+                bool(doc_ids)
+                and not marker_items
+                and all(
+                    did in dmap
+                    or (bool(eff_org) and did.startswith((f"ext_{eff_org}_", f"prov_{eff_org}_")))
+                    for did in doc_ids
+                )
+            )
+        is_merged_or_mixed = bool(marker_items) or bool(dmap) or len(doc_ids) > 1
+        if is_merged_or_mixed:
+            return all(
+                f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                or (bool(eff_org) and eff_org in f.owner_org_codes)
+                for f in pool
+            )
+        return any(
+            f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value for f in pool
+        ) or (bool(eff_org) and all(eff_org in f.owner_org_codes for f in pool))
+
+    return True
 
 
 async def _find_1_to_2_hop_org_matches_in_tx(
@@ -1069,7 +1300,24 @@ async def _prepare_review_endpoint_in_tx(
 ) -> tuple[str, EntityRecord | None]:
     """Resolve or prepare a new endpoint entity in memory (persisted in ascending order before lock)."""
     eff_org = src_doc.org_code if src_doc is not None else caller_org
-    if explicit_id:
+    if explicit_id is not None:
+        if not isinstance(explicit_id, str) or not explicit_id.strip():
+            raise KanonError(
+                code=ErrorCode.INVALID_ARGUMENT,
+                message="Explicit endpoint entity_id must be a non-empty string",
+            )
+        raw_exp = await tx.get_entity(explicit_id)
+        if (
+            raw_exp is not None
+            and raw_exp.entity_type in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value)
+            and not await _is_policy_entity_allowed_for_doc(
+                tx, raw_exp, src_doc, caller_org=eff_org
+            )
+        ):
+            raise KanonError(
+                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                message="Cross-org non-public PolicyDoc/Clause reference forbidden in review",
+            )
         resolved = await resolve_tx_merge_chain(tx, explicit_id)
         existing_exp = await tx.get_entity(resolved)
         if existing_exp is None:
@@ -1084,13 +1332,23 @@ async def _prepare_review_endpoint_in_tx(
             tx, existing_exp, src_doc, caller_org=eff_org
         ):
             raise KanonError(
-                code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
                 message="Cross-org non-public PolicyDoc/Clause reference forbidden in review",
             )
         return resolved, None
 
-    etype = raw_type or EntityType.COMPANY.value
-    if etype not in (
+    if raw_name is not None and (not isinstance(raw_name, str) or not raw_name.strip()):
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message="Endpoint name in review candidate must be a non-empty string",
+        )
+    if raw_cert is not None and not isinstance(raw_cert, str):
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message="Endpoint cert_no in review candidate must be a string",
+        )
+    etype = raw_type if raw_type is not None else EntityType.COMPANY.value
+    if not isinstance(etype, str) or etype not in (
         EntityType.COMPANY.value,
         EntityType.PERSON.value,
         EntityType.POLICY_DOC.value,
@@ -1192,7 +1450,19 @@ async def _prepare_review_endpoint_in_tx(
             ext_etype = EntityType.POLICY_DOC.value
         existing_ext = await tx.get_entity(eid)
         if existing_ext is not None:
-            return await resolve_tx_merge_chain(tx, existing_ext.entity_id), None
+            resolved_ext = await resolve_tx_merge_chain(tx, existing_ext.entity_id)
+            resolved_ext_ent = await tx.get_entity(resolved_ext)
+            if resolved_ext_ent is not None and await _is_policy_entity_allowed_for_doc(
+                tx, resolved_ext_ent, src_doc, caller_org=eff_org
+            ):
+                return resolved_ext, None
+            ext_doc_key = f"{ext_doc_key}_{uuid7_hex()[:8]}"
+            if etype == EntityType.CLAUSE.value:
+                eid = make_entity_id(
+                    EntityType.CLAUSE.value, doc_id=ext_doc_key, section_path=norm_name
+                )
+            else:
+                eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
         ent = EntityRecord(
             entity_id=eid,
             entity_type=ext_etype,
@@ -1261,9 +1531,34 @@ async def execute_review_decision_in_tx(
             code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
             message=f"review_id {review_id} is already decided with status={item.status!r}",
         )
+    doc = await tx.get_document(item.doc_id) if item.doc_id else None
+    item_orgs = [
+        o for o in (item.candidate_json.get("owner_org_codes") or []) if isinstance(o, str) and o
+    ]
+    if caller_org is not None:
+        if doc is not None and doc.org_code != caller_org:
+            raise KanonError(
+                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                message=f"Caller org_code {caller_org!r} cannot decide review belonging to {doc.org_code!r}",
+            )
+        if doc is None and item_orgs and caller_org not in item_orgs:
+            raise KanonError(
+                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                message=f"Caller org_code {caller_org!r} cannot decide review belonging to {item_orgs!r}",
+            )
+
     if not approve:
         await tx.update_review_status(review_id, ReviewStatus.REJECTED.value)
         return ReviewStatus.REJECTED
+
+    if modified_candidate is not None:
+        try:
+            validate_modified_candidate_fields(modified_candidate)
+        except ValueError as exc:
+            raise KanonError(
+                code=ErrorCode.INVALID_ARGUMENT,
+                message=str(exc),
+            ) from exc
 
     cand = copy.deepcopy(item.candidate_json)
     if modified_candidate:
@@ -1294,14 +1589,34 @@ async def execute_review_decision_in_tx(
                     cand.setdefault("obj_name", orig_oent.canonical_name)
         cand.update(clean_mod)
 
-    doc = await tx.get_document(item.doc_id) if item.doc_id else None
     doc_vis = (doc.visibility_tier, [doc.org_code], list(doc.acl_roles)) if doc else None
     cand_orgs = [o for o in (cand.get("owner_org_codes") or []) if isinstance(o, str) and o]
     eff_caller_org = (
         doc.org_code if doc is not None else (cand_orgs[0] if cand_orgs else caller_org)
     )
 
-    co_orgs: set[str] = set(cand.get("co_occurring_org_entity_ids") or [])
+    raw_co_orgs = cand.get("co_occurring_org_entity_ids")
+    if raw_co_orgs is not None and (
+        not isinstance(raw_co_orgs, list)
+        or not all(isinstance(x, str) and bool(x.strip()) for x in raw_co_orgs)
+    ):
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message="co_occurring_org_entity_ids in review candidate must be a list of non-empty strings",
+        )
+    for sk in ("rel_sub_type", "external_biz_key", "verbatim_quote"):
+        if cand.get(sk) is not None and not isinstance(cand.get(sk), str):
+            raise KanonError(
+                code=ErrorCode.INVALID_ARGUMENT,
+                message=f"{sk} in review candidate must be a string or null",
+            )
+    if cand.get("table_cell_ref") is not None and not isinstance(cand.get("table_cell_ref"), dict):
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message="table_cell_ref in review candidate must be a JSON object or null",
+        )
+
+    co_orgs: set[str] = set(raw_co_orgs or [])
     s_is_uncert_person = (
         not cand.get("subj_entity_id")
         and not cand.get("subj_cert_no")
@@ -1403,12 +1718,18 @@ async def execute_review_decision_in_tx(
     obj_created = obj_new is not None
 
     default_rank = 80 if (doc is None or doc.doc_category == DocCategory.POLICY.value) else 50
+    raw_rank = cand.get("authority_rank", default_rank)
+    if isinstance(raw_rank, bool):
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message=f"Invalid authority_rank in review candidate: {raw_rank!r}",
+        )
     try:
-        rank = int(cand.get("authority_rank", default_rank))
+        rank = int(raw_rank)
     except (TypeError, ValueError) as exc:
         raise KanonError(
             code=ErrorCode.INVALID_ARGUMENT,
-            message=f"Invalid authority_rank in review candidate: {cand.get('authority_rank')!r}",
+            message=f"Invalid authority_rank in review candidate: {raw_rank!r}",
         ) from exc
     if not (1 <= rank <= 100):
         raise KanonError(
@@ -1422,13 +1743,19 @@ async def execute_review_decision_in_tx(
             message="rel_props in review candidate must be a JSON object",
         )
     fallback_date = doc.publish_date if doc is not None else tx_now.date()
-    if modified_candidate and "valid_from" in modified_candidate and modified_candidate["valid_from"]:
+    if modified_candidate and "valid_from" in modified_candidate:
+        vf_raw = modified_candidate["valid_from"]
+        if not isinstance(vf_raw, str) or not vf_raw.strip():
+            raise KanonError(
+                code=ErrorCode.INVALID_ARGUMENT,
+                message=f"Invalid valid_from in modified_candidate: {vf_raw!r}",
+            )
         try:
-            vf = date.fromisoformat(str(modified_candidate["valid_from"]).strip()[:10])
+            vf = date.fromisoformat(vf_raw.strip())
         except ValueError as exc:
             raise KanonError(
                 code=ErrorCode.INVALID_ARGUMENT,
-                message=f"Invalid valid_from in modified_candidate: {modified_candidate['valid_from']!r}",
+                message=f"Invalid valid_from in modified_candidate: {vf_raw!r}",
             ) from exc
     else:
         vf = _parse_review_date(cand.get("valid_from"), fallback_date)
@@ -1437,12 +1764,18 @@ async def execute_review_decision_in_tx(
         if modified_candidate["valid_to"] is None:
             vt = None
         else:
+            vt_raw = modified_candidate["valid_to"]
+            if not isinstance(vt_raw, str) or not vt_raw.strip():
+                raise KanonError(
+                    code=ErrorCode.INVALID_ARGUMENT,
+                    message=f"Invalid valid_to in modified_candidate: {vt_raw!r}",
+                )
             try:
-                vt = date.fromisoformat(str(modified_candidate["valid_to"]).strip()[:10])
+                vt = date.fromisoformat(vt_raw.strip())
             except ValueError as exc:
                 raise KanonError(
                     code=ErrorCode.INVALID_ARGUMENT,
-                    message=f"Invalid valid_to in modified_candidate: {modified_candidate['valid_to']!r}",
+                    message=f"Invalid valid_to in modified_candidate: {vt_raw!r}",
                 ) from exc
             if vt <= vf:
                 raise KanonError(
@@ -1452,9 +1785,14 @@ async def execute_review_decision_in_tx(
     else:
         vt = _parse_review_date(cand.get("valid_to"), fallback_date) if cand.get("valid_to") else None
         if vt is not None and vt <= vf:
+            if modified_candidate and "valid_from" in modified_candidate:
+                raise KanonError(
+                    code=ErrorCode.INVALID_ARGUMENT,
+                    message=f"valid_to ({vt}) must be > valid_from ({vf})",
+                )
             vt = None
 
-    if "rel_type" not in cand or not cand["rel_type"]:
+    if "rel_type" not in cand or not isinstance(cand["rel_type"], str) or not cand["rel_type"]:
         raise KanonError(
             code=ErrorCode.INVALID_ARGUMENT,
             message="Review candidate must specify rel_type",
@@ -1529,10 +1867,7 @@ async def execute_review_decision_in_tx(
             continue
         emitted_ep.add(eid)
         le = locked[eid]
-        is_unindexed_policy = False
-        if le.entity_type in ("PolicyDoc", "Clause"):
-            own_v, _ = await resolve_policy_backing_doc_in_tx(tx, le)
-            is_unindexed_policy = own_v is None
+        is_unindexed_policy = await is_policy_entity_fact_dependent_in_tx(tx, le)
         if created or le.entity_status == EntityStatus.PROVISIONAL.value or is_unindexed_policy:
             efacts = await tx.list_facts_for_entity(eid)
             await emit_entity_cdc_with_backing_doc_in_tx(

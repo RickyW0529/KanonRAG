@@ -10,11 +10,15 @@ from datetime import date, datetime
 from typing import Any
 
 from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
     compute_bucket_id,
     extract_policy_doc_ids,
+    extract_unindexed_policy_markers,
+    has_unindexed_policy_lineage,
     jcs_canonicalize,
     make_entity_id,
     make_fact_id,
+    parse_unindexed_policy_markers,
 )
 from kanonrag.core.domain.enums import (
     VISIBILITY_RANK,
@@ -181,13 +185,111 @@ def intersect_document_visibility(
     )
 
 
+def derive_strictest_policy_fact_visibility(
+    related_facts: list[FactRecord],
+    marker_triplets: list[tuple[str, list[str], list[str]]] | None = None,
+) -> tuple[str, list[str], list[str]]:
+    """Intersect ACL visibility across merged/mixed unindexed policy facts and lineage markers."""
+    triplets: list[tuple[str, list[str], list[str]]] = [
+        (t, list(o), list(r)) for t, o, r in (marker_triplets or [])
+    ]
+    unmasked = [f for f in related_facts if not f.is_masked]
+    pool = [f for f in unmasked if f.valid_to is None] or unmasked
+    for f in pool:
+        triplets.append(
+            (
+                f.effective_visibility_tier,
+                list(f.owner_org_codes),
+                list(f.effective_acl_roles),
+            )
+        )
+    if not triplets:
+        return VisibilityTier.STRICT_ISOLATED.value, [], []
+    cur = triplets[0]
+    for nxt in triplets[1:]:
+        cur = intersect_visibility_triplets(cur, nxt)
+    return cur
+
+
+def compute_policy_entity_visibility_and_mask(
+    entity: EntityRecord,
+    docs_map: dict[str, DocumentRecord],
+    related_facts: list[FactRecord],
+) -> tuple[tuple[str, list[str], list[str]], str | None]:
+    """Unified visibility & `masked_doc_title` resolver for indexed, unindexed, and mixed `PolicyDoc`/`Clause`."""
+    if entity.entity_type not in ("PolicyDoc", "Clause"):
+        return derive_entity_visibility(entity, related_facts, doc_visibility=None), None
+
+    cand_dids = extract_policy_doc_ids(entity.normalized_aliases)
+    e_docs = [docs_map[did] for did in cand_dids if did in docs_map]
+    marker_items = parse_unindexed_policy_markers(entity.normalized_aliases)
+    marker_triplets = [tr for _, tr in marker_items if tr is not None]
+    has_unindexed = has_unindexed_policy_lineage(
+        entity.entity_type, entity.normalized_aliases, docs_map
+    )
+    is_merged_or_mixed = (
+        bool(marker_items)
+        or (bool(e_docs) and has_unindexed)
+        or (len(cand_dids) > 1 and has_unindexed)
+    )
+
+    doc_vis: tuple[str, list[str], list[str]] | None = None
+    doc_masked_title: str | None = None
+    if e_docs:
+        doc_vis = (
+            e_docs[0].visibility_tier,
+            [e_docs[0].org_code],
+            list(e_docs[0].acl_roles),
+        )
+        for d in e_docs[1:]:
+            doc_vis = intersect_visibility_triplets(
+                doc_vis, (d.visibility_tier, [d.org_code], list(d.acl_roles))
+            )
+        chosen_doc = next(
+            (
+                d
+                for d in e_docs
+                if make_entity_id("PolicyDoc", doc_id=d.doc_id) == entity.entity_id
+                and d.visibility_tier == doc_vis[0]
+            ),
+            next((d for d in e_docs if d.visibility_tier == doc_vis[0]), e_docs[0]),
+        )
+        doc_masked_title = chosen_doc.masked_doc_title
+
+    default_mask = "内部条款" if entity.entity_type == "Clause" else "内部制度"
+    if not has_unindexed and doc_vis is not None:
+        return doc_vis, doc_masked_title
+
+    if is_merged_or_mixed:
+        if marker_triplets and len(marker_triplets) == len(marker_items) and (
+            doc_vis is not None or len(cand_dids) <= 1
+        ):
+            unidx_vis = marker_triplets[0]
+            for mtr in marker_triplets[1:]:
+                unidx_vis = intersect_visibility_triplets(unidx_vis, mtr)
+        else:
+            unidx_vis = derive_strictest_policy_fact_visibility(related_facts, marker_triplets)
+        vis = intersect_visibility_triplets(doc_vis, unidx_vis) if doc_vis is not None else unidx_vis
+        if doc_vis is not None and unidx_vis[0] == VisibilityTier.PUBLIC_FULL.value:
+            masked_title = doc_masked_title
+        else:
+            masked_title = default_mask if vis[0] == VisibilityTier.CROSS_ORG_CLUE.value else None
+        return vis, masked_title
+
+    vis = derive_entity_visibility(entity, related_facts, doc_visibility=None)
+    masked_title = default_mask if vis[0] == VisibilityTier.CROSS_ORG_CLUE.value else None
+    return vis, masked_title
+
+
 async def resolve_policy_backing_doc_in_tx(
     tx: RelationalTxPort,
     ent: EntityRecord | None,
+    *,
+    related_facts: list[FactRecord] | None = None,
 ) -> tuple[tuple[str, list[str], list[str]] | None, str | None]:
-    """Resolve an entity's own backing `kb_documents` visibility triplet and `masked_doc_title`.
+    """Resolve an entity's own backing `kb_documents` (and mixed/merged unindexed lineage) visibility triplet and `masked_doc_title`.
 
-    Returns `(None, None)` for non-policy entities or unindexed external (`ext_...` / `prov_...`) policy entities.
+    Returns `(None, None)` for non-policy entities or single unmerged unindexed (`ext_...` / `prov_...`) policy entities.
     """
     if ent is None or ent.entity_type not in ("PolicyDoc", "Clause"):
         return None, None
@@ -234,7 +336,7 @@ async def resolve_policy_backing_doc_in_tx(
                 *(
                     a
                     for a in ent.normalized_aliases
-                    if not a.startswith(("DOC_ID:", "CLAUSE:", "CHUNK_ID:"))
+                    if not a.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
                 ),
             ]
             for tok in tokens:
@@ -248,34 +350,59 @@ async def resolve_policy_backing_doc_in_tx(
                         seen_doc_ids.add(doc.doc_id)
                         found_docs.append(doc)
 
-    if not found_docs:
-        return None, None
-
     for d in found_docs:
         doc_tag = f"DOC_ID:{d.doc_id}"
         if doc_tag not in ent.normalized_aliases:
             ent.normalized_aliases.append(doc_tag)
 
-    vis: tuple[str, list[str], list[str]] = (
-        found_docs[0].visibility_tier,
-        [found_docs[0].org_code],
-        list(found_docs[0].acl_roles),
+    docs_map = {d.doc_id: d for d in found_docs}
+    has_unindexed = has_unindexed_policy_lineage(
+        ent.entity_type, ent.normalized_aliases, docs_map
     )
-    for doc in found_docs[1:]:
-        vis = intersect_visibility_triplets(
-            vis, (doc.visibility_tier, [doc.org_code], list(doc.acl_roles))
-        )
+    marker_eids = extract_unindexed_policy_markers(ent.normalized_aliases)
+    eff_cand_dids = extract_policy_doc_ids(ent.normalized_aliases)
+    is_merged_or_mixed = (
+        bool(marker_eids)
+        or (bool(found_docs) and has_unindexed)
+        or (len(eff_cand_dids) > 1 and has_unindexed)
+    )
 
-    chosen_doc = next(
-        (
-            d
-            for d in found_docs
-            if make_entity_id("PolicyDoc", doc_id=d.doc_id) == ent.entity_id
-            and d.visibility_tier == vis[0]
-        ),
-        next((d for d in found_docs if d.visibility_tier == vis[0]), found_docs[0]),
-    )
-    return vis, chosen_doc.masked_doc_title
+    if not found_docs and not is_merged_or_mixed:
+        return None, None
+
+    efacts: list[FactRecord] = []
+    if has_unindexed:
+        base_facts = (
+            list(related_facts)
+            if related_facts is not None
+            else await tx.list_facts_for_entity(ent.entity_id)
+        )
+        by_fid = {f.fact_id: f for f in base_facts}
+        for meid in marker_eids:
+            if meid != ent.entity_id:
+                for mf in await tx.list_facts_for_entity(meid):
+                    by_fid.setdefault(mf.fact_id, mf)
+        efacts = list(by_fid.values())
+
+    return compute_policy_entity_visibility_and_mask(ent, docs_map, efacts)
+
+
+async def is_policy_entity_fact_dependent_in_tx(
+    tx: RelationalTxPort, ent: EntityRecord
+) -> bool:
+    """Return True when a `PolicyDoc`/`Clause` derives or caps its visibility from facts (unindexed or mixed)."""
+    if ent.entity_type not in ("PolicyDoc", "Clause"):
+        return False
+    own_v, _ = await resolve_policy_backing_doc_in_tx(tx, ent)
+    if own_v is None:
+        return True
+    if extract_unindexed_policy_markers(ent.normalized_aliases):
+        return True
+    get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
+    for did in extract_policy_doc_ids(ent.normalized_aliases):
+        if await get_doc_fn(did) is None:
+            return True
+    return False
 
 
 async def cap_visibility_by_policy_endpoints(
@@ -284,12 +411,26 @@ async def cap_visibility_by_policy_endpoints(
     obj_ent: EntityRecord | None,
     triplet: tuple[str, list[str], list[str]],
 ) -> tuple[str, list[str], list[str]]:
-    """Cap fact visibility so edges touching `PolicyDoc`/`Clause` endpoints never exceed endpoint doc visibility."""
+    """Cap fact visibility so edges touching `PolicyDoc`/`Clause` endpoints never exceed endpoint policy visibility."""
     cur = triplet
     for ent in (subj_ent, obj_ent):
+        if ent is None or ent.entity_type not in ("PolicyDoc", "Clause"):
+            continue
         ep_vis, _ = await resolve_policy_backing_doc_in_tx(tx, ent)
         if ep_vis is not None:
             cur = intersect_visibility_triplets(cur, ep_vis)
+            continue
+        # Unmerged unindexed policy defense-in-depth: a cross-org citation cannot upgrade an existing
+        # STRICT_ISOLATED / CROSS_ORG_CLUE policy's visibility to PUBLIC_FULL.
+        efacts = [f for f in await tx.list_facts_for_entity(ent.entity_id) if not f.is_masked]
+        if efacts:
+            existing_vis = derive_entity_visibility(ent, efacts, doc_visibility=None)
+            if (
+                existing_vis[0] != VisibilityTier.PUBLIC_FULL.value
+                and existing_vis[1]
+                and not (set(cur[1]) & set(existing_vis[1]))
+            ):
+                cur = intersect_visibility_triplets(cur, existing_vis)
     return cur
 
 
@@ -344,32 +485,35 @@ def derive_entity_visibility(
 ) -> tuple[str, list[str], list[str]]:
     """Compute entity-level vector visibility triplet per SPEC-003 §4 Step 4."""
     if entity.entity_type in ("PolicyDoc", "Clause"):
+        marker_items = parse_unindexed_policy_markers(entity.normalized_aliases)
+        if marker_items:
+            marker_triplets = [tr for _, tr in marker_items if tr is not None]
+            if marker_triplets and len(marker_triplets) == len(marker_items):
+                unidx_vis = marker_triplets[0]
+                for mtr in marker_triplets[1:]:
+                    unidx_vis = intersect_visibility_triplets(unidx_vis, mtr)
+            else:
+                unidx_vis = derive_strictest_policy_fact_visibility(
+                    related_facts, marker_triplets
+                )
+            return (
+                intersect_visibility_triplets(doc_visibility, unidx_vis)
+                if doc_visibility is not None
+                else unidx_vis
+            )
         if doc_visibility is not None:
             return doc_visibility
         active_facts = [
             f for f in related_facts if not f.is_masked and f.valid_to is None
         ]
-        if active_facts:
+        pool = active_facts or [f for f in related_facts if not f.is_masked]
+        if pool:
             best_tier = max(
-                (f.effective_visibility_tier for f in active_facts),
+                (f.effective_visibility_tier for f in pool),
                 key=lambda t: VISIBILITY_RANK.get(t, 1),
             )
-            orgs = sorted({o for f in active_facts for o in f.owner_org_codes if o})
-            roles = sorted({r for f in active_facts for r in f.effective_acl_roles if r})
-            return best_tier, orgs, roles
-        restricted_hist = [
-            f
-            for f in related_facts
-            if not f.is_masked
-            and f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
-        ]
-        if restricted_hist:
-            best_tier = max(
-                (f.effective_visibility_tier for f in restricted_hist),
-                key=lambda t: VISIBILITY_RANK.get(t, 1),
-            )
-            orgs = sorted({o for f in restricted_hist for o in f.owner_org_codes if o})
-            roles = sorted({r for f in restricted_hist for r in f.effective_acl_roles if r})
+            orgs = sorted({o for f in pool for o in f.owner_org_codes if o})
+            roles = sorted({r for f in pool for r in f.effective_acl_roles if r})
             return best_tier, orgs, roles
         return VisibilityTier.STRICT_ISOLATED.value, [], []
 
@@ -445,13 +589,33 @@ async def emit_entity_cdc_with_backing_doc_in_tx(
     fallback_non_policy_doc_vis: tuple[str, list[str], list[str]] | None = None,
 ) -> CdcEventEnvelope:
     """Resolve an entity's own `kb_documents` backing row (if `PolicyDoc`/`Clause`), upsert & emit `ENTITY_UPSERT`."""
-    own_doc_vis, own_masked_title = await resolve_policy_backing_doc_in_tx(tx, entity)
+    eff_facts = related_facts
+    if (
+        not eff_facts
+        and entity.entity_type in ("PolicyDoc", "Clause")
+        and (
+            extract_unindexed_policy_markers(entity.normalized_aliases)
+            or not extract_policy_doc_ids(entity.normalized_aliases)
+        )
+    ):
+        eff_facts = await tx.list_facts_for_entity(entity.entity_id)
+    own_doc_vis, own_masked_title = await resolve_policy_backing_doc_in_tx(
+        tx, entity, related_facts=eff_facts if eff_facts else None
+    )
+    if entity.entity_type in ("PolicyDoc", "Clause") and own_doc_vis is None and not eff_facts:
+        eff_facts = await tx.list_facts_for_entity(entity.entity_id)
     eff_doc_vis = (
         own_doc_vis
         if entity.entity_type in ("PolicyDoc", "Clause")
         else fallback_non_policy_doc_vis
     )
-    vis = derive_entity_visibility(entity, related_facts, doc_visibility=eff_doc_vis)
+    vis = derive_entity_visibility(entity, eff_facts, doc_visibility=eff_doc_vis)
+    if (
+        entity.entity_type in ("PolicyDoc", "Clause")
+        and own_masked_title is None
+        and vis[0] == VisibilityTier.CROSS_ORG_CLUE.value
+    ):
+        own_masked_title = "内部条款" if entity.entity_type == "Clause" else "内部制度"
     env = build_entity_cdc_envelope(
         tx,
         op_counter,

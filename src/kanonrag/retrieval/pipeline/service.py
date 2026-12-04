@@ -187,7 +187,9 @@ class OnlineRetrievalPipeline:
         self, ctx: ReadRequestContext, payload: dict[str, Any]
     ) -> dict[str, Any]:
         check_remaining_budget_or_503(ctx, self._settings)
-        await self._validate_rel_types_or_400(payload.get("rel_types"), ctx.trace_id)
+        await self._validate_rel_types_or_400(
+            payload.get("rel_types"), ctx.trace_id, allow_inactive=True
+        )
         await self._sync_graph_known_rel_types(include_inactive=True)
         await bind_watermarks_and_replica(
             ctx, payload.get("min_watermark_lsn"), self._relational, self._cache

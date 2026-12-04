@@ -14,7 +14,14 @@ from typing import Any
 
 import numpy as np
 
-from kanonrag.core.codecs.ids import compute_bucket_id, make_entity_id, parse_and_validate_s3_uri
+from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
+    compute_bucket_id,
+    extract_policy_doc_ids,
+    has_unindexed_policy_lineage,
+    make_entity_id,
+    parse_and_validate_s3_uri,
+)
 from kanonrag.core.codecs.lsn import (
     ZERO_LSN_HEX,
     CompositeLSN,
@@ -655,7 +662,11 @@ class InMemoryRelationalStore:
             if e.entity_type == "Company" and e.entity_status != "MERGED":
                 for cand in (e.canonical_name, *e.normalized_aliases):
                     t = cand.strip()
-                    if len(t) >= 2 and not t.startswith(("DOC_ID:", "CHUNK_ID:")) and t not in seen:
+                    if (
+                        len(t) >= 2
+                        and not t.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                        and t not in seen
+                    ):
                         seen.add(t)
                         terms.append(t)
                         if len(terms) >= limit:
@@ -1297,31 +1308,42 @@ class InMemoryRelationalStore:
         for i in range(0, len(e_ids), step):
             epage = [e_snap[eid] for eid in e_ids[i : i + step]]
             edids = {
-                a.removeprefix("DOC_ID:")
+                did
                 for e in epage
-                for a in e.normalized_aliases
-                if a.startswith("DOC_ID:") and a.removeprefix("DOC_ID:")
+                for did in extract_policy_doc_ids(e.normalized_aliases)
             }
             edocs = {did: d_snap[did] for did in edids if did in d_snap}
-            prov_set = {e.entity_id for e in epage if e.entity_status == "PROVISIONAL"}
-            f_by_ent: dict[str, list[FactRecord]] = {}
-            if prov_set:
+            need_fact_set = {
+                e.entity_id
+                for e in epage
+                if e.entity_status == "PROVISIONAL"
+                or has_unindexed_policy_lineage(e.entity_type, e.normalized_aliases, edocs)
+            }
+            f_by_ent: dict[str, list[FactRecord]] = {eid: [] for eid in need_fact_set}
+            if need_fact_set:
                 for pf in all_f_snap:
-                    if pf.subj_entity_id in prov_set:
-                        f_by_ent.setdefault(pf.subj_entity_id, []).append(pf)
-                    if pf.obj_entity_id in prov_set and pf.obj_entity_id != pf.subj_entity_id:
-                        f_by_ent.setdefault(pf.obj_entity_id, []).append(pf)
+                    if pf.subj_entity_id in need_fact_set:
+                        f_by_ent[pf.subj_entity_id].append(pf)
+                    if pf.obj_entity_id in need_fact_set and pf.obj_entity_id != pf.subj_entity_id:
+                        f_by_ent[pf.obj_entity_id].append(pf)
             yield "ENTITY", snap_lsn, epage, {"docs_map": edocs, "facts_by_ent": f_by_ent}
         for i in range(0, len(f_ids), step):
             fpage = [f_snap[fid] for fid in f_ids[i : i + step]]
             ep_ids = {f.subj_entity_id for f in fpage} | {f.obj_entity_id for f in fpage}
             ep_map = {eid: all_e_snap[eid] for eid in ep_ids if eid in all_e_snap}
             pdids = {
-                a.removeprefix("DOC_ID:")
-                for e in ep_map.values()
-                if e.entity_type in ("PolicyDoc", "Clause")
-                for a in e.normalized_aliases
-                if a.startswith("DOC_ID:") and a.removeprefix("DOC_ID:")
+                *(
+                    did
+                    for e in ep_map.values()
+                    if e.entity_type in ("PolicyDoc", "Clause")
+                    for did in extract_policy_doc_ids(e.normalized_aliases)
+                ),
+                *(
+                    dv
+                    for f in fpage
+                    for dk in ("subj_doc_id", "obj_doc_id")
+                    if isinstance((dv := (f.rel_props or {}).get(dk)), str) and dv
+                ),
             }
             pdocs = {did: d_snap[did] for did in pdids if did in d_snap}
             yield "FACT", snap_lsn, fpage, {"ent_map": ep_map, "docs_map": pdocs}

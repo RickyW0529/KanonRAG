@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from kanonrag.core.codecs.ids import make_entity_id
+from kanonrag.core.codecs.ids import extract_policy_doc_ids, make_entity_id
 from kanonrag.core.domain.enums import EntityType
 from kanonrag.core.domain.models import ChunkRecord, QueryPlan, RawRecallBundle
 from kanonrag.storage.ports.interfaces import RelationalStorePort
@@ -192,11 +192,7 @@ async def expand_chunks_and_references(
                                 if cid_val != src_c.chunk_id and cid_val not in target_cids:
                                     target_cids.append(cid_val)
                         if not target_cids:
-                            doc_ids = [
-                                al.split(":", 1)[1]
-                                for al in tent.normalized_aliases
-                                if al.startswith("DOC_ID:") and al.split(":", 1)[1]
-                            ]
+                            doc_ids = extract_policy_doc_ids(tent.normalized_aliases)
                             if doc_ids:
                                 for did in doc_ids[:2]:
                                     d_chunks = await relational.list_chunks_by_doc_ro(

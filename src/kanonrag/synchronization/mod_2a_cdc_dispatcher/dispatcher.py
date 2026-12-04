@@ -48,6 +48,8 @@ class Mod2ACdcDispatcher:
         pending = getattr(self._outbox_scanner, "_pending_positions", None)
         if pending and isinstance(pending, list) and int(pending[0][0]) <= val:
             return max(0, int(pending[0][0]) - 1)
+        if bool(getattr(self._outbox_scanner, "_hit_batch_limit", False)):
+            return max(0, int(val) - 1)
         return int(val)
 
     async def dispatch_envelope(self, envelope: CdcEventEnvelope) -> int:
