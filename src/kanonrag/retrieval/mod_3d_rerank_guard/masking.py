@@ -20,6 +20,7 @@ from kanonrag.core.domain.models import (
     ReadRequestContext,
     SecurityFilterPredicate,
 )
+from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import expand_marker_specs_for_entity
 from kanonrag.storage.ports.interfaces import RelationalStorePort
 
 
@@ -110,6 +111,10 @@ def sanitize_policy_entity_for_caller(
     # Entity carries unindexed or mixed policy lineage: check markers + visible facts (fail closed!)
     marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
     if marker_specs:
+        if related_facts is not None:
+            marker_specs = expand_marker_specs_for_entity(
+                marker_specs, related_facts, ent.entity_id
+            )
         facts_full_access = True
         for _, m_tr, m_fids in marker_specs:
             m_full = True

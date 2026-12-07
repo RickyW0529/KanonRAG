@@ -18,6 +18,7 @@ from kanonrag.core.codecs.ids import (
     jcs_canonicalize,
     make_entity_id,
     make_fact_id,
+    normalize_policy_doc_id_aliases,
     parse_unindexed_policy_marker_specs,
 )
 from kanonrag.core.domain.enums import (
@@ -248,17 +249,74 @@ def is_marker_spec_allowed_for_org(
     )
 
 
+def expand_marker_specs_for_entity(
+    marker_specs: list[
+        tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None]
+    ],
+    related_facts: list[FactRecord],
+    owner_entity_id: str | None = None,
+) -> list[tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None]]:
+    """Include post-merge facts written directly to `owner_entity_id` in its own lineage marker."""
+    if not marker_specs or not owner_entity_id or not related_facts:
+        return marker_specs
+    if not any(meid == owner_entity_id and m_fids is not None for meid, _, m_fids in marker_specs):
+        return marker_specs
+    claimed_fids = {
+        fid
+        for _, _, m_fids in marker_specs
+        if m_fids is not None
+        for fid in m_fids
+    }
+    post_merge_own_fids = [
+        f.fact_id
+        for f in related_facts
+        if f.fact_id not in claimed_fids
+        and (f.subj_entity_id == owner_entity_id or f.obj_entity_id == owner_entity_id)
+    ]
+    if not post_merge_own_fids:
+        return marker_specs
+    post_fid_set = set(post_merge_own_fids)
+    post_unmasked_active = [
+        f
+        for f in related_facts
+        if f.fact_id in post_fid_set and not f.is_masked and f.valid_to is None
+    ]
+    out: list[tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None]] = []
+    for meid, m_tr, m_fids in marker_specs:
+        if meid == owner_entity_id and m_fids is not None:
+            merged_fids = list(dict.fromkeys([*m_fids, *post_merge_own_fids]))
+            if m_tr is not None and post_unmasked_active:
+                post_union = _derive_fact_pool_union_visibility(post_unmasked_active)
+                eff_tier = max(
+                    (m_tr[0], post_union[0]),
+                    key=lambda t: VISIBILITY_RANK.get(t, 1),
+                )
+                eff_orgs = sorted(set(m_tr[1]) | set(post_union[1]))
+                eff_roles = sorted(set(m_tr[2]) | set(post_union[2]))
+                out.append((meid, (eff_tier, eff_orgs, eff_roles), merged_fids))
+            else:
+                out.append((meid, m_tr, merged_fids))
+        else:
+            out.append((meid, m_tr, m_fids))
+    return out
+
+
 def derive_strictest_policy_fact_visibility(
     related_facts: list[FactRecord],
     marker_specs: list[
         tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None]
     ]
     | None = None,
+    *,
+    owner_entity_id: str | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Intersect ACL visibility across merged/mixed unindexed policy facts and lineage markers."""
     triplets: list[tuple[str, list[str], list[str]]] = []
     if marker_specs:
-        for ms in marker_specs:
+        eff_specs = expand_marker_specs_for_entity(
+            marker_specs, related_facts, owner_entity_id
+        )
+        for ms in eff_specs:
             _, m_tr, m_fids = ms
             if m_tr is None and m_fids is None:
                 unmasked = [f for f in related_facts if not f.is_masked]
@@ -345,7 +403,7 @@ def compute_policy_entity_visibility_and_mask(
 
     if is_merged_or_mixed:
         unidx_vis = derive_strictest_policy_fact_visibility(
-            related_facts, marker_specs or None
+            related_facts, marker_specs or None, owner_entity_id=entity.entity_id
         )
         vis = intersect_visibility_triplets(doc_vis, unidx_vis) if doc_vis is not None else unidx_vis
         if doc_vis is not None and unidx_vis[0] == VisibilityTier.PUBLIC_FULL.value:
@@ -372,6 +430,7 @@ async def resolve_policy_backing_doc_in_tx(
     if ent is None or ent.entity_type not in ("PolicyDoc", "Clause"):
         return None, None
 
+    ent.normalized_aliases = normalize_policy_doc_id_aliases(ent.normalized_aliases)
     get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
     cand_dids: list[str] = extract_policy_doc_ids(ent.normalized_aliases)
     cand_cids: list[str] = []
@@ -513,13 +572,34 @@ async def cap_visibility_by_policy_endpoints(
 
 
 def _resolve_existing_base_triplet(fact: FactRecord) -> tuple[str, list[str], list[str]]:
-    """Return existing structured baseline triplet without falsy-empty-list fallback."""
+    """Return existing structured or chunkless baseline triplet without falsy-empty-list fallback."""
     if fact.base_visibility_tier is not None:
         return (
             fact.base_visibility_tier,
             list(fact.base_owner_org_codes),
             list(fact.base_acl_roles),
         )
+    if not fact.source_chunk_ids and fact.chunk_evidence_map:
+        acl_slots = [
+            v
+            for k, v in fact.chunk_evidence_map.items()
+            if isinstance(k, str)
+            and k.startswith("__acl__:")
+            and isinstance(v, dict)
+            and v.get("visibility_tier")
+        ]
+        if acl_slots:
+            best_t = max(
+                (str(v["visibility_tier"]) for v in acl_slots),
+                key=lambda t: VISIBILITY_RANK.get(t, 1),
+            )
+            orgs = sorted(
+                {o for v in acl_slots for o in (v.get("owner_org_codes") or []) if o}
+            )
+            roles = sorted(
+                {r for v in acl_slots for r in (v.get("acl_roles") or []) if r}
+            )
+            return best_t, orgs, roles
     return (
         fact.effective_visibility_tier,
         list(fact.owner_org_codes),
@@ -566,7 +646,7 @@ def derive_entity_visibility(
         marker_specs = parse_unindexed_policy_marker_specs(entity.normalized_aliases)
         if marker_specs:
             unidx_vis = derive_strictest_policy_fact_visibility(
-                related_facts, marker_specs
+                related_facts, marker_specs, owner_entity_id=entity.entity_id
             )
             return (
                 intersect_visibility_triplets(doc_visibility, unidx_vis)
@@ -803,12 +883,17 @@ async def apply_bitemporal_facts_in_tx(
     tx_now: datetime,
     *,
     renamed_entity_ids: set[str] | None = None,
+    impacted_entity_ids_out: set[str] | None = None,
 ) -> tuple[int, int, int, int]:
     """Execute SPEC-003 §4 Step 2~4 bi-temporal segmentation & authority arbitration.
 
     Returns: (upserted_fact_count, truncated_fact_count, suppressed_to_review_count, actual_closed_preexisting)
     """
     renamed_ids = renamed_entity_ids or set()
+
+    def _mark_impacted(*eids: str) -> None:
+        if impacted_entity_ids_out is not None:
+            impacted_entity_ids_out.update(eids)
     ordered = sorted(candidates, key=lambda c: (c.valid_from, c.authority_rank))
     upserted_cnt = 0
     truncated_cnt = 0
@@ -886,6 +971,7 @@ async def apply_bitemporal_facts_in_tx(
             )
             if existing is None:
                 is_struct = _has_chunkless_baseline_support(cand)
+                keep_base = is_struct or not cand.source_chunk_ids
                 eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
                     source_channel=cand.source_channel,
                     base_tier=cand.base_visibility_tier,
@@ -924,9 +1010,9 @@ async def apply_bitemporal_facts_in_tx(
                     ver_seq=1,
                     ingested_at=tx_now,
                     invalidated_at=tx_now if cand.valid_to is not None else None,
-                    base_visibility_tier=cand.base_visibility_tier if is_struct else None,
-                    base_owner_org_codes=list(cand.base_owner_org_codes) if is_struct else [],
-                    base_acl_roles=list(cand.base_acl_roles) if is_struct else [],
+                    base_visibility_tier=cand.base_visibility_tier if keep_base else None,
+                    base_owner_org_codes=list(cand.base_owner_org_codes) if keep_base else [],
+                    base_acl_roles=list(cand.base_acl_roles) if keep_base else [],
                     has_structured_support=is_struct,
                     chunk_evidence_map=_merge_chunk_evidence_maps(None, cand),
                 )
@@ -935,6 +1021,7 @@ async def apply_bitemporal_facts_in_tx(
                 )
                 await tx.upsert_fact(new_fact)
                 await tx.emit_cdc_event(env)
+                _mark_impacted(subj_id, obj_id)
                 upserted_cnt += 1
             else:
                 if cand.authority_rank < existing.authority_rank:
@@ -994,6 +1081,7 @@ async def apply_bitemporal_facts_in_tx(
                         )
                         await tx.upsert_fact(existing)
                         await tx.emit_cdc_event(env)
+                        _mark_impacted(subj_id, obj_id)
                         upserted_cnt += 1
                     else:
                         await tx.enqueue_review(
@@ -1056,6 +1144,10 @@ async def apply_bitemporal_facts_in_tx(
                         b_roles = list(cand.base_acl_roles)
                     elif prev_is_struct:
                         b_tier, b_orgs, b_roles = _resolve_existing_base_triplet(existing)
+                    elif not merged_cids:
+                        b_tier = cand.base_visibility_tier
+                        b_orgs = list(cand.base_owner_org_codes)
+                        b_roles = list(cand.base_acl_roles)
                     else:
                         b_tier = None
                         b_orgs = []
@@ -1128,6 +1220,7 @@ async def apply_bitemporal_facts_in_tx(
                     )
                     await tx.upsert_fact(existing)
                     await tx.emit_cdc_event(env)
+                    _mark_impacted(subj_id, obj_id)
                     upserted_cnt += 1
             continue
 
@@ -1251,6 +1344,7 @@ async def apply_bitemporal_facts_in_tx(
             )
             await tx.upsert_fact(existing_ex)
             await tx.emit_cdc_event(env_ex)
+            _mark_impacted(subj_id, obj_id)
             upserted_cnt += 1
             continue
 
@@ -1286,6 +1380,7 @@ async def apply_bitemporal_facts_in_tx(
         for e in overlaps:
             if e.fact_id == n_fid:
                 continue
+            _mark_impacted(e.subj_entity_id, e.obj_entity_id)
             e_from = e.valid_from
             e_to = e.valid_to
             e_end = e_to or date.max
@@ -1411,6 +1506,10 @@ async def apply_bitemporal_facts_in_tx(
             b_roles_n = list(cand.base_acl_roles)
         elif prev_is_struct and prev_same is not None:
             b_tier_n, b_orgs_n, b_roles_n = _resolve_existing_base_triplet(prev_same)
+        elif not merged_cids:
+            b_tier_n = cand.base_visibility_tier
+            b_orgs_n = list(cand.base_owner_org_codes)
+            b_roles_n = list(cand.base_acl_roles)
         else:
             b_tier_n = None
             b_orgs_n = []
@@ -1498,6 +1597,7 @@ async def apply_bitemporal_facts_in_tx(
         )
         await tx.upsert_fact(n_record)
         await tx.emit_cdc_event(env_n)
+        _mark_impacted(subj_id, obj_id)
         upserted_cnt += 1
 
     return upserted_cnt, truncated_cnt, suppressed_cnt, actual_closed_preexisting

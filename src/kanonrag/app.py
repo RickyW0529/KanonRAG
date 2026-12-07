@@ -162,6 +162,7 @@ class KanonRuntime:
             self.storage.relational,
             self.storage.cache,
             self.storage.bus,
+            objects=self.storage.objects,
         )
         self.mod_1b = Mod1BDocumentOrchestrator(
             self.settings,

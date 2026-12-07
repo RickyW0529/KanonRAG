@@ -145,6 +145,29 @@ def extract_policy_doc_ids(aliases: Iterable[str]) -> list[str]:
     return out
 
 
+def normalize_policy_doc_id_aliases(aliases: Iterable[str]) -> list[str]:
+    """Ensure every `CLAUSE:<did>:...` alias is accompanied by `DOC_ID:<did>` for GIN index lookup."""
+    out: list[str] = []
+    seen: set[str] = set()
+    clause_dids: list[str] = []
+    for al in aliases:
+        if not isinstance(al, str):
+            continue
+        if al not in seen:
+            seen.add(al)
+            out.append(al)
+        if al.startswith("CLAUSE:"):
+            parts = al.split(":", 2)
+            if len(parts) >= 2 and parts[1]:
+                clause_dids.append(parts[1])
+    for did in reversed(clause_dids):
+        doc_tag = f"DOC_ID:{did}"
+        if doc_tag not in seen:
+            seen.add(doc_tag)
+            out.insert(0, doc_tag)
+    return out
+
+
 def make_unindexed_policy_marker(
     entity_id: str,
     visibility_triplet: tuple[str, list[str], list[str]] | None = None,

@@ -20,6 +20,7 @@ from kanonrag.core.codecs.ids import (
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     make_entity_id,
+    normalize_policy_doc_id_aliases,
     parse_and_validate_s3_uri,
 )
 from kanonrag.core.codecs.lsn import (
@@ -192,11 +193,12 @@ class _StandaloneTx:
         out: dict[str, EntityRecord] = {}
         for eid in sorted_ids:
             if eid in self.entities:
-                out[eid] = self.entities[eid]
+                out[eid] = copy.deepcopy(self.entities[eid])
         return out
 
     async def get_entity(self, entity_id: str) -> EntityRecord | None:
-        return self.entities.get(entity_id)
+        ent = self.entities.get(entity_id)
+        return copy.deepcopy(ent) if ent is not None else None
 
     async def find_entity_by_cert_hmac(self, entity_type: str, cert_no_hmac: str) -> EntityRecord | None:
         matches = [
@@ -207,13 +209,13 @@ class _StandaloneTx:
         if not matches:
             return None
         matches.sort(key=lambda e: e.entity_status != "MERGED", reverse=True)
-        return matches[0]
+        return copy.deepcopy(matches[0])
 
     async def find_entities_by_name_or_alias(
         self, entity_type: str, norm_name: str
     ) -> list[EntityRecord]:
         return [
-            e
+            copy.deepcopy(e)
             for e in self.entities.values()
             if e.entity_type == entity_type
             and e.entity_status != "MERGED"
@@ -223,36 +225,54 @@ class _StandaloneTx:
     async def find_policy_entities_by_doc_id(self, doc_id: str) -> list[EntityRecord]:
         if not doc_id:
             return []
+        pol_eid = make_entity_id("PolicyDoc", doc_id=doc_id)
         return [
-            e
+            copy.deepcopy(e)
             for e in self.entities.values()
             if e.entity_type in ("PolicyDoc", "Clause")
             and e.entity_status != "MERGED"
-            and doc_id in extract_policy_doc_ids(e.normalized_aliases)
+            and (e.entity_id == pol_eid or doc_id in extract_policy_doc_ids(e.normalized_aliases))
         ]
 
     async def find_downstream_merged_entities(self, target_entity_id: str) -> list[EntityRecord]:
-        return [e for e in self.entities.values() if e.merged_into_id == target_entity_id]
+        return [
+            copy.deepcopy(e)
+            for e in self.entities.values()
+            if e.merged_into_id == target_entity_id
+        ]
 
     async def insert_entity_if_absent(self, entity: EntityRecord) -> None:
         self.tx_ops_log.append(f"INSERT_IF_ABSENT:{entity.entity_id}")
         if entity.entity_id not in self.entities:
-            self.entities[entity.entity_id] = copy.deepcopy(entity)
+            stored = copy.deepcopy(entity)
+            if stored.entity_type in ("PolicyDoc", "Clause"):
+                stored.normalized_aliases = normalize_policy_doc_id_aliases(
+                    stored.normalized_aliases
+                )
+                entity.normalized_aliases = list(stored.normalized_aliases)
+            self.entities[entity.entity_id] = stored
 
     async def upsert_entity(self, entity: EntityRecord) -> None:
         self.tx_ops_log.append(f"UPSERT_ENTITY:{entity.entity_id}")
+        stored = copy.deepcopy(entity)
+        if stored.entity_type in ("PolicyDoc", "Clause"):
+            stored.normalized_aliases = normalize_policy_doc_id_aliases(
+                stored.normalized_aliases
+            )
+            entity.normalized_aliases = list(stored.normalized_aliases)
         existing = self.entities.get(entity.entity_id)
         if existing:
-            if entity.cert_no_hmac is None:
-                entity.cert_no_hmac = existing.cert_no_hmac
-            if entity.cert_no_cipher is None:
-                entity.cert_no_cipher = existing.cert_no_cipher
-            if entity.cert_no_masked is None:
-                entity.cert_no_masked = existing.cert_no_masked
-        self.entities[entity.entity_id] = copy.deepcopy(entity)
+            if stored.cert_no_hmac is None:
+                stored.cert_no_hmac = existing.cert_no_hmac
+            if stored.cert_no_cipher is None:
+                stored.cert_no_cipher = existing.cert_no_cipher
+            if stored.cert_no_masked is None:
+                stored.cert_no_masked = existing.cert_no_masked
+        self.entities[entity.entity_id] = stored
 
     async def get_fact(self, fact_id: str) -> FactRecord | None:
-        return self.facts.get(fact_id)
+        f = self.facts.get(fact_id)
+        return copy.deepcopy(f) if f is not None else None
 
     async def find_non_exclusive_fact(
         self,
@@ -265,7 +285,7 @@ class _StandaloneTx:
         valid_from: date,
     ) -> FactRecord | None:
         if fact_id in self.facts:
-            return self.facts[fact_id]
+            return copy.deepcopy(self.facts[fact_id])
         for f in self.facts.values():
             if (
                 not f.is_masked
@@ -276,7 +296,7 @@ class _StandaloneTx:
                 and f.external_biz_key == external_biz_key
                 and f.valid_from == valid_from
             ):
-                return f
+                return copy.deepcopy(f)
         return None
 
     async def list_exclusive_scope_facts(
@@ -289,12 +309,12 @@ class _StandaloneTx:
     ) -> list[FactRecord]:
         if exclusivity_mode == "TARGET_EXCLUSIVE":
             return [
-                f
+                copy.deepcopy(f)
                 for f in self.facts.values()
                 if not f.is_masked and f.obj_entity_id == obj_id and f.rel_type == rel_type
             ]
         return [
-            f
+            copy.deepcopy(f)
             for f in self.facts.values()
             if not f.is_masked
             and f.rel_type == rel_type
@@ -304,7 +324,7 @@ class _StandaloneTx:
 
     async def list_facts_for_entity(self, entity_id: str) -> list[FactRecord]:
         return [
-            f
+            copy.deepcopy(f)
             for f in self.facts.values()
             if f.subj_entity_id == entity_id or f.obj_entity_id == entity_id
         ]
@@ -319,7 +339,7 @@ class _StandaloneTx:
         if not cset:
             return []
         return [
-            f
+            copy.deepcopy(f)
             for f in self.facts.values()
             if (f.valid_to is None if active_only else not f.is_masked)
             and bool(cset.intersection(f.source_chunk_ids))
@@ -355,10 +375,11 @@ class _StandaloneTx:
             created_at=datetime.now(UTC),
         )
         self.lineages[lid] = rec
-        return rec
+        return copy.deepcopy(rec)
 
     async def get_merge_lineage(self, lineage_id: int) -> MergeLineageRecord | None:
-        return self.lineages.get(lineage_id)
+        rec = self.lineages.get(lineage_id)
+        return copy.deepcopy(rec) if rec is not None else None
 
     async def has_split_for_merge(self, parent_merge_id: int) -> bool:
         return any(
@@ -380,28 +401,33 @@ class _StandaloneTx:
         if not cands:
             return None
         cands.sort(key=lambda r: r.lineage_id, reverse=True)
-        return cands[0]
+        return copy.deepcopy(cands[0])
 
     async def get_document(self, doc_id: str) -> DocumentRecord | None:
-        return self.documents.get(doc_id)
+        doc = self.documents.get(doc_id)
+        return copy.deepcopy(doc) if doc is not None else None
 
     async def get_document_ro(self, doc_id: str) -> DocumentRecord | None:
-        return self.documents.get(doc_id)
+        doc = self.documents.get(doc_id)
+        return copy.deepcopy(doc) if doc is not None else None
 
     async def find_document_by_policy_entity_id(self, entity_id: str) -> DocumentRecord | None:
         if entity_id.startswith("ent_doc_"):
             for d in self.documents.values():
                 if make_entity_id("PolicyDoc", doc_id=d.doc_id) == entity_id:
-                    return d
+                    return copy.deepcopy(d)
         elif entity_id.startswith("ent_cls_"):
             for c in self.chunks.values():
                 if make_entity_id("Clause", doc_id=c.doc_id, section_path=c.section_path) == entity_id:
-                    return self.documents.get(c.doc_id)
+                    doc = self.documents.get(c.doc_id)
+                    return copy.deepcopy(doc) if doc is not None else None
         return None
 
     async def find_documents_by_no_or_title(self, token: str) -> list[DocumentRecord]:
         return [
-            d for d in self.documents.values() if d.doc_no == token or d.doc_title == token
+            copy.deepcopy(d)
+            for d in self.documents.values()
+            if d.doc_no == token or d.doc_title == token
         ]
 
     async def upsert_document(self, doc: DocumentRecord) -> None:
@@ -409,13 +435,17 @@ class _StandaloneTx:
 
     async def list_chunks_by_doc(self, doc_id: str, active_only: bool = False) -> list[ChunkRecord]:
         return [
-            c
+            copy.deepcopy(c)
             for c in self.chunks.values()
             if c.doc_id == doc_id and (not active_only or c.is_active)
         ]
 
     async def get_chunks_by_ids(self, chunk_ids: list[str]) -> dict[str, ChunkRecord]:
-        return {cid: self.chunks[cid] for cid in chunk_ids if cid in self.chunks}
+        return {
+            cid: copy.deepcopy(self.chunks[cid])
+            for cid in chunk_ids
+            if cid in self.chunks
+        }
 
     async def upsert_chunk(self, chunk: ChunkRecord) -> None:
         self.chunks[chunk.chunk_id] = copy.deepcopy(chunk)
@@ -437,7 +467,7 @@ class _StandaloneTx:
                     json.dumps(r.candidate_json, sort_keys=True, ensure_ascii=False).encode("utf-8")
                 ).hexdigest()
                 if r.doc_id == doc_id and r.chunk_id == chunk_id and existing_sig == cand_sig:
-                    return r
+                    return copy.deepcopy(r)
         rid = self._store.next_review_id()
         rec = ReviewQueueRecord(
             review_id=rid,
@@ -450,10 +480,11 @@ class _StandaloneTx:
             created_at=datetime.now(UTC),
         )
         self.reviews[rid] = rec
-        return rec
+        return copy.deepcopy(rec)
 
     async def get_review_item(self, review_id: int) -> ReviewQueueRecord | None:
-        return self.reviews.get(review_id)
+        rec = self.reviews.get(review_id)
+        return copy.deepcopy(rec) if rec is not None else None
 
     async def update_review_status(self, review_id: int, status: str) -> None:
         if review_id in self.reviews:
@@ -1362,7 +1393,23 @@ class InMemoryRelationalStore:
                 ),
             }
             pdocs = {did: d_snap[did] for did in pdids if did in d_snap}
-            yield "FACT", snap_lsn, fpage, {"ent_map": ep_map, "docs_map": pdocs}
+            need_f_eps = {
+                e.entity_id
+                for e in ep_map.values()
+                if has_unindexed_policy_lineage(e.entity_type, e.normalized_aliases, pdocs)
+            }
+            ep_facts: dict[str, list[FactRecord]] = {eid: [] for eid in need_f_eps}
+            if need_f_eps:
+                for pf in all_f_snap:
+                    if pf.subj_entity_id in need_f_eps:
+                        ep_facts[pf.subj_entity_id].append(pf)
+                    if pf.obj_entity_id in need_f_eps and pf.obj_entity_id != pf.subj_entity_id:
+                        ep_facts[pf.obj_entity_id].append(pf)
+            yield "FACT", snap_lsn, fpage, {
+                "ent_map": ep_map,
+                "docs_map": pdocs,
+                "facts_by_ent": ep_facts,
+            }
 
     async def iter_active_business_chunks(
         self, page_size: int = 500

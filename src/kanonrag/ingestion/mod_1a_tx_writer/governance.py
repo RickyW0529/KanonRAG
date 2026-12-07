@@ -6,6 +6,7 @@ import copy
 import re
 import time
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -59,6 +60,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     cap_visibility_by_policy_endpoints,
     compute_policy_entity_visibility_and_mask,
     emit_entity_cdc_with_backing_doc_in_tx,
+    expand_marker_specs_for_entity,
     intervals_overlap,
     is_marker_spec_allowed_for_org,
     is_policy_entity_fact_dependent_in_tx,
@@ -68,42 +70,208 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
 from kanonrag.storage.ports.interfaces import RelationalTxPort
 
 
+async def _compute_uncapped_fact_visibility_in_tx(
+    tx: RelationalTxPort,
+    f: FactRecord,
+) -> tuple[str, list[str], list[str]]:
+    cmap = await tx.get_chunks_by_ids(f.source_chunk_ids) if f.source_chunk_ids else {}
+    active_chks = [c for c in cmap.values() if c.is_active]
+    has_st = f.has_structured_support or f.source_channel == "STRUCTURED_SYNC"
+    use_base = has_st or (
+        not f.source_chunk_ids
+        and (f.base_visibility_tier is not None or bool(f.chunk_evidence_map))
+    )
+    if f.valid_to is not None and not active_chks and not use_base and cmap:
+        eff_chks = [replace(c, is_active=True) for c in cmap.values()]
+    else:
+        eff_chks = active_chks
+    eb_tier, eb_orgs, eb_roles = _resolve_existing_base_triplet(f)
+    return aggregate_fact_visibility(
+        source_channel="STRUCTURED_SYNC" if has_st else f.source_channel,
+        base_tier=eb_tier if use_base else None,
+        base_orgs=eb_orgs if use_base else [],
+        base_roles=eb_roles if use_base else [],
+        active_chunks=eff_chks,
+        fallback=(
+            (eb_tier, eb_orgs, eb_roles)
+            if use_base
+            else (
+                f.effective_visibility_tier,
+                list(f.owner_org_codes),
+                list(f.effective_acl_roles),
+            )
+        ),
+        has_structured_support=use_base,
+    )
+
+
 async def _recompute_and_cap_fact_visibility_in_tx(
     tx: RelationalTxPort,
     f: FactRecord,
     locked: dict[str, EntityRecord],
 ) -> tuple[str, list[str], list[str]]:
-    cmap = await tx.get_chunks_by_ids(f.source_chunk_ids) if f.source_chunk_ids else {}
-    active_chks = [c for c in cmap.values() if c.is_active]
-    has_st = f.has_structured_support or f.source_channel == "STRUCTURED_SYNC"
-    if f.valid_to is not None and not active_chks and not has_st and cmap:
-        eff_chks = [replace(c, is_active=True) for c in cmap.values()]
-    else:
-        eff_chks = active_chks
-    eb_tier, eb_orgs, eb_roles = _resolve_existing_base_triplet(f)
-    eff_t, eff_o, eff_r = aggregate_fact_visibility(
-        source_channel="STRUCTURED_SYNC" if has_st else f.source_channel,
-        base_tier=eb_tier if has_st else None,
-        base_orgs=eb_orgs if has_st else [],
-        base_roles=eb_roles if has_st else [],
-        active_chunks=eff_chks,
-        fallback=(
-            f.effective_visibility_tier,
-            list(f.owner_org_codes),
-            list(f.effective_acl_roles),
-        ),
-        has_structured_support=has_st,
-    )
+    eff_t, eff_o, eff_r = await _compute_uncapped_fact_visibility_in_tx(tx, f)
+    if not f.source_chunk_ids and f.base_visibility_tier is None and not f.chunk_evidence_map:
+        f.base_visibility_tier = eff_t
+        f.base_owner_org_codes = list(eff_o)
+        f.base_acl_roles = list(eff_r)
+    s_ent = locked.get(f.subj_entity_id) or await tx.get_entity(f.subj_entity_id)
+    o_ent = locked.get(f.obj_entity_id) or await tx.get_entity(f.obj_entity_id)
     eff_t, eff_o, eff_r = await cap_visibility_by_policy_endpoints(
         tx,
-        locked.get(f.subj_entity_id),
-        locked.get(f.obj_entity_id),
+        s_ent,
+        o_ent,
         (eff_t, eff_o, eff_r),
     )
     f.effective_visibility_tier = eff_t
     f.owner_org_codes = eff_o
     f.effective_acl_roles = eff_r
     return eff_t, eff_o, eff_r
+
+
+async def recap_dependent_policy_facts_in_tx(
+    tx: RelationalTxPort,
+    op_counter: TxOpCounter,
+    locked_ents: dict[str, EntityRecord],
+    seed_entity_ids: Iterable[str] | None = None,
+    *,
+    force_policy_eids: set[str] | None = None,
+    skip_cdc_fids: set[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Re-cap surviving facts touching dependent/forced `PolicyDoc`/`Clause` entities via greatest fixed point."""
+    queue: list[str] = sorted(
+        (set(seed_entity_ids) if seed_entity_ids is not None else set(locked_ents.keys()))
+        | set(force_policy_eids or ())
+    )
+    visited_eids: set[str] = set(queue)
+    ep_cache: dict[str, EntityRecord] = {}
+    for eid in list(locked_ents.keys()):
+        cur_le = await tx.get_entity(eid)
+        if cur_le is not None:
+            locked_ents[eid] = cur_le
+            ep_cache[eid] = cur_le
+
+    impacted_pol_eids: set[str] = set()
+    component_facts: dict[str, FactRecord] = {}
+
+    idx = 0
+    while idx < len(queue):
+        eid = queue[idx]
+        idx += 1
+        ent = ep_cache.get(eid) or await tx.get_entity(eid)
+        if ent is None:
+            continue
+        ep_cache[eid] = ent
+        if ent.entity_status == EntityStatus.MERGED.value:
+            res_eid = await resolve_tx_merge_chain(tx, eid)
+            if res_eid != eid and res_eid not in visited_eids:
+                visited_eids.add(res_eid)
+                queue.append(res_eid)
+            continue
+        if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+            continue
+
+        before_al = list(ent.normalized_aliases)
+        is_dep = await is_policy_entity_fact_dependent_in_tx(tx, ent)
+        is_forced = bool(force_policy_eids and eid in force_policy_eids)
+        if ent.normalized_aliases != before_al and eid in locked_ents:
+            await tx.upsert_entity(ent)
+            locked_ents[eid] = ent
+            ep_cache[eid] = ent
+            impacted_pol_eids.add(eid)
+        if not is_dep and not is_forced:
+            continue
+
+        impacted_pol_eids.add(eid)
+        for ef in await tx.list_facts_for_entity(eid):
+            if ef.is_masked:
+                continue
+            component_facts.setdefault(ef.fact_id, ef)
+            for ep_id in (ef.subj_entity_id, ef.obj_entity_id):
+                if ep_id not in ep_cache:
+                    loaded_ep = await tx.get_entity(ep_id)
+                    if loaded_ep is not None:
+                        ep_cache[ep_id] = loaded_ep
+                if ep_id not in visited_eids:
+                    visited_eids.add(ep_id)
+                    queue.append(ep_id)
+
+    if not component_facts:
+        return set(), impacted_pol_eids
+
+    orig_triplets: dict[str, tuple[str, list[str], list[str]]] = {}
+    uncapped_triplets: dict[str, tuple[str, list[str], list[str]]] = {}
+    for fid in sorted(component_facts):
+        ef = component_facts[fid]
+        orig_tr = (
+            ef.effective_visibility_tier,
+            list(ef.owner_org_codes),
+            list(ef.effective_acl_roles),
+        )
+        orig_triplets[fid] = orig_tr
+        unc_tr = await _compute_uncapped_fact_visibility_in_tx(tx, ef)
+        if not ef.source_chunk_ids and ef.base_visibility_tier is None and not ef.chunk_evidence_map:
+            ef.base_visibility_tier = unc_tr[0]
+            ef.base_owner_org_codes = list(unc_tr[1])
+            ef.base_acl_roles = list(unc_tr[2])
+        uncapped_triplets[fid] = unc_tr
+        if unc_tr != orig_tr:
+            ef.effective_visibility_tier = unc_tr[0]
+            ef.owner_org_codes = list(unc_tr[1])
+            ef.effective_acl_roles = list(unc_tr[2])
+            await tx.upsert_fact(ef)
+
+    for _ in range(max(4, len(impacted_pol_eids) + 2)):
+        changed_in_pass = False
+        for fid in sorted(component_facts):
+            ef = component_facts[fid]
+            if ef.subj_entity_id not in ep_cache or ef.obj_entity_id not in ep_cache:
+                continue
+            cur_tr = (
+                ef.effective_visibility_tier,
+                list(ef.owner_org_codes),
+                list(ef.effective_acl_roles),
+            )
+            unc_tr = uncapped_triplets[fid]
+            capped_tr = await cap_visibility_by_policy_endpoints(
+                tx,
+                ep_cache[ef.subj_entity_id],
+                ep_cache[ef.obj_entity_id],
+                (unc_tr[0], list(unc_tr[1]), list(unc_tr[2])),
+            )
+            if capped_tr != cur_tr:
+                ef.effective_visibility_tier = capped_tr[0]
+                ef.owner_org_codes = list(capped_tr[1])
+                ef.effective_acl_roles = list(capped_tr[2])
+                await tx.upsert_fact(ef)
+                changed_in_pass = True
+        if not changed_in_pass:
+            break
+
+    recapped_fids: set[str] = set()
+    skip_set = skip_cdc_fids or set()
+    for fid in sorted(component_facts):
+        ef = component_facts[fid]
+        final_tr = (
+            ef.effective_visibility_tier,
+            list(ef.owner_org_codes),
+            list(ef.effective_acl_roles),
+        )
+        if final_tr != orig_triplets[fid]:
+            recapped_fids.add(fid)
+            if fid not in skip_set and ef.subj_entity_id in ep_cache and ef.obj_entity_id in ep_cache:
+                env_ef = build_fact_cdc_envelope(
+                    tx,
+                    op_counter,
+                    ef,
+                    ep_cache[ef.subj_entity_id].canonical_name,
+                    ep_cache[ef.obj_entity_id].canonical_name,
+                    scalar_only_change=False,
+                )
+                await tx.upsert_fact(ef)
+                await tx.emit_cdc_event(env_ef)
+
+    return recapped_fids, impacted_pol_eids
 
 
 _COMPANY_SUFFIX_RE = re.compile(
@@ -414,6 +582,16 @@ async def execute_supersede_in_tx(
     lock_eids: set[str] = {
         f.subj_entity_id for f in affected_facts
     } | {f.obj_entity_id for f in affected_facts}
+    for ep_eid in list(lock_eids):
+        ep_ent = await tx.get_entity(ep_eid)
+        if ep_ent is not None and ep_ent.entity_type in (
+            EntityType.POLICY_DOC.value,
+            EntityType.CLAUSE.value,
+        ):
+            for pf in await tx.list_facts_for_entity(ep_eid):
+                if not pf.is_masked:
+                    lock_eids.add(pf.subj_entity_id)
+                    lock_eids.add(pf.obj_entity_id)
     if old_ent_id is not None and new_ent_id is not None:
         lock_eids.update((old_ent_id, new_ent_id))
     locked_ents = await tx.lock_entities_ascending(sorted(lock_eids))
@@ -477,11 +655,12 @@ async def execute_supersede_in_tx(
             tx_now,
         )
 
-    # 4. Recompute or close facts referencing dead chunks
+    # 4. Recompute or close facts referencing dead chunks (persist closures first so policy capping sees them)
     closed_orphan_cnt = 0
     recomputed_vis_cnt = 0
     dead_set = set(dead_chunk_ids)
     if affected_facts:
+        surviving_items: list[tuple[FactRecord, list[ChunkRecord], bool]] = []
         for f in affected_facts:
             surviving_cids = [cid for cid in f.source_chunk_ids if cid not in dead_set]
             surviving_map = await tx.get_chunks_by_ids(surviving_cids)
@@ -500,45 +679,61 @@ async def execute_supersede_in_tx(
                 await tx.emit_cdc_event(env_f)
                 closed_orphan_cnt += 1
             else:
-                prev_tier = f.effective_visibility_tier
-                eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
-                    source_channel="STRUCTURED_SYNC" if has_structured else f.source_channel,
-                    base_tier=f.base_visibility_tier,
-                    base_orgs=f.base_owner_org_codes,
-                    base_roles=f.base_acl_roles,
-                    active_chunks=active_surviving,
-                    has_structured_support=has_structured,
-                )
-                eff_tier, eff_orgs, eff_roles = await cap_visibility_by_policy_endpoints(
-                    tx, s_ent, o_ent, (eff_tier, eff_orgs, eff_roles)
-                )
-                f.effective_visibility_tier = eff_tier
-                f.owner_org_codes = eff_orgs
-                f.effective_acl_roles = eff_roles
-                env_f = build_fact_cdc_envelope(
-                    tx,
-                    op_counter,
-                    f,
-                    sname,
-                    oname,
-                    scalar_only_change=(prev_tier == eff_tier),
-                )
-                await tx.upsert_fact(f)
-                await tx.emit_cdc_event(env_f)
-                recomputed_vis_cnt += 1
+                surviving_items.append((f, active_surviving, has_structured))
 
-        impacted_ep_eids = sorted(
-            {
-                eid
-                for f in affected_facts
-                for eid in (f.subj_entity_id, f.obj_entity_id)
-                if eid in locked_ents
-            }
+        for f, active_surviving, has_structured in surviving_items:
+            s_ent = locked_ents.get(f.subj_entity_id)
+            o_ent = locked_ents.get(f.obj_entity_id)
+            sname = s_ent.canonical_name if s_ent else f.subj_entity_id
+            oname = o_ent.canonical_name if o_ent else f.obj_entity_id
+            prev_tier = f.effective_visibility_tier
+            eb_t, eb_o, eb_r = _resolve_existing_base_triplet(f)
+            eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
+                source_channel="STRUCTURED_SYNC" if has_structured else f.source_channel,
+                base_tier=eb_t if has_structured else None,
+                base_orgs=eb_o if has_structured else [],
+                base_roles=eb_r if has_structured else [],
+                active_chunks=active_surviving,
+                has_structured_support=has_structured,
+            )
+            eff_tier, eff_orgs, eff_roles = await cap_visibility_by_policy_endpoints(
+                tx, s_ent, o_ent, (eff_tier, eff_orgs, eff_roles)
+            )
+            f.effective_visibility_tier = eff_tier
+            f.owner_org_codes = eff_orgs
+            f.effective_acl_roles = eff_roles
+            touches_pol = any(
+                ep is not None and ep.entity_type in ("PolicyDoc", "Clause")
+                for ep in (s_ent, o_ent)
+            )
+            env_f = build_fact_cdc_envelope(
+                tx,
+                op_counter,
+                f,
+                sname,
+                oname,
+                scalar_only_change=(prev_tier == eff_tier and not touches_pol),
+            )
+            await tx.upsert_fact(f)
+            await tx.emit_cdc_event(env_f)
+            recomputed_vis_cnt += 1
+
+        impacted_ep_eids = {
+            eid
+            for f in affected_facts
+            for eid in (f.subj_entity_id, f.obj_entity_id)
+            if eid in locked_ents
+        }
+        _, impacted_pol_eids = await recap_dependent_policy_facts_in_tx(
+            tx, op_counter, locked_ents, impacted_ep_eids
         )
-        for eid in impacted_ep_eids:
-            ent_locked = locked_ents[eid]
-            is_unindexed_policy = await is_policy_entity_fact_dependent_in_tx(
-                tx, ent_locked
+        for eid in sorted(impacted_ep_eids | impacted_pol_eids):
+            ent_locked = locked_ents.get(eid) or await tx.get_entity(eid)
+            if ent_locked is None or ent_locked.entity_status == EntityStatus.MERGED.value:
+                continue
+            is_unindexed_policy = (
+                eid in impacted_pol_eids
+                or await is_policy_entity_fact_dependent_in_tx(tx, ent_locked)
             )
             if ent_locked.entity_status == EntityStatus.PROVISIONAL.value or is_unindexed_policy:
                 efacts = await tx.list_facts_for_entity(eid)
@@ -574,20 +769,29 @@ async def execute_mask_edges_in_tx(
         entity_ids.add(f.subj_entity_id)
         entity_ids.add(f.obj_entity_id)
 
+    seed_eids = set(entity_ids)
+    for ep_eid in list(seed_eids):
+        ep_ent = await tx.get_entity(ep_eid)
+        if ep_ent is not None and ep_ent.entity_type in (
+            EntityType.POLICY_DOC.value,
+            EntityType.CLAUSE.value,
+        ):
+            for pf in await tx.list_facts_for_entity(ep_eid):
+                if not pf.is_masked:
+                    entity_ids.add(pf.subj_entity_id)
+                    entity_ids.add(pf.obj_entity_id)
+
     locked_ents = await tx.lock_entities_ascending(list(entity_ids))
     updated_ids: list[str] = []
 
+    # Pass 1: Validate exclusivity conflicts and persist new `is_masked` state in `tx` FIRST
+    # so SQL / copy-on-read `list_facts_for_entity` sees the updated mask status during Pass 2!
     for f in facts:
-        sname = locked_ents[f.subj_entity_id].canonical_name
-        oname = locked_ents[f.obj_entity_id].canonical_name
         if is_masked:
             f.is_masked = True
             if f.invalidated_at is None:
                 f.invalidated_at = tx_now
-            env = build_fact_cdc_envelope(tx, op_counter, f, sname, oname)
             await tx.upsert_fact(f)
-            await tx.emit_cdc_event(env)
-            updated_ids.append(f.fact_id)
         else:
             if f.exclusivity_mode in (
                 ExclusivityMode.TARGET_EXCLUSIVE.value,
@@ -612,56 +816,39 @@ async def execute_mask_edges_in_tx(
             f.is_masked = False
             if f.valid_to is None:
                 f.invalidated_at = None
-            await _recompute_and_cap_fact_visibility_in_tx(tx, f, locked_ents)
-            env = build_fact_cdc_envelope(tx, op_counter, f, sname, oname)
             await tx.upsert_fact(f)
-            await tx.emit_cdc_event(env)
-            updated_ids.append(f.fact_id)
 
-    touched_fids = set(updated_ids)
-    for eid, ent in sorted(locked_ents.items()):
-        is_unindexed_policy = await is_policy_entity_fact_dependent_in_tx(tx, ent)
+    # Re-cap dependent policy facts via greatest fixed point BEFORE emitting mask/unmask CDC for `facts`
+    target_fids = {f.fact_id for f in facts}
+    _, impacted_pol_eids = await recap_dependent_policy_facts_in_tx(
+        tx,
+        op_counter,
+        locked_ents,
+        seed_eids,
+        skip_cdc_fids=target_fids,
+    )
+
+    # Pass 2: Recompute visibility (when unmasking) & emit CDC envelopes
+    for f in facts:
+        cur_f = await tx.get_fact(f.fact_id) or f
+        sname = locked_ents[cur_f.subj_entity_id].canonical_name
+        oname = locked_ents[cur_f.obj_entity_id].canonical_name
+        if not is_masked:
+            await _recompute_and_cap_fact_visibility_in_tx(tx, cur_f, locked_ents)
+        env = build_fact_cdc_envelope(tx, op_counter, cur_f, sname, oname)
+        await tx.upsert_fact(cur_f)
+        await tx.emit_cdc_event(env)
+        updated_ids.append(cur_f.fact_id)
+    for eid in sorted(seed_eids | impacted_pol_eids):
+        ent = locked_ents.get(eid) or await tx.get_entity(eid)
+        if ent is None or ent.entity_status == EntityStatus.MERGED.value:
+            continue
+        is_unindexed_policy = (
+            eid in impacted_pol_eids
+            or await is_policy_entity_fact_dependent_in_tx(tx, ent)
+        )
         if ent.entity_status == EntityStatus.PROVISIONAL.value or is_unindexed_policy:
             efacts = await tx.list_facts_for_entity(eid)
-            if is_unindexed_policy:
-                own_v, _ = await resolve_policy_backing_doc_in_tx(
-                    tx, ent, related_facts=efacts
-                )
-                if own_v is not None:
-                    for ef in efacts:
-                        if ef.is_masked or ef.fact_id in touched_fids:
-                            continue
-                        other_eid = (
-                            ef.obj_entity_id
-                            if ef.subj_entity_id == eid
-                            else ef.subj_entity_id
-                        )
-                        other_ent = locked_ents.get(other_eid) or await tx.get_entity(
-                            other_eid
-                        )
-                        if other_ent is None:
-                            continue
-                        ep_map = {**locked_ents, other_eid: other_ent}
-                        prev_tr = (
-                            ef.effective_visibility_tier,
-                            list(ef.owner_org_codes),
-                            list(ef.effective_acl_roles),
-                        )
-                        new_tr = await _recompute_and_cap_fact_visibility_in_tx(
-                            tx, ef, ep_map
-                        )
-                        if new_tr != prev_tr:
-                            env_ef = build_fact_cdc_envelope(
-                                tx,
-                                op_counter,
-                                ef,
-                                ep_map[ef.subj_entity_id].canonical_name,
-                                ep_map[ef.obj_entity_id].canonical_name,
-                                scalar_only_change=False,
-                            )
-                            await tx.upsert_fact(ef)
-                            await tx.emit_cdc_event(env_ef)
-                            touched_fids.add(ef.fact_id)
             await emit_entity_cdc_with_backing_doc_in_tx(tx, op_counter, ent, efacts)
 
     return updated_ids
@@ -789,18 +976,11 @@ async def execute_entity_merge_or_split_in_tx(
                     tgt, t_dmap, t_facts
                 )
 
-        existing_tgt_names = {tgt.canonical_name} | set(tgt.normalized_aliases)
-        cand_names = [src.canonical_name, *src.normalized_aliases]
-        for nm in cand_names:
-            if nm and nm not in existing_tgt_names:
-                tgt.normalized_aliases.append(nm)
-                existing_tgt_names.add(nm)
-                affected_tokens.append(f"ALIAS:{nm}")
-        tgt.updated_at = tx_now
-        await tx.upsert_entity(tgt)
-
-        # 4. Rewrite endpoints of facts referencing source
+        # 4. Rewrite endpoints of facts referencing source (persist endpoint & mask updates FIRST,
+        # then attach `UNINDEXED_POL:` markers onto `tgt`, and ONLY THEN recompute/cap fact visibilities!)
         rewritten_fact_cnt = 0
+        merge_masked_fids: set[str] = set()
+        migrated_s_items: list[tuple[FactRecord, tuple[str, str]]] = []
         for f in s_facts:
             old_ep = (f.subj_entity_id, f.obj_entity_id)
             new_subj = tgt.entity_id if f.subj_entity_id == src.entity_id else f.subj_entity_id
@@ -812,6 +992,7 @@ async def execute_entity_merge_or_split_in_tx(
                     f.is_masked = True
                     if f.invalidated_at is None:
                         f.invalidated_at = tx_now
+                    merge_masked_fids.add(f.fact_id)
                     affected_tokens.append(f"SELF_MASKED:{f.fact_id}")
                     env_f = build_fact_cdc_envelope(
                         tx,
@@ -848,6 +1029,7 @@ async def execute_entity_merge_or_split_in_tx(
                         f.is_masked = True
                         if f.invalidated_at is None:
                             f.invalidated_at = tx_now
+                        merge_masked_fids.add(f.fact_id)
                         affected_tokens.append(f"SELF_MASKED:{f.fact_id}")
                         env_f = build_fact_cdc_envelope(
                             tx,
@@ -864,6 +1046,7 @@ async def execute_entity_merge_or_split_in_tx(
                         ft.is_masked = True
                         if ft.invalidated_at is None:
                             ft.invalidated_at = tx_now
+                        merge_masked_fids.add(ft.fact_id)
                         affected_tokens.append(f"TARGET_MASKED:{ft.fact_id}")
                         env_ft = build_fact_cdc_envelope(
                             tx,
@@ -875,7 +1058,7 @@ async def execute_entity_merge_or_split_in_tx(
                         await tx.upsert_fact(ft)
                         await tx.emit_cdc_event(env_ft)
 
-            # Normal endpoint migration
+            # Normal endpoint migration (persist structural endpoint change before capping)
             if f.subj_entity_id == src.entity_id:
                 if (
                     f.exclusivity_mode == ExclusivityMode.SYMMETRIC_EXCLUSIVE.value
@@ -897,6 +1080,68 @@ async def execute_entity_merge_or_split_in_tx(
                     f.obj_entity_id = tgt.entity_id
                     affected_tokens.append(f"OBJ:{f.fact_id}")
 
+            await tx.upsert_fact(f)
+            migrated_s_items.append((f, old_ep))
+
+        # 5. Attach aliases + surviving unindexed policy lineage markers onto target BEFORE capping facts!
+        existing_tgt_names = {tgt.canonical_name} | set(tgt.normalized_aliases)
+        s_by_fid = {sf.fact_id: sf for sf in s_facts}
+        cand_names: list[str] = [src.canonical_name]
+        for raw_al in src.normalized_aliases:
+            if raw_al.startswith("UNINDEXED_POL:") and merge_masked_fids:
+                parsed_ms = parse_unindexed_policy_marker_specs([raw_al])
+                if parsed_ms and parsed_ms[0][1] is not None and parsed_ms[0][2] is not None:
+                    meid, m_tr, m_fids = parsed_ms[0]
+                    if set(m_fids) & merge_masked_fids:
+                        surv_inh = [
+                            fid
+                            for fid in m_fids
+                            if fid not in merge_masked_fids
+                            and not (fid in s_by_fid and s_by_fid[fid].is_masked)
+                        ]
+                        cand_names.append(
+                            make_unindexed_policy_marker(
+                                meid, m_tr, migrated_fact_ids=surv_inh or None
+                            )
+                        )
+                        continue
+            cand_names.append(raw_al)
+
+        s_fact_ids = {sf.fact_id for sf in s_facts}
+        if tgt.entity_type in ("PolicyDoc", "Clause"):
+            if s_own_unidx and s_pre_vis is not None:
+                s_surv_fids = sorted(sf.fact_id for sf in s_facts if not sf.is_masked)
+                cand_names.append(
+                    make_unindexed_policy_marker(
+                        src.entity_id,
+                        s_pre_vis,
+                        migrated_fact_ids=s_surv_fids or None,
+                    )
+                )
+            if t_own_unidx and t_pre_vis is not None:
+                t_surv_fids: list[str] = []
+                for tf_id in sorted(t_pre_unmasked_fids - s_fact_ids):
+                    cur_tf = await tx.get_fact(tf_id)
+                    if cur_tf is not None and not cur_tf.is_masked:
+                        t_surv_fids.append(tf_id)
+                cand_names.append(
+                    make_unindexed_policy_marker(
+                        tgt.entity_id,
+                        t_pre_vis,
+                        migrated_fact_ids=t_surv_fids or None,
+                    )
+                )
+
+        for nm in cand_names:
+            if nm and nm not in existing_tgt_names:
+                tgt.normalized_aliases.append(nm)
+                existing_tgt_names.add(nm)
+                affected_tokens.append(f"ALIAS:{nm}")
+        tgt.updated_at = tx_now
+        await tx.upsert_entity(tgt)
+
+        # 6. Now recompute & cap migrated source facts and pre-existing target facts against updated `tgt`!
+        for f, old_ep in migrated_s_items:
             await _recompute_and_cap_fact_visibility_in_tx(tx, f, locked)
             env_mig = build_fact_cdc_envelope(
                 tx,
@@ -910,64 +1155,7 @@ async def execute_entity_merge_or_split_in_tx(
             await tx.emit_cdc_event(env_mig)
             rewritten_fact_cnt += 1
 
-        # Attach surviving unindexed policy lineage markers onto target, then re-cap
-        # surviving migrated + pre-existing facts against the merged policy backing docs.
-        s_fact_ids = {sf.fact_id for sf in s_facts}
         if tgt.entity_type in ("PolicyDoc", "Clause"):
-            extra_policy_markers: list[str] = []
-            if s_own_unidx and s_pre_vis is not None:
-                s_surv_fids = sorted(sf.fact_id for sf in s_facts if not sf.is_masked)
-                extra_policy_markers.append(
-                    make_unindexed_policy_marker(
-                        src.entity_id,
-                        s_pre_vis,
-                        migrated_fact_ids=s_surv_fids or None,
-                    )
-                )
-            if t_own_unidx and t_pre_vis is not None:
-                t_surv_fids: list[str] = []
-                for tf_id in sorted(t_pre_unmasked_fids - s_fact_ids):
-                    cur_tf = await tx.get_fact(tf_id)
-                    if cur_tf is not None and not cur_tf.is_masked:
-                        t_surv_fids.append(tf_id)
-                extra_policy_markers.append(
-                    make_unindexed_policy_marker(
-                        tgt.entity_id,
-                        t_pre_vis,
-                        migrated_fact_ids=t_surv_fids or None,
-                    )
-                )
-            if extra_policy_markers:
-                for nm in extra_policy_markers:
-                    if nm and nm not in existing_tgt_names:
-                        tgt.normalized_aliases.append(nm)
-                        existing_tgt_names.add(nm)
-                        affected_tokens.append(f"ALIAS:{nm}")
-                await tx.upsert_entity(tgt)
-
-            for sf in s_facts:
-                if sf.is_masked:
-                    continue
-                prev_s_tr = (
-                    sf.effective_visibility_tier,
-                    list(sf.owner_org_codes),
-                    list(sf.effective_acl_roles),
-                )
-                new_s_tr = await _recompute_and_cap_fact_visibility_in_tx(
-                    tx, sf, locked
-                )
-                if new_s_tr != prev_s_tr:
-                    env_sf_cap = build_fact_cdc_envelope(
-                        tx,
-                        op_counter,
-                        sf,
-                        locked[sf.subj_entity_id].canonical_name,
-                        locked[sf.obj_entity_id].canonical_name,
-                        scalar_only_change=False,
-                    )
-                    await tx.upsert_fact(sf)
-                    await tx.emit_cdc_event(env_sf_cap)
-
             for ft in t_facts:
                 if ft.fact_id in s_fact_ids:
                     continue
@@ -995,6 +1183,24 @@ async def execute_entity_merge_or_split_in_tx(
                     await tx.upsert_fact(cur_ft)
                     await tx.emit_cdc_event(env_ft_cap)
                     rewritten_fact_cnt += 1
+
+            _, extra_pol_eids = await recap_dependent_policy_facts_in_tx(
+                tx,
+                op_counter,
+                locked,
+                {f.subj_entity_id for f in t_facts}
+                | {f.obj_entity_id for f in t_facts}
+                | {f.subj_entity_id for f, _ in migrated_s_items}
+                | {f.obj_entity_id for f, _ in migrated_s_items}
+                - {src.entity_id, tgt.entity_id},
+            )
+            for peid in sorted(extra_pol_eids - {src.entity_id, tgt.entity_id}):
+                pent = locked.get(peid) or await tx.get_entity(peid)
+                if pent is not None and pent.entity_status != EntityStatus.MERGED.value:
+                    pefacts = await tx.list_facts_for_entity(peid)
+                    await emit_entity_cdc_with_backing_doc_in_tx(
+                        tx, op_counter, pent, pefacts
+                    )
 
         updated_t_facts = await tx.list_facts_for_entity(tgt.entity_id)
         await emit_entity_cdc_with_backing_doc_in_tx(
@@ -1111,6 +1317,43 @@ async def execute_entity_merge_or_split_in_tx(
         src.entity_status = merge_rec.prev_entity_status
         src.merged_into_id = None
         src.updated_at = tx_now
+
+        moved_src_doc_tags: list[str] = []
+        src_subtree_eids = {src.entity_id, *redirect_ids}
+        if src.entity_type == EntityType.POLICY_DOC.value:
+            for al in list(tgt.normalized_aliases):
+                if al.startswith("DOC_ID:"):
+                    did_al = al.split(":", 1)[1]
+                    if (
+                        did_al
+                        and make_entity_id(EntityType.POLICY_DOC.value, doc_id=did_al)
+                        in src_subtree_eids
+                    ):
+                        moved_src_doc_tags.append(al)
+        elif src.entity_type == EntityType.CLAUSE.value:
+            for al in list(tgt.normalized_aliases):
+                if al.startswith("CLAUSE:"):
+                    parts = al.split(":", 2)
+                    if (
+                        len(parts) == 3
+                        and parts[1]
+                        and make_entity_id(
+                            EntityType.CLAUSE.value, doc_id=parts[1], section_path=parts[2]
+                        )
+                        in src_subtree_eids
+                    ):
+                        moved_src_doc_tags.append(al)
+                        doc_tag = f"DOC_ID:{parts[1]}"
+                        if not any(
+                            other.startswith(f"CLAUSE:{parts[1]}:") and other != al
+                            for other in tgt.normalized_aliases
+                        ):
+                            moved_src_doc_tags.append(doc_tag)
+                        elif doc_tag not in src.normalized_aliases:
+                            src.normalized_aliases.insert(0, doc_tag)
+        for mtag in moved_src_doc_tags:
+            if mtag not in src.normalized_aliases:
+                src.normalized_aliases.insert(0, mtag)
         await tx.upsert_entity(src)
 
         for did in redirect_ids:
@@ -1124,12 +1367,16 @@ async def execute_entity_merge_or_split_in_tx(
                 await tx.upsert_entity(d_ent)
                 await tx.emit_cdc_event(env_d)
 
-        if added_aliases:
-            tgt.normalized_aliases = [a for a in tgt.normalized_aliases if a not in added_aliases]
+        remove_tgt_aliases = set(added_aliases) | set(moved_src_doc_tags)
+        if remove_tgt_aliases:
+            tgt.normalized_aliases = [
+                a for a in tgt.normalized_aliases if a not in remove_tgt_aliases
+            ]
             tgt.updated_at = tx_now
             await tx.upsert_entity(tgt)
 
-        # Phase A: Revert endpoint migrations first to free exclusive slots on T
+        # Phase A (Structural Persist): Revert ALL endpoint migrations and ALL unmaskings in `tx` FIRST
+        # so SQL / copy-on-read `list_facts_for_entity` sees every restored fact on `src`/`tgt` during Phase B!
         endpoint_tokens = [
             tok for tok in fact_tokens if tok.startswith(("SUBJ:", "OBJ:", "SWAP_SUBJ:", "SWAP_OBJ:"))
         ]
@@ -1138,6 +1385,8 @@ async def execute_entity_merge_or_split_in_tx(
             tok for tok in fact_tokens if tok.startswith(("SELF_MASKED:", "TARGET_MASKED:"))
         ]
         reverted_cnt = 0
+        reverted_ep_items: list[tuple[FactRecord, tuple[str, str]]] = []
+        unmasked_items: list[FactRecord] = []
 
         for tok in endpoint_tokens:
             prefix, fid = tok.split(":", 1)
@@ -1162,67 +1411,12 @@ async def execute_entity_merge_or_split_in_tx(
                 if s_cand > o_cand:
                     s_cand, o_cand = o_cand, s_cand
                 f.subj_entity_id, f.obj_entity_id = s_cand, o_cand
-
-            await _recompute_and_cap_fact_visibility_in_tx(tx, f, locked)
-            env_f = build_fact_cdc_envelope(
-                tx,
-                op_counter,
-                f,
-                locked[f.subj_entity_id].canonical_name,
-                locked[f.obj_entity_id].canonical_name,
-                old_endpoints=old_ep,
-            )
             await tx.upsert_fact(f)
-            await tx.emit_cdc_event(env_f)
-            reverted_cnt += 1
+            reverted_ep_items.append((f, old_ep))
 
-        handled_split_fids: set[str] = set()
-        for tok in tgt_cap_tokens:
-            _, fid = tok.split(":", 1)
-            f = involved_facts.get(fid)
-            if f is None or f.is_masked:
-                continue
-            handled_split_fids.add(f.fact_id)
-            await _recompute_and_cap_fact_visibility_in_tx(tx, f, locked)
-            env_f = build_fact_cdc_envelope(
-                tx,
-                op_counter,
-                f,
-                locked[f.subj_entity_id].canonical_name,
-                locked[f.obj_entity_id].canonical_name,
-            )
-            await tx.upsert_fact(f)
-            await tx.emit_cdc_event(env_f)
-            reverted_cnt += 1
-
-        if tgt.entity_type in ("PolicyDoc", "Clause"):
-            ep_fids = {tok.split(":", 1)[1] for tok in endpoint_tokens}
-            for tf in await tx.list_facts_for_entity(tgt.entity_id):
-                if tf.is_masked or tf.fact_id in handled_split_fids or tf.fact_id in ep_fids:
-                    continue
-                prev_tr = (
-                    tf.effective_visibility_tier,
-                    list(tf.owner_org_codes),
-                    list(tf.effective_acl_roles),
-                )
-                new_tr = await _recompute_and_cap_fact_visibility_in_tx(tx, tf, locked)
-                if new_tr != prev_tr:
-                    env_tf = build_fact_cdc_envelope(
-                        tx,
-                        op_counter,
-                        tf,
-                        locked[tf.subj_entity_id].canonical_name,
-                        locked[tf.obj_entity_id].canonical_name,
-                        scalar_only_change=False,
-                    )
-                    await tx.upsert_fact(tf)
-                    await tx.emit_cdc_event(env_tf)
-                    reverted_cnt += 1
-
-        # Phase B: Unmask SELF_MASKED and TARGET_MASKED facts if no exclusivity overlap exists
         for tok in mask_tokens:
             _, fid = tok.split(":", 1)
-            f = involved_facts.get(fid)
+            f = await tx.get_fact(fid) or involved_facts.get(fid)
             if f is None:
                 continue
             can_unmask = True
@@ -1247,17 +1441,81 @@ async def execute_entity_merge_or_split_in_tx(
                 f.is_masked = False
                 if f.valid_to is None:
                     f.invalidated_at = None
-                await _recompute_and_cap_fact_visibility_in_tx(tx, f, locked)
-                env_f = build_fact_cdc_envelope(
-                    tx,
-                    op_counter,
-                    f,
-                    locked[f.subj_entity_id].canonical_name,
-                    locked[f.obj_entity_id].canonical_name,
-                )
                 await tx.upsert_fact(f)
-                await tx.emit_cdc_event(env_f)
-                reverted_cnt += 1
+                unmasked_items.append(f)
+
+        # Phase B (Visibility Recompute & CDC): All structural state is now persisted in `tx`.
+        phase_b_fids = (
+            {f.fact_id for f, _ in reverted_ep_items}
+            | {tok.split(":", 1)[1] for tok in tgt_cap_tokens}
+            | {f.fact_id for f in unmasked_items}
+        )
+        recapped_extra, extra_pol_eids = await recap_dependent_policy_facts_in_tx(
+            tx,
+            op_counter,
+            locked,
+            [src.entity_id, tgt.entity_id],
+            force_policy_eids={
+                e.entity_id
+                for e in (src, tgt)
+                if e.entity_type in ("PolicyDoc", "Clause")
+            },
+            skip_cdc_fids=phase_b_fids,
+        )
+
+        handled_split_fids: set[str] = set()
+        for f, old_ep in reverted_ep_items:
+            cur_f = await tx.get_fact(f.fact_id) or f
+            await _recompute_and_cap_fact_visibility_in_tx(tx, cur_f, locked)
+            env_f = build_fact_cdc_envelope(
+                tx,
+                op_counter,
+                cur_f,
+                locked[cur_f.subj_entity_id].canonical_name,
+                locked[cur_f.obj_entity_id].canonical_name,
+                old_endpoints=old_ep,
+            )
+            await tx.upsert_fact(cur_f)
+            await tx.emit_cdc_event(env_f)
+            handled_split_fids.add(cur_f.fact_id)
+            reverted_cnt += 1
+
+        for tok in tgt_cap_tokens:
+            _, fid = tok.split(":", 1)
+            cur_f = await tx.get_fact(fid) or involved_facts.get(fid)
+            if cur_f is None or cur_f.is_masked or cur_f.fact_id in handled_split_fids:
+                continue
+            handled_split_fids.add(cur_f.fact_id)
+            await _recompute_and_cap_fact_visibility_in_tx(tx, cur_f, locked)
+            env_f = build_fact_cdc_envelope(
+                tx,
+                op_counter,
+                cur_f,
+                locked[cur_f.subj_entity_id].canonical_name,
+                locked[cur_f.obj_entity_id].canonical_name,
+            )
+            await tx.upsert_fact(cur_f)
+            await tx.emit_cdc_event(env_f)
+            reverted_cnt += 1
+
+        for f_unm in unmasked_items:
+            if f_unm.fact_id in handled_split_fids:
+                continue
+            cur_f = await tx.get_fact(f_unm.fact_id) or f_unm
+            await _recompute_and_cap_fact_visibility_in_tx(tx, cur_f, locked)
+            env_f = build_fact_cdc_envelope(
+                tx,
+                op_counter,
+                cur_f,
+                locked[cur_f.subj_entity_id].canonical_name,
+                locked[cur_f.obj_entity_id].canonical_name,
+            )
+            await tx.upsert_fact(cur_f)
+            await tx.emit_cdc_event(env_f)
+            handled_split_fids.add(cur_f.fact_id)
+            reverted_cnt += 1
+
+        reverted_cnt += len(recapped_extra - handled_split_fids)
 
         # Emit restored entity CDC events with recomputed visibility after fact restoration
         src_facts_after = await tx.list_facts_for_entity(src.entity_id)
@@ -1266,7 +1524,7 @@ async def execute_entity_merge_or_split_in_tx(
         )
 
         if (
-            added_aliases
+            remove_tgt_aliases
             or tgt.entity_status == EntityStatus.PROVISIONAL.value
             or tgt.entity_type in ("PolicyDoc", "Clause")
         ):
@@ -1274,6 +1532,14 @@ async def execute_entity_merge_or_split_in_tx(
             await emit_entity_cdc_with_backing_doc_in_tx(
                 tx, op_counter, tgt, tgt_facts_after
             )
+
+        for peid in sorted(extra_pol_eids - {src.entity_id, tgt.entity_id}):
+            pent = locked.get(peid) or await tx.get_entity(peid)
+            if pent is not None and pent.entity_status != EntityStatus.MERGED.value:
+                pefacts = await tx.list_facts_for_entity(peid)
+                await emit_entity_cdc_with_backing_doc_in_tx(
+                    tx, op_counter, pent, pefacts
+                )
 
         _, commit_lsn_str, _, _ = tx.allocate_lsn(max(1, op_counter.seq))
         split_lineage = await tx.insert_merge_lineage(
@@ -1304,13 +1570,16 @@ async def _is_policy_entity_allowed_for_doc(
     ent: EntityRecord,
     src_doc: DocumentRecord | None,
     caller_org: str | None = None,
+    *,
+    for_doc_ownership: bool = False,
 ) -> bool:
     if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
         return True
     eff_org = src_doc.org_code if src_doc is not None else caller_org
-    await resolve_policy_backing_doc_in_tx(tx, ent)
+    ent_probe = copy.deepcopy(ent)
+    await resolve_policy_backing_doc_in_tx(tx, ent_probe)
     get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
-    doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
+    doc_ids = extract_policy_doc_ids(ent_probe.normalized_aliases)
     dmap: dict[str, DocumentRecord] = {}
     for ref_doc_id in doc_ids:
         ref_doc = await get_doc_fn(ref_doc_id)
@@ -1318,7 +1587,10 @@ async def _is_policy_entity_allowed_for_doc(
             dmap[ref_doc_id] = ref_doc
 
     for d in dmap.values():
-        if not (
+        if for_doc_ownership:
+            if not (eff_org is not None and d.org_code == eff_org):
+                return False
+        elif not (
             (eff_org is not None and d.org_code == eff_org)
             or d.visibility_tier == VisibilityTier.PUBLIC_FULL.value
         ):
@@ -1331,17 +1603,47 @@ async def _is_policy_entity_allowed_for_doc(
         ):
             return False
 
-    marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
+    marker_specs = parse_unindexed_policy_marker_specs(ent_probe.normalized_aliases)
     if marker_specs:
-        all_efacts = await tx.list_facts_for_entity(ent.entity_id)
-        for ms in marker_specs:
+        all_efacts = await tx.list_facts_for_entity(ent_probe.entity_id)
+        eff_specs = expand_marker_specs_for_entity(
+            marker_specs, all_efacts, ent_probe.entity_id
+        )
+        for ms in eff_specs:
             if not is_marker_spec_allowed_for_org(ms, all_efacts, eff_org):
                 return False
+        if for_doc_ownership and any(
+            not f.is_masked
+            and f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
+            and not (bool(eff_org) and eff_org in f.owner_org_codes)
+            for f in all_efacts
+        ):
+            return False
+
+    if ent_probe.entity_status == EntityStatus.MERGED.value:
+        own_facts = await tx.list_facts_for_entity(ent_probe.entity_id)
+        if own_facts and not (
+            bool(eff_org) and all(eff_org in f.owner_org_codes for f in own_facts)
+        ):
+            return False
+        res_eid = await resolve_tx_merge_chain(tx, ent_probe.entity_id)
+        if res_eid == ent_probe.entity_id:
+            return False
+        res_ent = await tx.get_entity(res_eid)
+        if res_ent is None:
+            return False
+        return await _is_policy_entity_allowed_for_doc(
+            tx,
+            res_ent,
+            src_doc,
+            caller_org=eff_org,
+            for_doc_ownership=for_doc_ownership,
+        )
 
     if not marker_specs and has_unindexed_policy_lineage(
-        ent.entity_type, ent.normalized_aliases, dmap
+        ent_probe.entity_type, ent_probe.normalized_aliases, dmap
     ):
-        all_efacts = await tx.list_facts_for_entity(ent.entity_id)
+        all_efacts = await tx.list_facts_for_entity(ent_probe.entity_id)
         efacts = [f for f in all_efacts if not f.is_masked]
         pool = [f for f in efacts if f.valid_to is None] or efacts
         if not pool:
@@ -1357,7 +1659,7 @@ async def _is_policy_entity_allowed_for_doc(
                     for did in doc_ids
                 )
             )
-        is_mixed_dids = bool(dmap) or len(doc_ids) > 1
+        is_mixed_dids = bool(dmap) or len(doc_ids) > 1 or for_doc_ownership
         if is_mixed_dids:
             return all(
                 f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
@@ -1890,7 +2192,18 @@ async def execute_review_decision_in_tx(
     pending_new = {e.entity_id: e for e in (subj_new, obj_new) if e is not None}
     for new_eid in sorted(pending_new):
         await tx.insert_entity_if_absent(pending_new[new_eid])
-    locked = await tx.lock_entities_ascending(sorted({subj_id, obj_id}))
+    rev_lock_eids: set[str] = {subj_id, obj_id}
+    for ep_eid in (subj_id, obj_id):
+        ep_ent = await tx.get_entity(ep_eid)
+        if ep_ent is not None and ep_ent.entity_type in (
+            EntityType.POLICY_DOC.value,
+            EntityType.CLAUSE.value,
+        ):
+            for pf in await tx.list_facts_for_entity(ep_eid):
+                if not pf.is_masked:
+                    rev_lock_eids.add(pf.subj_entity_id)
+                    rev_lock_eids.add(pf.obj_entity_id)
+    locked = await tx.lock_entities_ascending(sorted(rev_lock_eids))
     subj_created = subj_new is not None
     obj_created = obj_new is not None
 
@@ -2007,6 +2320,7 @@ async def execute_review_decision_in_tx(
     base_orgs = [doc.org_code] if doc else list(cand.get("owner_org_codes") or [])
     base_roles = list(doc.acl_roles) if doc else list(cand.get("effective_acl_roles") or [])
 
+    bitemp_impacted: set[str] = set()
     await apply_bitemporal_facts_in_tx(
         tx,
         op_counter,
@@ -2036,6 +2350,11 @@ async def execute_review_decision_in_tx(
         locked,
         ontology_rules,
         tx_now,
+        impacted_entity_ids_out=bitemp_impacted,
+    )
+
+    _, impacted_pol_eids = await recap_dependent_policy_facts_in_tx(
+        tx, op_counter, locked, bitemp_impacted | {subj_id, obj_id}
     )
 
     emitted_ep: set[str] = set()
@@ -2044,7 +2363,10 @@ async def execute_review_decision_in_tx(
             continue
         emitted_ep.add(eid)
         le = locked[eid]
-        is_unindexed_policy = await is_policy_entity_fact_dependent_in_tx(tx, le)
+        is_unindexed_policy = (
+            eid in impacted_pol_eids
+            or await is_policy_entity_fact_dependent_in_tx(tx, le)
+        )
         if created or le.entity_status == EntityStatus.PROVISIONAL.value or is_unindexed_policy:
             efacts = await tx.list_facts_for_entity(eid)
             await emit_entity_cdc_with_backing_doc_in_tx(
@@ -2053,6 +2375,20 @@ async def execute_review_decision_in_tx(
                 le,
                 efacts,
                 fallback_non_policy_doc_vis=doc_vis,
+            )
+
+    for extra_eid in sorted((bitemp_impacted | impacted_pol_eids) - emitted_ep):
+        extra_ent = locked.get(extra_eid) or await tx.get_entity(extra_eid)
+        if extra_ent is None or extra_ent.entity_status == EntityStatus.MERGED.value:
+            continue
+        is_dep_pol = (
+            extra_eid in impacted_pol_eids
+            or await is_policy_entity_fact_dependent_in_tx(tx, extra_ent)
+        )
+        if extra_ent.entity_status == EntityStatus.PROVISIONAL.value or is_dep_pol:
+            efacts = await tx.list_facts_for_entity(extra_eid)
+            await emit_entity_cdc_with_backing_doc_in_tx(
+                tx, op_counter, extra_ent, efacts
             )
 
     await tx.update_review_status(review_id, ReviewStatus.APPROVED.value)

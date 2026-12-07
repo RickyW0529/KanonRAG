@@ -7,7 +7,11 @@ import hashlib
 import time
 from typing import Any
 
-from kanonrag.core.codecs.ids import compute_bucket_id, extract_policy_doc_ids
+from kanonrag.core.codecs.ids import (
+    compute_bucket_id,
+    extract_policy_doc_ids,
+    extract_unindexed_policy_markers,
+)
 from kanonrag.core.codecs.lsn import ZERO_LSN_HEX, decode_lsn_hex, encode_lsn_hex
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import CdcEventType, ExclusivityMode
@@ -303,8 +307,11 @@ class BucketReconciler:
             e: EntityRecord = master_row
             master_lsn = encode_lsn_hex(e.ver_tli, e.ver_lsn, e.ver_seq)
             force = target_lsn_hex == master_lsn
+            query_eids = list(
+                dict.fromkeys([e.entity_id, *extract_unindexed_policy_markers(e.normalized_aliases)])
+            )
             efacts = await self._relational.list_facts_for_entities_ro(
-                [e.entity_id], use_primary=True
+                query_eids, use_primary=True
             )
             masked_title: str | None = None
             if e.entity_type in ("PolicyDoc", "Clause"):

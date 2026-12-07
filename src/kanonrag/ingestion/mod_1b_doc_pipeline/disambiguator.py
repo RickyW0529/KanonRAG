@@ -11,6 +11,7 @@ from kanonrag.core.codecs.ids import (
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     make_entity_id,
+    normalize_policy_doc_id_aliases,
     parse_unindexed_policy_marker_specs,
     uuid7_hex,
 )
@@ -19,6 +20,7 @@ from kanonrag.core.domain.enums import DocCategory, EntityStatus, EntityType, Vi
 from kanonrag.core.domain.models import DocumentRecord, EntityRecord
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     CandidateFactInput,
+    expand_marker_specs_for_entity,
     intersect_document_visibility,
     is_marker_spec_allowed_for_org,
 )
@@ -39,7 +41,11 @@ def _can_doc_reference_target(src_doc: DocumentRecord, tgt_doc: DocumentRecord) 
 
 
 async def _is_policy_entity_allowed(
-    relational: RelationalStorePort, ent: EntityRecord, src_doc: DocumentRecord
+    relational: RelationalStorePort,
+    ent: EntityRecord,
+    src_doc: DocumentRecord,
+    *,
+    for_doc_ownership: bool = False,
 ) -> bool:
     if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
         return True
@@ -57,7 +63,10 @@ async def _is_policy_entity_allowed(
                 doc_ids.append(cand_d.doc_id)
 
     for ref_doc in dmap.values():
-        if not _can_doc_reference_target(src_doc, ref_doc):
+        if for_doc_ownership:
+            if ref_doc.org_code != src_doc.org_code:
+                return False
+        elif not _can_doc_reference_target(src_doc, ref_doc):
             return False
 
     for ref_doc_id in doc_ids:
@@ -71,9 +80,32 @@ async def _is_policy_entity_allowed(
         all_facts = await relational.list_facts_for_entities_ro(
             [ent.entity_id], use_primary=True
         )
-        for ms in marker_specs:
+        eff_specs = expand_marker_specs_for_entity(
+            marker_specs, all_facts, ent.entity_id
+        )
+        for ms in eff_specs:
             if not is_marker_spec_allowed_for_org(ms, all_facts, eff_org):
                 return False
+        if for_doc_ownership and any(
+            not f.is_masked
+            and f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
+            and eff_org not in f.owner_org_codes
+            for f in all_facts
+        ):
+            return False
+
+    if ent.entity_status == EntityStatus.MERGED.value:
+        own_facts = await relational.list_facts_for_entities_ro(
+            [ent.entity_id], use_primary=True
+        )
+        if own_facts and not all(eff_org in f.owner_org_codes for f in own_facts):
+            return False
+        canon_ent, _ = await relational.resolve_entity_chain(ent.entity_id, use_primary=True)
+        if canon_ent is None or canon_ent.entity_id == ent.entity_id:
+            return False
+        return await _is_policy_entity_allowed(
+            relational, canon_ent, src_doc, for_doc_ownership=for_doc_ownership
+        )
 
     if not marker_specs and has_unindexed_policy_lineage(
         ent.entity_type, ent.normalized_aliases, dmap
@@ -93,7 +125,7 @@ async def _is_policy_entity_allowed(
                     for did in doc_ids
                 )
             )
-        is_mixed_dids = bool(dmap) or len(doc_ids) > 1
+        is_mixed_dids = bool(dmap) or len(doc_ids) > 1 or for_doc_ownership
         if is_mixed_dids:
             return all(
                 f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
@@ -117,7 +149,98 @@ async def disambiguate_document_candidates(
 ) -> tuple[list[EntityRecord], list[CandidateFactInput]]:
     """Disambiguate mentions directly against primary relational tables (`kb_entities` & `kb_canonical_facts`)."""
     now = datetime.now(UTC)
-    entities_by_id: dict[str, EntityRecord] = {e.entity_id: e for e in doc_entities}
+    entities_by_id: dict[str, EntityRecord] = {}
+    doc_ent_remap: dict[str, str] = {}
+    effective_doc_entities: list[EntityRecord] = []
+    if doc_entities:
+        raw_de_map = await relational.get_entities_by_ids(
+            [de.entity_id for de in doc_entities], use_primary=True
+        )
+        for de in doc_entities:
+            de.normalized_aliases = normalize_policy_doc_id_aliases(de.normalized_aliases)
+            raw_de = raw_de_map.get(de.entity_id)
+            if raw_de is not None:
+                canon_de, _ = await relational.resolve_entity_chain(
+                    de.entity_id, use_primary=True
+                )
+                disallowed_de = not await _is_policy_entity_allowed(
+                    relational, raw_de, doc, for_doc_ownership=True
+                ) or (
+                    canon_de is not None
+                    and not await _is_policy_entity_allowed(
+                        relational, canon_de, doc, for_doc_ownership=True
+                    )
+                )
+                if disallowed_de:
+                    iso_key = f"ext_{doc.org_code}_{doc.doc_id}_{uuid7_hex()[:8]}"
+                    if de.entity_type == EntityType.CLAUSE.value:
+                        iso_eid = make_entity_id(
+                            EntityType.CLAUSE.value,
+                            doc_id=iso_key,
+                            section_path=de.canonical_name,
+                        )
+                        iso_al = normalize_policy_doc_id_aliases(
+                            [
+                                f"DOC_ID:{iso_key}",
+                                f"CLAUSE:{iso_key}:{de.canonical_name}",
+                                *(
+                                    a
+                                    for a in de.normalized_aliases
+                                    if a.startswith("CHUNK_ID:")
+                                ),
+                            ]
+                        )
+                    else:
+                        iso_eid = make_entity_id(
+                            EntityType.POLICY_DOC.value, doc_id=iso_key
+                        )
+                        iso_al = [
+                            f"DOC_ID:{iso_key}",
+                            *(
+                                [doc.doc_no]
+                                if doc.doc_no
+                                else []
+                            ),
+                        ]
+                    iso_de = EntityRecord(
+                        entity_id=iso_eid,
+                        entity_type=de.entity_type,
+                        canonical_name=de.canonical_name,
+                        normalized_aliases=iso_al,
+                        cert_no_hmac=None,
+                        cert_no_cipher=None,
+                        cert_no_masked=None,
+                        risk_status="正常",
+                        entity_status=EntityStatus.PROVISIONAL.value,
+                        merged_into_id=None,
+                        ver_tli=1,
+                        ver_lsn="0/1",
+                        ver_seq=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    doc_ent_remap[de.entity_id] = iso_eid
+                    entities_by_id[iso_eid] = iso_de
+                    effective_doc_entities.append(iso_de)
+                    continue
+                if (
+                    raw_de.entity_status == EntityStatus.MERGED.value
+                    and canon_de is not None
+                    and canon_de.entity_id != de.entity_id
+                ):
+                    doc_ent_remap[de.entity_id] = canon_de.entity_id
+                    tgt_de = entities_by_id.get(canon_de.entity_id, canon_de)
+                    merged_al = list(tgt_de.normalized_aliases)
+                    for al in (de.canonical_name, *de.normalized_aliases):
+                        if al and al != tgt_de.canonical_name and al not in merged_al:
+                            merged_al.append(al)
+                    tgt_de.normalized_aliases = normalize_policy_doc_id_aliases(merged_al)
+                    entities_by_id[canon_de.entity_id] = tgt_de
+                    effective_doc_entities.append(tgt_de)
+                    continue
+            entities_by_id[de.entity_id] = de
+            effective_doc_entities.append(de)
+    doc_entities = effective_doc_entities
     doc_known_orgs: set[str] = set()
     provisional_company_by_name: dict[str, str] = {}
     provisional_person_by_name: dict[str, str] = {}
@@ -364,10 +487,14 @@ async def disambiguate_document_candidates(
     # Round 3: Resolve internal & external cross-reference facts (`REFERS_TO` / `SUPPLEMENTS`, rank 80)
     for rc in raw_ref_candidates:
         if rc["kind"] == "INTERNAL":
+            rc_subj = doc_ent_remap.get(rc["subj_entity_id"], rc["subj_entity_id"])
+            rc_obj = doc_ent_remap.get(rc["obj_entity_id"], rc["obj_entity_id"])
+            if rc_subj == rc_obj:
+                continue
             fact_inputs.append(
                 CandidateFactInput(
-                    subj_entity_id=rc["subj_entity_id"],
-                    obj_entity_id=rc["obj_entity_id"],
+                    subj_entity_id=rc_subj,
+                    obj_entity_id=rc_obj,
                     rel_type=rc["rel_type"],
                     source_channel="DOC_EXTRACT",
                     authority_rank=80,
@@ -385,6 +512,7 @@ async def disambiguate_document_candidates(
                 )
             )
         else:
+            rc_ext_subj = doc_ent_remap.get(rc["subj_entity_id"], rc["subj_entity_id"])
             lookup_tok = rc["target_doc_no"] or rc["target_title"]
             raw_matched_docs = await relational.find_documents_by_no_or_title_ro(
                 lookup_tok, use_primary=True
@@ -566,10 +694,10 @@ async def disambiguate_document_candidates(
                     hit_cids = []
                     target_doc_id_val = ""
 
-            if tgt_eid != rc["subj_entity_id"]:
+            if tgt_eid != rc_ext_subj:
                 fact_inputs.append(
                     CandidateFactInput(
-                        subj_entity_id=rc["subj_entity_id"],
+                        subj_entity_id=rc_ext_subj,
                         obj_entity_id=tgt_eid,
                         rel_type=rc["rel_type"],
                         source_channel="DOC_EXTRACT",

@@ -19,6 +19,8 @@ from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
+    make_entity_id,
+    normalize_policy_doc_id_aliases,
 )
 from kanonrag.core.codecs.lsn import ZERO_LSN_HEX, decode_lsn_hex, encode_lsn_hex, int_to_pg_lsn
 from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES
@@ -279,28 +281,43 @@ class PostgresTxSession:
     async def find_policy_entities_by_doc_id(self, doc_id: str) -> list[EntityRecord]:
         if not doc_id:
             return []
-        esc = doc_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        rows = await self._conn.fetch(
+        pol_eid = make_entity_id("PolicyDoc", doc_id=doc_id)
+        doc_alias = f"DOC_ID:{doc_id}"
+        rows_gin = await self._conn.fetch(
             """
             SELECT * FROM kb_entities
             WHERE entity_type IN ('PolicyDoc', 'Clause')
               AND entity_status <> 'MERGED'
-              AND (
-                  normalized_aliases @> ARRAY[$1]::text[]
-                  OR EXISTS (
-                      SELECT 1 FROM unnest(normalized_aliases) AS al
-                      WHERE al LIKE $2 ESCAPE '\\'
-                  )
+              AND (entity_id = $1 OR normalized_aliases @> ARRAY[$2]::text[])
+            """,
+            pol_eid,
+            doc_alias,
+        )
+        esc = doc_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows_cls = await self._conn.fetch(
+            """
+            SELECT * FROM kb_entities
+            WHERE entity_type = 'Clause'
+              AND entity_status <> 'MERGED'
+              AND NOT (normalized_aliases @> ARRAY[$1]::text[])
+              AND EXISTS (
+                  SELECT 1 FROM unnest(normalized_aliases) AS al
+                  WHERE al LIKE $2 ESCAPE '\\'
               )
             """,
-            f"DOC_ID:{doc_id}",
+            doc_alias,
             f"CLAUSE:{esc}:%",
         )
-        return [
-            e
-            for r in rows
-            if doc_id in extract_policy_doc_ids((e := _row_to_entity(r)).normalized_aliases)
-        ]
+        out: list[EntityRecord] = []
+        seen: set[str] = set()
+        for r in (*rows_gin, *rows_cls):
+            e = _row_to_entity(r)
+            if e.entity_id not in seen and (
+                e.entity_id == pol_eid or doc_id in extract_policy_doc_ids(e.normalized_aliases)
+            ):
+                seen.add(e.entity_id)
+                out.append(e)
+        return out
 
     async def find_downstream_merged_entities(self, target_entity_id: str) -> list[EntityRecord]:
         rows = await self._conn.fetch(
@@ -310,6 +327,8 @@ class PostgresTxSession:
         return [_row_to_entity(r) for r in rows]
 
     async def insert_entity_if_absent(self, entity: EntityRecord) -> None:
+        if entity.entity_type in ("PolicyDoc", "Clause"):
+            entity.normalized_aliases = normalize_policy_doc_id_aliases(entity.normalized_aliases)
         await self._conn.execute(
             """
             INSERT INTO kb_entities (
@@ -341,6 +360,8 @@ class PostgresTxSession:
         )
 
     async def upsert_entity(self, entity: EntityRecord) -> None:
+        if entity.entity_type in ("PolicyDoc", "Clause"):
+            entity.normalized_aliases = normalize_policy_doc_id_aliases(entity.normalized_aliases)
         await self._conn.execute(
             """
             INSERT INTO kb_entities (
@@ -1777,7 +1798,7 @@ class PostgresRelationalStore:
                 ORDER BY lex_score DESC
                 LIMIT $3
                 """,
-                mention,
+                norm_m,
                 entity_type,
                 limit,
             )
@@ -2476,9 +2497,39 @@ class PostgresRelationalStore:
                             pol_doc_ids,
                         )
                         pol_docs_map = {str(dr["doc_id"]): _row_to_doc(dr) for dr in pd_rows}
+                    need_ep_fact_ids = sorted(
+                        e.entity_id
+                        for e in ep_map.values()
+                        if has_unindexed_policy_lineage(
+                            e.entity_type, e.normalized_aliases, pol_docs_map
+                        )
+                    )
+                    ep_facts_by_ent: dict[str, list[FactRecord]] = {
+                        eid: [] for eid in need_ep_fact_ids
+                    }
+                    if need_ep_fact_ids:
+                        epf_rows = await conn.fetch(
+                            """
+                            SELECT * FROM kb_canonical_facts
+                            WHERE subj_entity_id = ANY($1::varchar[])
+                               OR obj_entity_id = ANY($1::varchar[])
+                            """,
+                            need_ep_fact_ids,
+                        )
+                        need_ep_set = set(need_ep_fact_ids)
+                        for epfr in epf_rows:
+                            epf = _row_to_fact(epfr)
+                            if epf.subj_entity_id in need_ep_set:
+                                ep_facts_by_ent[epf.subj_entity_id].append(epf)
+                            if (
+                                epf.obj_entity_id in need_ep_set
+                                and epf.obj_entity_id != epf.subj_entity_id
+                            ):
+                                ep_facts_by_ent[epf.obj_entity_id].append(epf)
                     yield "FACT", snap_hex, facts_page, {
                         "ent_map": ep_map,
                         "docs_map": pol_docs_map,
+                        "facts_by_ent": ep_facts_by_ent,
                     }
 
     async def iter_active_business_chunks(

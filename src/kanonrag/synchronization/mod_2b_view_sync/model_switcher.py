@@ -252,6 +252,28 @@ class VectorModelSwitcher:
                 await self._relational.get_documents_map(missing_prop_dids, use_primary=True)
             )
 
+        if aux is not None and "facts_by_ent" in aux:
+            ep_facts_by_ent: dict[str, list[FactRecord]] = dict(aux["facts_by_ent"])
+        else:
+            ep_facts_by_ent = {}
+        missing_unidx_ep_ids = sorted(
+            e.entity_id
+            for e in ent_map.values()
+            if has_unindexed_policy_lineage(e.entity_type, e.normalized_aliases, docs_map)
+            and e.entity_id not in ep_facts_by_ent
+        )
+        if missing_unidx_ep_ids:
+            miss_ep_set = set(missing_unidx_ep_ids)
+            for eid in missing_unidx_ep_ids:
+                ep_facts_by_ent.setdefault(eid, [])
+            for pf in await self._relational.list_facts_for_entities_ro(
+                missing_unidx_ep_ids, use_primary=True
+            ):
+                if pf.subj_entity_id in miss_ep_set:
+                    ep_facts_by_ent[pf.subj_entity_id].append(pf)
+                if pf.obj_entity_id in miss_ep_set and pf.obj_entity_id != pf.subj_entity_id:
+                    ep_facts_by_ent[pf.obj_entity_id].append(pf)
+
         f_sems: list[str] = []
         for f in facts:
             raw_s = (
@@ -273,6 +295,7 @@ class VectorModelSwitcher:
                 fact_visibility_tier=f.effective_visibility_tier,
                 ent_map=ent_map,
                 docs_map=docs_map,
+                facts_by_ent=ep_facts_by_ent,
             )
             f_sems.append(
                 format_fact_semantic_text(

@@ -78,6 +78,10 @@ CREATE INDEX IF NOT EXISTS idx_kb_entities_aliases_gin
     ON kb_entities USING gin (normalized_aliases)
     WHERE entity_status <> 'MERGED';
 
+CREATE INDEX IF NOT EXISTS idx_kb_entities_clause_type
+    ON kb_entities (entity_type)
+    WHERE entity_type = 'Clause' AND entity_status <> 'MERGED';
+
 CREATE INDEX IF NOT EXISTS idx_kb_entities_merged_into
     ON kb_entities (merged_into_id)
     WHERE merged_into_id IS NOT NULL;

@@ -11,7 +11,7 @@ from kanonrag.core.codecs.ids import (
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     jcs_canonicalize,
-    parse_unindexed_policy_markers,
+    parse_unindexed_policy_marker_specs,
 )
 from kanonrag.core.codecs.lsn import decode_lsn_hex
 from kanonrag.core.config.settings import KanonSettings
@@ -21,8 +21,13 @@ from kanonrag.core.domain.models import (
     ChunkEmbeddingRecord,
     DocumentRecord,
     EntityRecord,
+    FactRecord,
     GraphEmbeddingRecord,
     SecurityFilterPredicate,
+)
+from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+    derive_marker_spec_visibility,
+    expand_marker_specs_for_entity,
 )
 from kanonrag.retrieval.mod_3d_rerank_guard.masking import sanitize_policy_entity_for_caller
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
@@ -42,6 +47,7 @@ def desensitize_fact_for_semantic_index(
     fact_visibility_tier: str,
     ent_map: dict[str, EntityRecord],
     docs_map: dict[str, DocumentRecord],
+    facts_by_ent: dict[str, list[FactRecord]] | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """Mask `CROSS_ORG_CLUE` policy endpoint titles & internal doc/chunk IDs in Table 8 `FACT` text (#2/#3)."""
     def _mask_policy_ep(ent: EntityRecord | None, raw_name: str) -> str:
@@ -68,16 +74,43 @@ def desensitize_fact_for_semantic_index(
             return raw_name
         if fact_visibility_tier == VisibilityTier.CROSS_ORG_CLUE.value:
             return default_mask
-        # PUBLIC_FULL fact: preserve real external law/policy name unless a backed doc or merge marker is restricted
+        # PUBLIC_FULL fact: preserve real external law/policy name unless a backed doc or dynamic merge marker is restricted
         if any(
             docs_map[did].visibility_tier != VisibilityTier.PUBLIC_FULL.value
             for did in ep_dids
             if did in docs_map
-        ) or any(
-            tr is not None and tr[0] != VisibilityTier.PUBLIC_FULL.value
-            for _, tr in parse_unindexed_policy_markers(ent.normalized_aliases)
         ):
             return default_mask
+        marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
+        if marker_specs:
+            if facts_by_ent is not None and ent.entity_id in facts_by_ent:
+                efacts = facts_by_ent[ent.entity_id]
+                eff_specs = expand_marker_specs_for_entity(
+                    marker_specs, efacts, ent.entity_id
+                )
+                for ms in eff_specs:
+                    m_tier, _, _ = derive_marker_spec_visibility(ms, efacts)
+                    if m_tier != VisibilityTier.PUBLIC_FULL.value:
+                        return default_mask
+                san_m = sanitize_policy_entity_for_caller(
+                    ent, docs_map, _CROSS_ORG_BASELINE_PRED, related_facts=efacts
+                )
+                if san_m is None or san_m.canonical_name != ent.canonical_name:
+                    return san_m.canonical_name if san_m is not None else default_mask
+            elif any(
+                m_tr is None or m_tr[0] != VisibilityTier.PUBLIC_FULL.value
+                for _, m_tr, _ in marker_specs
+            ):
+                return default_mask
+        elif facts_by_ent is not None and ent.entity_id in facts_by_ent:
+            san_u = sanitize_policy_entity_for_caller(
+                ent,
+                docs_map,
+                _CROSS_ORG_BASELINE_PRED,
+                related_facts=facts_by_ent[ent.entity_id],
+            )
+            if san_u is None or san_u.canonical_name != ent.canonical_name:
+                return san_u.canonical_name if san_u is not None else default_mask
         return raw_name
 
     safe_s = _mask_policy_ep(ent_map.get(subj_id), subj_name)
@@ -300,6 +333,25 @@ class DualVectorConsumer:
             if pol_doc_ids
             else {}
         )
+        unidx_ep_ids = [
+            e.entity_id
+            for e in fact_ent_map.values()
+            if has_unindexed_policy_lineage(
+                e.entity_type, e.normalized_aliases, fact_docs_map
+            )
+        ]
+        fact_ep_facts_by_ent: dict[str, list[FactRecord]] = {
+            eid: [] for eid in unidx_ep_ids
+        }
+        if unidx_ep_ids:
+            unidx_set = set(unidx_ep_ids)
+            for pf in await self._relational.list_facts_for_entities_ro(
+                unidx_ep_ids, use_primary=True
+            ):
+                if pf.subj_entity_id in unidx_set:
+                    fact_ep_facts_by_ent[pf.subj_entity_id].append(pf)
+                if pf.obj_entity_id in unidx_set and pf.obj_entity_id != pf.subj_entity_id:
+                    fact_ep_facts_by_ent[pf.obj_entity_id].append(pf)
 
         # Stage 1: Pre-compute micro-batched embeddings for standard upserts while preserving exact event indices
         batch_embed_specs: list[tuple[int, str]] = []  # (flat_idx, semantic_text)
@@ -348,6 +400,7 @@ class DualVectorConsumer:
                     ),
                     ent_map=fact_ent_map,
                     docs_map=fact_docs_map,
+                    facts_by_ent=fact_ep_facts_by_ent,
                 )
                 sem = format_fact_semantic_text(
                     p["rel_type"],
