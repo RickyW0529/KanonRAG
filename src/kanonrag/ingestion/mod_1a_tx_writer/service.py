@@ -1538,20 +1538,6 @@ class Mod1ATransactionService:
                     raw_eid = e_in.get("entity_id")
                     eid = raw_eid
 
-                    if raw_eid and raw_eid not in new_entities_by_id:
-                        raw_pre_ent = await tx.get_entity(raw_eid)
-                        if raw_pre_ent is not None:
-                            await _assert_entity_batch_ownership(
-                                raw_pre_ent, e_in, in_aliases
-                            )
-                        res_raw_eid = await resolve_tx_merge_chain(tx, raw_eid)
-                        if res_raw_eid != raw_eid and res_raw_eid not in new_entities_by_id:
-                            res_raw_ent = await tx.get_entity(res_raw_eid)
-                            if res_raw_ent is not None:
-                                await _assert_entity_batch_ownership(
-                                    res_raw_ent, e_in, in_aliases
-                                )
-
                     try:
                         if cert_plain:
                             if etype in ("PolicyDoc", "Clause"):
@@ -1569,25 +1555,88 @@ class Mod1ATransactionService:
                                 self._settings.kms_cert_key_version,
                             )
                             cert_masked = mask_cert_no(cert_plain)
-                            found = await tx.find_entity_by_cert_hmac(etype, cert_hmac)
-                            if found:
-                                eid = await resolve_tx_merge_chain(tx, found.entity_id)
-                            elif eid:
-                                eid = await resolve_tx_merge_chain(tx, eid)
-                            else:
-                                eid = make_entity_id(etype, cert_no_hmac=cert_hmac)
-                            batch_cert_to_eid[(etype, cert_hmac)] = eid
-                        else:
-                            if eid:
-                                eid = await resolve_tx_merge_chain(tx, eid)
-                            else:
-                                eid = make_entity_id(etype)
                     except ValueError as exc:
                         raise KanonError(
                             code=ErrorCode.INVALID_ARGUMENT,
                             message=str(exc),
                             trace_id=ctx.trace_id,
                         ) from exc
+
+                    if raw_eid:
+                        raw_pre_ent = prepared_by_id.get(raw_eid) or await tx.get_entity(raw_eid)
+                        if raw_pre_ent is not None:
+                            if raw_pre_ent.entity_type != etype:
+                                raise KanonError(
+                                    code=ErrorCode.INVALID_ARGUMENT,
+                                    message=(
+                                        f"Entity {raw_pre_ent.entity_id!r} has entity_type={raw_pre_ent.entity_type!r}; "
+                                        f"cannot submit as {etype!r}"
+                                    ),
+                                    trace_id=ctx.trace_id,
+                                )
+                            if (
+                                cert_hmac is not None
+                                and raw_pre_ent.cert_no_hmac is not None
+                                and raw_pre_ent.cert_no_hmac != cert_hmac
+                            ):
+                                raise KanonError(
+                                    code=ErrorCode.INVALID_ARGUMENT,
+                                    message=(
+                                        f"Entity {raw_pre_ent.entity_id!r} is already certified with an immutable cert_no"
+                                    ),
+                                    trace_id=ctx.trace_id,
+                                )
+                            if raw_eid not in new_entities_by_id:
+                                await _assert_entity_batch_ownership(
+                                    raw_pre_ent, e_in, in_aliases, cert_hmac
+                                )
+                        res_raw_eid = await resolve_tx_merge_chain(tx, raw_eid)
+                        if res_raw_eid != raw_eid:
+                            res_raw_ent = prepared_by_id.get(res_raw_eid) or await tx.get_entity(
+                                res_raw_eid
+                            )
+                            if res_raw_ent is not None:
+                                if res_raw_ent.entity_type != etype:
+                                    raise KanonError(
+                                        code=ErrorCode.INVALID_ARGUMENT,
+                                        message=(
+                                            f"Entity {res_raw_ent.entity_id!r} has entity_type={res_raw_ent.entity_type!r}; "
+                                            f"cannot submit as {etype!r}"
+                                        ),
+                                        trace_id=ctx.trace_id,
+                                    )
+                                if (
+                                    cert_hmac is not None
+                                    and res_raw_ent.cert_no_hmac is not None
+                                    and res_raw_ent.cert_no_hmac != cert_hmac
+                                ):
+                                    raise KanonError(
+                                        code=ErrorCode.INVALID_ARGUMENT,
+                                        message=(
+                                            f"Entity {res_raw_ent.entity_id!r} is already certified with an immutable cert_no"
+                                        ),
+                                        trace_id=ctx.trace_id,
+                                    )
+                                if res_raw_eid not in new_entities_by_id:
+                                    await _assert_entity_batch_ownership(
+                                        res_raw_ent, e_in, in_aliases, cert_hmac
+                                    )
+
+                    if cert_hmac:
+                        found = await tx.find_entity_by_cert_hmac(etype, cert_hmac)
+                        if found:
+                            eid = await resolve_tx_merge_chain(tx, found.entity_id)
+                        elif (etype, cert_hmac) in batch_cert_to_eid:
+                            eid = batch_cert_to_eid[(etype, cert_hmac)]
+                        elif eid:
+                            eid = await resolve_tx_merge_chain(tx, eid)
+                        else:
+                            eid = make_entity_id(etype, cert_no_hmac=cert_hmac)
+                    else:
+                        if eid:
+                            eid = await resolve_tx_merge_chain(tx, eid)
+                        else:
+                            eid = make_entity_id(etype)
 
                     existing_ent = prepared_by_id.get(eid) or await tx.get_entity(eid)
                     if existing_ent is not None:
@@ -1600,25 +1649,33 @@ class Mod1ATransactionService:
                                 ),
                                 trace_id=ctx.trace_id,
                             )
+                        if (
+                            cert_hmac is not None
+                            and existing_ent.cert_no_hmac is not None
+                            and existing_ent.cert_no_hmac != cert_hmac
+                        ):
+                            raise KanonError(
+                                code=ErrorCode.INVALID_ARGUMENT,
+                                message=(
+                                    f"Entity {existing_ent.entity_id!r} is already certified with an immutable cert_no"
+                                ),
+                                trace_id=ctx.trace_id,
+                            )
                         if eid not in new_entities_by_id:
                             await _assert_entity_batch_ownership(
                                 existing_ent, e_in, in_aliases, cert_hmac
                             )
+                    if cert_hmac:
+                        batch_cert_to_eid[(etype, cert_hmac)] = eid
                     eff_cert_hmac = cert_hmac or (
                         existing_ent.cert_no_hmac if existing_ent else None
                     )
                     if etype in (EntityType.COMPANY.value, EntityType.PERSON.value):
-                        has_verified_cert = bool(cert_hmac) or (
-                            existing_ent is not None
-                            and existing_ent.entity_status == EntityStatus.VERIFIED.value
-                            and bool(existing_ent.cert_no_hmac)
+                        resolved_status = (
+                            EntityStatus.VERIFIED.value
+                            if bool(eff_cert_hmac)
+                            else EntityStatus.PROVISIONAL.value
                         )
-                        if not has_verified_cert:
-                            resolved_status = EntityStatus.PROVISIONAL.value
-                        else:
-                            resolved_status = (
-                                e_in.get("entity_status") or EntityStatus.VERIFIED.value
-                            )
                     elif (
                         eff_cert_hmac is None
                         and (not raw_eid or eid.startswith("ent_prov_"))
@@ -1642,7 +1699,17 @@ class Mod1ATransactionService:
                     raw_merged_aliases = (
                         (existing_ent.normalized_aliases if existing_ent else []) + in_aliases
                     )
-                    if etype in ("PolicyDoc", "Clause"):
+                    if (
+                        etype in (EntityType.COMPANY.value, EntityType.PERSON.value)
+                        and eff_cert_hmac
+                        and resolved_status == EntityStatus.VERIFIED.value
+                    ):
+                        raw_merged_aliases = [
+                            al
+                            for al in raw_merged_aliases
+                            if not has_internal_alias_prefix(al)
+                        ]
+                    elif etype in ("PolicyDoc", "Clause"):
                         raw_merged_aliases = normalize_policy_doc_id_aliases(raw_merged_aliases)
                     merged_aliases = sorted(set(raw_merged_aliases))
                     new_risk = e_in.get("risk_status", "正常")
@@ -1965,40 +2032,54 @@ class Mod1ATransactionService:
                 for eid in sorted(prepared_by_id):
                     prep = prepared_by_id[eid]
                     le = locked_entities[eid]
+                    if (
+                        le.cert_no_hmac is not None
+                        and prep.cert_no_hmac is not None
+                        and prep.cert_no_hmac != le.cert_no_hmac
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.INVALID_ARGUMENT,
+                            message=(
+                                f"Entity {le.entity_id!r} is already certified with an immutable cert_no"
+                            ),
+                            trace_id=ctx.trace_id,
+                        )
                     le.canonical_name = prep.canonical_name
-                    merged_le_al = sorted(
-                        set(le.normalized_aliases) | set(prep.normalized_aliases)
-                    )
-                    if le.entity_type in ("Company", "Person"):
-                        merged_le_al = [
-                            al
-                            for al in merged_le_al
-                            if not has_internal_alias_prefix(al) or al.startswith("OWNER_ORG:")
-                        ]
-                    elif le.entity_type in ("PolicyDoc", "Clause"):
-                        merged_le_al = sorted(normalize_policy_doc_id_aliases(merged_le_al))
-                    le.normalized_aliases = merged_le_al
                     le.cert_no_hmac = prep.cert_no_hmac or le.cert_no_hmac
                     le.cert_no_cipher = prep.cert_no_cipher or le.cert_no_cipher
                     le.cert_no_masked = prep.cert_no_masked or le.cert_no_masked
                     le.risk_status = prep.risk_status
                     if le.entity_type in (EntityType.COMPANY.value, EntityType.PERSON.value):
-                        locked_has_cert = bool(prep.cert_no_hmac) or (
-                            le.entity_status == EntityStatus.VERIFIED.value
-                            and bool(le.cert_no_hmac)
+                        le.entity_status = (
+                            EntityStatus.VERIFIED.value
+                            if bool(le.cert_no_hmac)
+                            else EntityStatus.PROVISIONAL.value
                         )
-                        if not locked_has_cert:
-                            le.entity_status = EntityStatus.PROVISIONAL.value
-                        elif (
-                            le.entity_status == EntityStatus.VERIFIED.value
-                            and bool(le.cert_no_hmac)
-                            and prep.cert_no_hmac is None
-                        ):
-                            le.entity_status = EntityStatus.VERIFIED.value
-                        else:
-                            le.entity_status = prep.entity_status
                     else:
                         le.entity_status = prep.entity_status
+                    merged_le_al = sorted(
+                        set(le.normalized_aliases) | set(prep.normalized_aliases)
+                    )
+                    if le.entity_type in ("Company", "Person"):
+                        if (
+                            le.cert_no_hmac
+                            and le.entity_status == EntityStatus.VERIFIED.value
+                        ):
+                            merged_le_al = [
+                                al
+                                for al in merged_le_al
+                                if not has_internal_alias_prefix(al)
+                            ]
+                        else:
+                            merged_le_al = [
+                                al
+                                for al in merged_le_al
+                                if not has_internal_alias_prefix(al)
+                                or al.startswith("OWNER_ORG:")
+                            ]
+                    elif le.entity_type in ("PolicyDoc", "Clause"):
+                        merged_le_al = sorted(normalize_policy_doc_id_aliases(merged_le_al))
+                    le.normalized_aliases = merged_le_al
                     le.updated_at = tx_now
                     await tx.upsert_entity(le)
 
@@ -2378,16 +2459,21 @@ class Mod1ATransactionService:
                     "PolicyDoc",
                     "Clause",
                 ):
+                    ent_dids_b = extract_policy_doc_ids(ent.normalized_aliases)
                     is_own_doc_ent = (
                         ent.entity_id == doc_ent_id
-                        or batch.doc_id in extract_policy_doc_ids(ent.normalized_aliases)
+                        or batch.doc_id in ent_dids_b
+                    )
+                    req_raw_doc_ownership = is_own_doc_ent or (
+                        existing_e.entity_status != EntityStatus.MERGED.value
+                        and any(did.startswith(("ext_", "prov_")) for did in ent_dids_b)
                     )
                     allowed_be = await _is_policy_entity_allowed_for_doc(
                         tx,
                         existing_e,
                         doc,
                         caller_org=doc.org_code,
-                        for_doc_ownership=is_own_doc_ent,
+                        for_doc_ownership=req_raw_doc_ownership,
                     ) and (
                         res_be is None
                         or await _is_policy_entity_allowed_for_doc(

@@ -1923,6 +1923,41 @@ class PostgresRelationalStore:
             )
         return [_row_to_doc(r) for r in rows]
 
+    async def find_latest_merge_for_source_ro(
+        self, source_entity_id: str, *, use_primary: bool = False
+    ) -> MergeLineageRecord | None:
+        sql = """
+            SELECT m.* FROM kb_entity_merge_lineage m
+            WHERE m.action_type = 'MERGE' AND m.source_entity_id = $1
+              AND NOT EXISTS (
+                  SELECT 1 FROM kb_entity_merge_lineage s
+                  WHERE s.parent_merge_id = m.lineage_id AND s.action_type = 'SPLIT'
+              )
+            ORDER BY m.lineage_id DESC LIMIT 1
+        """
+        async with self._read_pool(use_primary).acquire() as conn:
+            if hasattr(conn, "fetchrow"):
+                r = await conn.fetchrow(sql, source_entity_id)
+            else:
+                rows = await conn.fetch(sql, source_entity_id)
+                r = rows[0] if rows else None
+        if not r:
+            return None
+        raw_pm = r.get("parent_merge_id")
+        return MergeLineageRecord(
+            lineage_id=int(r["lineage_id"]),
+            action_type=r["action_type"],
+            source_entity_id=r["source_entity_id"],
+            target_entity_id=r["target_entity_id"],
+            affected_fact_ids=list(r["affected_fact_ids"] or []),
+            prev_entity_status=r["prev_entity_status"],
+            parent_merge_id=int(raw_pm) if raw_pm is not None else None,
+            operator_id=r["operator_id"],
+            reason=r["reason"],
+            commit_lsn=str(r["commit_lsn"]),
+            created_at=r["created_at"],
+        )
+
     async def list_facts_for_entities_ro(
         self, entity_ids: list[str], *, use_primary: bool = False
     ) -> list[FactRecord]:

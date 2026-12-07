@@ -22,7 +22,8 @@ INTERNAL_ENTITY_ALIAS_PREFIXES: tuple[str, ...] = (
 )
 
 _SAFE_S3_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
-_SUB_ORG_REST_RE = re.compile(r"^[A-Z][A-Z0-9]*_")
+_PURE_DIGITS_RE = re.compile(r"^[0-9]+$")
+_UPPER_ALNUM_RE = re.compile(r"^[A-Z][A-Z0-9]*$")
 
 
 def has_internal_alias_prefix(
@@ -36,13 +37,21 @@ def has_internal_alias_prefix(
 
 
 def is_own_ext_or_prov_doc_id(doc_id: str, org_code: str | None) -> bool:
-    """Return True iff `ext_...` / `prov_...` `doc_id` belongs to `org_code` and not to an uppercase `<ORG>_<SUB>_...` sub-org."""
+    """Return True iff `ext_...` / `prov_...` `doc_id` belongs to `org_code` and not to a numeric or uppercase sub-org."""
     if not org_code or not isinstance(doc_id, str):
         return False
     for pfx in (f"ext_{org_code}_", f"prov_{org_code}_"):
         if doc_id.startswith(pfx):
             rest = doc_id[len(pfx) :]
-            return bool(rest) and not bool(_SUB_ORG_REST_RE.match(rest))
+            if not rest:
+                return False
+            if "_" in rest:
+                seg1, after = rest.split("_", 1)
+                if _PURE_DIGITS_RE.fullmatch(seg1):
+                    return False
+                if _UPPER_ALNUM_RE.fullmatch(seg1) and not _PURE_DIGITS_RE.fullmatch(after):
+                    return False
+            return True
     return False
 
 

@@ -1041,6 +1041,25 @@ class InMemoryRelationalStore:
             message=f"Entity merge chain exceeded {max_hops} hops",
         )
 
+    async def find_latest_merge_for_source_ro(
+        self, source_entity_id: str, *, use_primary: bool = False
+    ) -> MergeLineageRecord | None:
+        _ = use_primary
+        split_parents = {
+            r.parent_merge_id for r in self.lineages.values() if r.action_type == "SPLIT"
+        }
+        cands = [
+            r
+            for r in self.lineages.values()
+            if r.action_type == "MERGE"
+            and r.source_entity_id == source_entity_id
+            and r.lineage_id not in split_parents
+        ]
+        if not cands:
+            return None
+        cands.sort(key=lambda r: r.lineage_id, reverse=True)
+        return copy.deepcopy(cands[0])
+
     async def list_facts_for_entities_ro(
         self, entity_ids: list[str], *, use_primary: bool = False
     ) -> list[FactRecord]:

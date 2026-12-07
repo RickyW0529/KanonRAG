@@ -250,6 +250,9 @@ class RelationalStorePort(Protocol):
     async def resolve_entity_chain(
         self, entity_id: str, max_hops: int = 8, *, use_primary: bool = False
     ) -> tuple[EntityRecord | None, str | None]: ...
+    async def find_latest_merge_for_source_ro(
+        self, source_entity_id: str, *, use_primary: bool = False
+    ) -> MergeLineageRecord | None: ...
     async def list_facts_for_entities_ro(
         self, entity_ids: list[str], *, use_primary: bool = False
     ) -> list[FactRecord]: ...
