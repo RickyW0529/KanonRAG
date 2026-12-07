@@ -17,6 +17,7 @@ INTERNAL_ENTITY_ALIAS_PREFIXES: tuple[str, ...] = (
     "CLAUSE:",
     "CHUNK_ID:",
     "UNINDEXED_POL:",
+    "OWNER_ORG:",
 )
 
 _SAFE_S3_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
@@ -184,6 +185,25 @@ def make_unindexed_policy_marker(
         fids_s = ",".join(fids)
         return f"UNINDEXED_POL:{entity_id}|{tier}|{orgs_s}|{roles_s}|{fids_s}"
     return f"UNINDEXED_POL:{entity_id}|{tier}|{orgs_s}|{roles_s}"
+
+
+def make_entity_owner_org_marker(org_code: str) -> str:
+    """Build exact-delimiter internal creator/owner org alias (`OWNER_ORG:<org_code>`)."""
+    return f"OWNER_ORG:{org_code.strip()}"
+
+
+def extract_entity_owner_orgs(aliases: Iterable[str]) -> list[str]:
+    """Extract exact owner `org_code` tokens from `OWNER_ORG:<org_code>` internal aliases."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for al in aliases:
+        if not isinstance(al, str) or not al.startswith("OWNER_ORG:"):
+            continue
+        org = al.split(":", 1)[1].strip()
+        if org and org not in seen:
+            seen.add(org)
+            out.append(org)
+    return out
 
 
 def extract_marker_fact_ids(aliases: Iterable[str]) -> list[str]:

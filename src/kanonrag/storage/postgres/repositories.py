@@ -10,6 +10,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -963,11 +964,25 @@ class PostgresTxSession:
         )
 
     async def emit_cdc_event(self, envelope: CdcEventEnvelope) -> None:
-        text = json.dumps(envelope.to_dict(), ensure_ascii=False)
         if self._cdc_mode == "outbox":
             if not self._lsn_anchored:
                 await self.prepare_lsn_anchor()
             scn = self._cached_scn or decode_lsn_hex(envelope.lsn_hex).ver_lsn_int
+            if self._cached_scn is not None and envelope.ver_lsn != self._cached_lsn:
+                re_hex = encode_lsn_hex(self._cached_tli, self._cached_lsn, envelope.ver_seq)
+                re_id = (
+                    f"evt_{re_hex}"
+                    if envelope.event_id.startswith("evt_")
+                    else envelope.event_id
+                )
+                envelope = replace(
+                    envelope,
+                    event_id=re_id,
+                    ver_tli=self._cached_tli,
+                    ver_lsn=self._cached_lsn,
+                    lsn_hex=re_hex,
+                )
+            text = json.dumps(envelope.to_dict(), ensure_ascii=False)
             await self._conn.execute(
                 """
                 INSERT INTO kb_outbox_events (
@@ -981,6 +996,7 @@ class PostgresTxSession:
                 text,
             )
         else:
+            text = json.dumps(envelope.to_dict(), ensure_ascii=False)
             await self._conn.execute(
                 "SELECT pg_logical_emit_message(true, 'kb_cdc'::text, $1::text)", text
             )
@@ -1152,7 +1168,13 @@ class PostgresRelationalStore:
                                 )
                             else:
                                 rep_lsns.append(ZERO_LSN_HEX)
-                self._last_replica_lsn_hex = min(rep_lsns) if rep_lsns else ZERO_LSN_HEX
+                cand_min_rep = (
+                    min(rep_lsns, key=lambda h: decode_lsn_hex(h))
+                    if rep_lsns
+                    else ZERO_LSN_HEX
+                )
+                if compare_lsn_hex(cand_min_rep, self._last_replica_lsn_hex) > 0:
+                    self._last_replica_lsn_hex = cand_min_rep
         except Exception as exc:
             logging.getLogger(__name__).debug("Watermark LSN probe skipped: %s", exc)
 

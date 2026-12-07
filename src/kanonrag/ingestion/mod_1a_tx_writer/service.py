@@ -16,6 +16,7 @@ from kanonrag.core.codecs.ids import (
     extract_marker_fact_ids,
     extract_policy_doc_ids,
     make_entity_id,
+    make_entity_owner_org_marker,
     make_fact_id,
     normalize_policy_doc_id_aliases,
     uuid7_hex,
@@ -1514,12 +1515,13 @@ class Mod1ATransactionService:
 
                     in_aliases = list(e_in.get("normalized_aliases") or [])
                     if any(
-                        isinstance(al, str) and al.strip().upper().startswith("UNINDEXED_POL:")
+                        isinstance(al, str)
+                        and al.strip().upper().startswith(("UNINDEXED_POL:", "OWNER_ORG:"))
                         for al in in_aliases
                     ):
                         raise KanonError(
                             code=ErrorCode.INVALID_ARGUMENT,
-                            message="Reserved internal alias prefix 'UNINDEXED_POL:' is forbidden in facts:batch",
+                            message="Reserved internal alias prefixes ('UNINDEXED_POL:', 'OWNER_ORG:') are forbidden in facts:batch",
                             trace_id=ctx.trace_id,
                         )
                     raw_merged_aliases = (
@@ -1791,25 +1793,28 @@ class Mod1ATransactionService:
                         )
                     )
 
-                fact_ref_eids = {cf.subj_entity_id for cf in cand_facts} | {
-                    cf.obj_entity_id for cf in cand_facts
-                }
+                get_doc_stub_fn = getattr(tx, "get_document_ro", tx.get_document)
+                owner_tag = make_entity_owner_org_marker(ctx.org_code)
                 for new_eid, new_ent in new_entities_by_id.items():
-                    if (
-                        new_ent.entity_type in ("PolicyDoc", "Clause")
-                        and new_eid not in fact_ref_eids
-                        and not extract_policy_doc_ids(new_ent.normalized_aliases)
+                    need_owner_tag = False
+                    if new_ent.entity_type in ("PolicyDoc", "Clause"):
+                        new_dids = extract_policy_doc_ids(new_ent.normalized_aliases)
+                        if not new_dids or any(
+                            [(await get_doc_stub_fn(did)) is None for did in new_dids]
+                        ):
+                            need_owner_tag = True
+                    elif new_ent.entity_type in ("Company", "Person") and (
+                        new_ent.entity_status == EntityStatus.PROVISIONAL.value
+                        or not new_ent.cert_no_hmac
                     ):
-                        prov_stub_al = f"DOC_ID:prov_{ctx.org_code}_{new_eid}"
-                        new_ent.normalized_aliases = sorted(
-                            normalize_policy_doc_id_aliases(
-                                [*new_ent.normalized_aliases, prov_stub_al]
-                            )
-                        )
+                        need_owner_tag = True
+                    if need_owner_tag and owner_tag not in new_ent.normalized_aliases:
+                        updated_al = sorted({*new_ent.normalized_aliases, owner_tag})
+                        if new_ent.entity_type in ("PolicyDoc", "Clause"):
+                            updated_al = sorted(normalize_policy_doc_id_aliases(updated_al))
+                        new_ent.normalized_aliases = updated_al
                         if new_eid in prepared_by_id:
-                            prepared_by_id[new_eid].normalized_aliases = list(
-                                new_ent.normalized_aliases
-                            )
+                            prepared_by_id[new_eid].normalized_aliases = list(updated_al)
 
                 # If any existing entity changed `canonical_name`, include endpoints of its other active DB facts
                 # in `involved_eids` so we can refresh their Table 8 semantic embeddings safely (#20).
@@ -2380,9 +2385,12 @@ class Mod1ATransactionService:
                             entity_type=iso_p_type,
                             canonical_name=ent.canonical_name,
                             normalized_aliases=[
-                                a
-                                for a in ent.normalized_aliases
-                                if not a.startswith("UNINDEXED_POL:")
+                                *[
+                                    a
+                                    for a in ent.normalized_aliases
+                                    if not a.startswith(("UNINDEXED_POL:", "OWNER_ORG:"))
+                                ],
+                                make_entity_owner_org_marker(doc.org_code),
                             ],
                             cert_no_hmac=None,
                             cert_no_cipher=None,
@@ -2462,12 +2470,16 @@ class Mod1ATransactionService:
                                 iso_aliases = [
                                     f"DOC_ID:{iso_key}",
                                     f"CLAUSE:{iso_key}:{safe_iso_name}",
+                                    make_entity_owner_org_marker(doc.org_code),
                                 ]
                             else:
                                 iso_eid = make_entity_id(
                                     EntityType.POLICY_DOC.value, doc_id=iso_key
                                 )
-                                iso_aliases = [f"DOC_ID:{iso_key}"]
+                                iso_aliases = [
+                                    f"DOC_ID:{iso_key}",
+                                    make_entity_owner_org_marker(doc.org_code),
+                                ]
                             iso_ent = EntityRecord(
                                 entity_id=iso_eid,
                                 entity_type=iso_etype,
@@ -2525,7 +2537,9 @@ class Mod1ATransactionService:
                                     entity_id=iso_p_eid,
                                     entity_type=iso_p_type,
                                     canonical_name=safe_p_name,
-                                    normalized_aliases=[],
+                                    normalized_aliases=[
+                                        make_entity_owner_org_marker(doc.org_code)
+                                    ],
                                     cert_no_hmac=None,
                                     cert_no_cipher=None,
                                     cert_no_masked=None,

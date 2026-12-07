@@ -7,6 +7,7 @@ from typing import Any
 
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_entity_owner_orgs,
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     parse_unindexed_policy_marker_specs,
@@ -134,8 +135,9 @@ def sanitize_policy_entity_for_caller(
                     if not f.is_masked and f.fact_id in fid_set
                 ]
                 if not m_unmasked:
+                    doc_fb_roles = [r for d in docs for r in d.acl_roles if r]
                     fb_tier, fb_orgs, fb_roles = derive_marker_spec_visibility(
-                        ms, related_facts
+                        ms, related_facts, fallback_roles=doc_fb_roles
                     )
                     if not predicate.allow_graph_or_fact(fb_tier, fb_orgs, fb_roles):
                         return None
@@ -200,8 +202,9 @@ def sanitize_policy_entity_for_caller(
         if not unmasked_facts:
             if not docs or not related_facts:
                 return None
+            doc_fb_roles = [r for d in docs for r in d.acl_roles if r]
             fb_tier, fb_orgs, fb_roles = derive_strictest_policy_fact_visibility(
-                related_facts, None
+                related_facts, None, fallback_roles=doc_fb_roles
             )
             if not predicate.allow_graph_or_fact(fb_tier, fb_orgs, fb_roles):
                 return None
@@ -251,10 +254,20 @@ def sanitize_policy_entity_for_caller(
                 f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
                 for f in visible_facts
             ):
-                for tok in (ent.entity_id, *doc_ids):
-                    if tok.startswith(("ext_", "prov_")):
-                        id_parts = tok.split("_", 2)
-                        if len(id_parts) >= 3 and id_parts[1] != predicate.caller_org:
+                stub_owners = extract_entity_owner_orgs(ent.normalized_aliases)
+                if stub_owners and predicate.caller_org not in stub_owners:
+                    facts_full_access = False
+                elif not stub_owners:
+                    for tok in (ent.entity_id, *doc_ids):
+                        if tok.startswith(("ext_", "prov_")) and (
+                            not predicate.caller_org
+                            or not tok.startswith(
+                                (
+                                    f"ext_{predicate.caller_org}_",
+                                    f"prov_{predicate.caller_org}_",
+                                )
+                            )
+                        ):
                             facts_full_access = False
                             break
 

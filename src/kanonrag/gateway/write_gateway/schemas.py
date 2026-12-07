@@ -159,9 +159,11 @@ class BatchEntityInput(BaseModel):
     @classmethod
     def _forbid_internal_merge_markers(cls, v: list[str]) -> list[str]:
         for al in v:
-            if isinstance(al, str) and al.strip().upper().startswith("UNINDEXED_POL:"):
+            if isinstance(al, str) and al.strip().upper().startswith(
+                ("UNINDEXED_POL:", "OWNER_ORG:")
+            ):
                 raise ValueError(
-                    "Reserved internal alias prefix 'UNINDEXED_POL:' is forbidden in external input"
+                    "Reserved internal alias prefixes ('UNINDEXED_POL:', 'OWNER_ORG:') are forbidden in external input"
                 )
         return v
 

@@ -13,6 +13,7 @@ from typing import Any
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     compute_bucket_id,
+    extract_entity_owner_orgs,
     extract_marker_fact_ids,
     extract_policy_doc_ids,
     extract_unindexed_policy_markers,
@@ -240,6 +241,8 @@ def _extract_fact_fallback_orgs(f: FactRecord) -> set[str]:
 def derive_marker_spec_visibility(
     marker_spec: tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None],
     related_facts: list[FactRecord],
+    *,
+    fallback_roles: Iterable[str] | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Resolve current `(tier, orgs, roles)` for a single `UNINDEXED_POL:` lineage marker."""
     _, m_tr, m_fids = marker_spec
@@ -277,6 +280,7 @@ def derive_marker_spec_visibility(
         if fb_orgs and not fb_roles:
             fb_roles = sorted(
                 {r for f in related_facts for r in (*f.effective_acl_roles, *f.base_acl_roles) if r}
+                | {r for r in (fallback_roles or ()) if r}
                 | set(DEFAULT_STRICT_FALLBACK_ROLES)
             )
         dyn_empty = (VisibilityTier.STRICT_ISOLATED.value, fb_orgs, fb_roles)
@@ -290,7 +294,9 @@ def derive_marker_spec_visibility(
         return dyn_empty
     if m_tr is not None:
         return m_tr[0], list(m_tr[1]), list(m_tr[2])
-    return derive_strictest_policy_fact_visibility(related_facts, marker_specs=None)
+    return derive_strictest_policy_fact_visibility(
+        related_facts, marker_specs=None, fallback_roles=fallback_roles
+    )
 
 
 def is_marker_spec_allowed_for_org(
@@ -387,8 +393,10 @@ def derive_strictest_policy_fact_visibility(
     | None = None,
     *,
     owner_entity_id: str | None = None,
+    fallback_roles: Iterable[str] | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Intersect ACL visibility across merged/mixed unindexed policy facts and lineage markers."""
+    extra_roles = {r for r in (fallback_roles or ()) if r}
     triplets: list[tuple[str, list[str], list[str]]] = []
     if marker_specs:
         eff_specs = expand_marker_specs_for_entity(
@@ -412,7 +420,7 @@ def derive_strictest_policy_fact_visibility(
                         }
                     )
                     if fb_orgs and not fb_roles:
-                        fb_roles = sorted(DEFAULT_STRICT_FALLBACK_ROLES)
+                        fb_roles = sorted(extra_roles | set(DEFAULT_STRICT_FALLBACK_ROLES))
                     triplets.append((VisibilityTier.STRICT_ISOLATED.value, fb_orgs, fb_roles))
                 else:
                     for f in pool:
@@ -424,7 +432,11 @@ def derive_strictest_policy_fact_visibility(
                             )
                         )
             else:
-                triplets.append(derive_marker_spec_visibility(ms, related_facts))
+                triplets.append(
+                    derive_marker_spec_visibility(
+                        ms, related_facts, fallback_roles=extra_roles
+                    )
+                )
     else:
         unmasked = [f for f in related_facts if not f.is_masked]
         pool = [f for f in unmasked if f.valid_to is None] or unmasked
@@ -439,7 +451,7 @@ def derive_strictest_policy_fact_visibility(
                 }
             )
             if fb_orgs and not fb_roles:
-                fb_roles = sorted(DEFAULT_STRICT_FALLBACK_ROLES)
+                fb_roles = sorted(extra_roles | set(DEFAULT_STRICT_FALLBACK_ROLES))
             triplets.append((VisibilityTier.STRICT_ISOLATED.value, fb_orgs, fb_roles))
         for f in pool:
             triplets.append(
@@ -537,52 +549,66 @@ async def populate_missing_marker_facts_for_entities_ro(
                 have.add(fid)
 
 
-async def does_org_own_fact_in_tx(
+async def collect_fact_owner_orgs_in_tx(
     tx: RelationalTxPort,
     f: FactRecord,
-    caller_org: str | None,
-) -> bool:
-    """Return True if `caller_org` is an explicit owner, base owner, backing chunk/doc owner, or sole submitter of `f`."""
-    if not caller_org:
-        return False
-    live_owners = {o for o in f.owner_org_codes if o}
-    if live_owners:
-        return caller_org in live_owners
-    explicit_orgs: set[str] = {o for o in f.base_owner_org_codes if o}
+) -> set[str]:
+    """Collect all orgs owning `f` across live/base ACLs, backing chunks/docs, evidence slots, or chunkless submitter metadata."""
+    owners: set[str] = {
+        o for o in (*f.owner_org_codes, *f.base_owner_org_codes) if o
+    }
     get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
     if f.source_chunk_ids:
         cmap = await tx.get_chunks_by_ids(f.source_chunk_ids)
         for chk in cmap.values():
             if chk.org_code:
-                explicit_orgs.add(chk.org_code)
+                owners.add(chk.org_code)
             cdoc = await get_doc_fn(chk.doc_id)
             if cdoc is not None and cdoc.org_code:
-                explicit_orgs.add(cdoc.org_code)
+                owners.add(cdoc.org_code)
     for dk in ("subj_doc_id", "obj_doc_id"):
         dv = (f.rel_props or {}).get(dk)
         if isinstance(dv, str) and dv:
             pdoc = await get_doc_fn(dv)
             if pdoc is not None and pdoc.org_code:
-                explicit_orgs.add(pdoc.org_code)
+                owners.add(pdoc.org_code)
     if f.chunk_evidence_map:
         for sk, sv in f.chunk_evidence_map.items():
             if (
                 not sk.startswith("__") or sk.startswith("__acl__:") or sk == "__structured__"
             ) and isinstance(sv, dict):
-                explicit_orgs.update(
+                owners.update(
                     o for o in (sv.get("owner_org_codes") or []) if isinstance(o, str) and o
                 )
-    if caller_org in explicit_orgs:
-        return True
-    if explicit_orgs:
-        return False
-    if f.chunk_evidence_map:
+    if not owners and f.chunk_evidence_map:
         sub = f.chunk_evidence_map.get("__submitter_orgs__")
         if isinstance(sub, dict):
-            sub_orgs = {o for o in (sub.get("orgs") or []) if isinstance(o, str) and o}
-            if caller_org in sub_orgs:
-                return True
-    return False
+            owners.update(
+                o for o in (sub.get("orgs") or []) if isinstance(o, str) and o
+            )
+    return owners
+
+
+async def does_org_own_fact_in_tx(
+    tx: RelationalTxPort,
+    f: FactRecord,
+    caller_org: str | None,
+) -> bool:
+    """Return True if `caller_org` is an explicit owner, base owner, backing chunk/doc owner, or submitter of `f`."""
+    if not caller_org:
+        return False
+    return caller_org in await collect_fact_owner_orgs_in_tx(tx, f)
+
+
+async def does_org_solely_own_fact_in_tx(
+    tx: RelationalTxPort,
+    f: FactRecord,
+    caller_org: str | None,
+) -> bool:
+    """Return True iff `f` is owned exclusively by `caller_org` (blocks multi-org co-evidenced mask DoS & cross-org unmask)."""
+    if not caller_org:
+        return False
+    return await collect_fact_owner_orgs_in_tx(tx, f) == {caller_org}
 
 
 async def does_org_own_fact_ro(
@@ -595,16 +621,17 @@ async def does_org_own_fact_ro(
     """Read-only `RelationalStorePort` counterpart to `does_org_own_fact_in_tx`."""
     if not caller_org:
         return False
-    live_owners = {o for o in f.owner_org_codes if o}
-    if live_owners:
-        return caller_org in live_owners
-    explicit_orgs: set[str] = {o for o in f.base_owner_org_codes if o}
+    owners: set[str] = {
+        o for o in (*f.owner_org_codes, *f.base_owner_org_codes) if o
+    }
+    if caller_org in owners:
+        return True
     doc_ids_to_load: list[str] = []
     if f.source_chunk_ids:
         cmap = await relational.get_chunks_map(f.source_chunk_ids)
         for chk in cmap.values():
             if chk.org_code:
-                explicit_orgs.add(chk.org_code)
+                owners.add(chk.org_code)
             if chk.doc_id:
                 doc_ids_to_load.append(chk.doc_id)
     for dk in ("subj_doc_id", "obj_doc_id"):
@@ -617,18 +644,18 @@ async def does_org_own_fact_ro(
         )
         for d in dmap.values():
             if d.org_code:
-                explicit_orgs.add(d.org_code)
+                owners.add(d.org_code)
     if f.chunk_evidence_map:
         for sk, sv in f.chunk_evidence_map.items():
             if (
                 not sk.startswith("__") or sk.startswith("__acl__:") or sk == "__structured__"
             ) and isinstance(sv, dict):
-                explicit_orgs.update(
+                owners.update(
                     o for o in (sv.get("owner_org_codes") or []) if isinstance(o, str) and o
                 )
-    if caller_org in explicit_orgs:
+    if caller_org in owners:
         return True
-    if explicit_orgs:
+    if owners:
         return False
     if f.chunk_evidence_map:
         sub = f.chunk_evidence_map.get("__submitter_orgs__")
@@ -665,14 +692,17 @@ async def is_provisional_entity_allowed_for_org_in_tx(
                 f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
                 for f in unmasked
             ):
-                check_pool = unmasked if unmasked else efacts
                 owned = False
-                for f in check_pool:
+                for f in efacts:
                     if await does_org_own_fact_in_tx(tx, f, caller_org):
                         owned = True
                         break
                 if not owned:
                     return False
+        elif ent.entity_status != EntityStatus.MERGED.value:
+            stub_owners = extract_entity_owner_orgs(ent.normalized_aliases)
+            if stub_owners and caller_org not in stub_owners:
+                return False
 
     if ent.entity_status == EntityStatus.MERGED.value:
         next_eid = ent.merged_into_id
@@ -716,9 +746,8 @@ async def is_provisional_entity_allowed_for_org_ro(
                 f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
                 for f in unmasked
             ):
-                check_pool = unmasked if unmasked else efacts
                 owned = False
-                for f in check_pool:
+                for f in efacts:
                     if await does_org_own_fact_ro(
                         relational, f, caller_org, use_primary=use_primary
                     ):
@@ -726,6 +755,10 @@ async def is_provisional_entity_allowed_for_org_ro(
                         break
                 if not owned:
                     return False
+        elif ent.entity_status != EntityStatus.MERGED.value:
+            stub_owners = extract_entity_owner_orgs(ent.normalized_aliases)
+            if stub_owners and caller_org not in stub_owners:
+                return False
 
     if ent.entity_status == EntityStatus.MERGED.value:
         next_eid = ent.merged_into_id
@@ -794,8 +827,12 @@ def compute_policy_entity_visibility_and_mask(
         return doc_vis, doc_masked_title
 
     if is_merged_or_mixed:
+        doc_fb_roles = [r for d in e_docs for r in d.acl_roles if r]
         unidx_vis = derive_strictest_policy_fact_visibility(
-            related_facts, marker_specs or None, owner_entity_id=entity.entity_id
+            related_facts,
+            marker_specs or None,
+            owner_entity_id=entity.entity_id,
+            fallback_roles=doc_fb_roles,
         )
         vis = intersect_visibility_triplets(doc_vis, unidx_vis) if doc_vis is not None else unidx_vis
         if doc_vis is not None and unidx_vis[0] == VisibilityTier.PUBLIC_FULL.value:
@@ -1103,7 +1140,10 @@ def derive_entity_visibility(
         marker_specs = parse_unindexed_policy_marker_specs(entity.normalized_aliases)
         if marker_specs:
             unidx_vis = derive_strictest_policy_fact_visibility(
-                related_facts, marker_specs, owner_entity_id=entity.entity_id
+                related_facts,
+                marker_specs,
+                owner_entity_id=entity.entity_id,
+                fallback_roles=doc_visibility[2] if doc_visibility is not None else None,
             )
             return (
                 intersect_visibility_triplets(doc_visibility, unidx_vis)
@@ -1582,83 +1622,123 @@ async def apply_bitemporal_facts_in_tx(
                                 "effective_visibility_tier": cand.base_visibility_tier,
                                 "owner_org_codes": list(cand.base_owner_org_codes),
                                 "effective_acl_roles": list(cand.base_acl_roles),
+                                **(
+                                    {"submitter_org_code": cand.submitter_org_code}
+                                    if cand.submitter_org_code
+                                    else {}
+                                ),
                             },
                             nli_score=cand.confidence,
                             trigger_reason=ReviewTriggerReason.AUTHORITY_RANK_SUPPRESSED.value,
                         )
                         suppressed_cnt += 1
-                elif existing.is_masked and cand.valid_to is not None:
-                    # Closing an already-masked fact must keep `is_masked=True`, preserve original `invalidated_at`,
-                    # and preserve pre-mask visibility/evidence so `[t0, t_mask)` is not retro-leaked and `[t_mask, t_close)` is not resurrected!
-                    existing.is_masked = True
-                    if existing.invalidated_at is None:
-                        existing.invalidated_at = tx_now
-                    existing.valid_to = cand.valid_to
-                    existing.authority_rank = max(existing.authority_rank, cand.authority_rank)
-                    env = build_fact_cdc_envelope(
-                        tx,
-                        op_counter,
-                        existing,
-                        subj_ent.canonical_name,
-                        obj_ent.canonical_name,
-                        scalar_only_change=False,
-                    )
-                    await tx.upsert_fact(existing)
-                    await tx.emit_cdc_event(env)
-                    _mark_impacted(subj_id, obj_id)
-                    upserted_cnt += 1
                 elif existing.is_masked:
-                    # Open-ended reactivation with `r_new >= r_masked`: start a clean lifecycle at `tx_now`
-                    # without rewriting `[t0, t_mask)` history or carrying over masked pre-mask evidence!
-                    is_struct_re = _has_chunkless_baseline_support(cand)
-                    keep_base_re = is_struct_re or not cand.source_chunk_ids
-                    eff_tier_re, eff_orgs_re, eff_roles_re = aggregate_fact_visibility(
-                        source_channel=cand.source_channel,
-                        base_tier=cand.base_visibility_tier,
-                        base_orgs=cand.base_owner_org_codes,
-                        base_roles=cand.base_acl_roles,
-                        active_chunks=active_chunks,
-                        has_structured_support=is_struct_re,
+                    existing_owners = (
+                        await collect_fact_owner_orgs_in_tx(tx, existing)
+                        if cand.submitter_org_code
+                        else set()
                     )
-                    eff_tier_re, eff_orgs_re, eff_roles_re = await cap_visibility_by_policy_endpoints(
-                        tx, subj_ent, obj_ent, (eff_tier_re, eff_orgs_re, eff_roles_re)
-                    )
-                    existing.rel_props = copy.deepcopy(cand.rel_props)
-                    existing.source_channel = cand.source_channel
-                    existing.has_structured_support = is_struct_re
-                    existing.authority_rank = cand.authority_rank
-                    existing.confidence = cand.confidence
-                    existing.valid_to = None
-                    existing.is_masked = False
-                    existing.ingested_at = tx_now
-                    existing.invalidated_at = None
-                    existing.source_chunk_ids = sorted(set(cand.source_chunk_ids))
-                    existing.chunk_evidence_map = _merge_chunk_evidence_maps(None, cand)
-                    existing.verbatim_quote = cand.verbatim_quote
-                    existing.table_cell_ref = copy.deepcopy(cand.table_cell_ref)
-                    existing.report_publish_date = cand.report_publish_date
-                    existing.effective_visibility_tier = eff_tier_re
-                    existing.owner_org_codes = eff_orgs_re
-                    existing.effective_acl_roles = eff_roles_re
-                    existing.base_visibility_tier = (
-                        cand.base_visibility_tier if keep_base_re else None
-                    )
-                    existing.base_owner_org_codes = (
-                        list(cand.base_owner_org_codes) if keep_base_re else []
-                    )
-                    existing.base_acl_roles = list(cand.base_acl_roles) if keep_base_re else []
-                    env = build_fact_cdc_envelope(
-                        tx,
-                        op_counter,
-                        existing,
-                        subj_ent.canonical_name,
-                        obj_ent.canonical_name,
-                        scalar_only_change=False,
-                    )
-                    await tx.upsert_fact(existing)
-                    await tx.emit_cdc_event(env)
-                    _mark_impacted(subj_id, obj_id)
-                    upserted_cnt += 1
+                    if (
+                        cand.submitter_org_code
+                        and existing_owners
+                        and existing_owners != {cand.submitter_org_code}
+                    ):
+                        await tx.enqueue_review(
+                            doc_id=cand.source_doc_id,
+                            chunk_id=cand.source_chunk_ids[0] if cand.source_chunk_ids else None,
+                            candidate_json={
+                                "subj_entity_id": subj_id,
+                                "obj_entity_id": obj_id,
+                                "rel_type": cand.rel_type,
+                                "rel_sub_type": cand.rel_sub_type,
+                                "external_biz_key": cand.external_biz_key,
+                                "rel_props": cand.rel_props,
+                                "verbatim_quote": cand.verbatim_quote,
+                                "table_cell_ref": copy.deepcopy(cand.table_cell_ref),
+                                "authority_rank": cand.authority_rank,
+                                "valid_from": cand.valid_from.isoformat(),
+                                "valid_to": cand.valid_to.isoformat() if cand.valid_to else None,
+                                "effective_visibility_tier": cand.base_visibility_tier,
+                                "owner_org_codes": list(cand.base_owner_org_codes),
+                                "effective_acl_roles": list(cand.base_acl_roles),
+                                "submitter_org_code": cand.submitter_org_code,
+                            },
+                            nli_score=cand.confidence,
+                            trigger_reason=ReviewTriggerReason.AUTHORITY_RANK_SUPPRESSED.value,
+                        )
+                        suppressed_cnt += 1
+                    elif cand.valid_to is not None:
+                        # Closing an already-masked fact must keep `is_masked=True`, preserve original `invalidated_at`,
+                        # and preserve pre-mask visibility/evidence so `[t0, t_mask)` is not retro-leaked and `[t_mask, t_close)` is not resurrected!
+                        existing.is_masked = True
+                        if existing.invalidated_at is None:
+                            existing.invalidated_at = tx_now
+                        existing.valid_to = cand.valid_to
+                        existing.authority_rank = max(existing.authority_rank, cand.authority_rank)
+                        env = build_fact_cdc_envelope(
+                            tx,
+                            op_counter,
+                            existing,
+                            subj_ent.canonical_name,
+                            obj_ent.canonical_name,
+                            scalar_only_change=False,
+                        )
+                        await tx.upsert_fact(existing)
+                        await tx.emit_cdc_event(env)
+                        _mark_impacted(subj_id, obj_id)
+                        upserted_cnt += 1
+                    else:
+                        # Open-ended reactivation by sole owning org with `r_new >= r_masked`: start a clean lifecycle at `tx_now`
+                        # without rewriting `[t0, t_mask)` history or carrying over masked pre-mask evidence!
+                        is_struct_re = _has_chunkless_baseline_support(cand)
+                        keep_base_re = is_struct_re or not cand.source_chunk_ids
+                        eff_tier_re, eff_orgs_re, eff_roles_re = aggregate_fact_visibility(
+                            source_channel=cand.source_channel,
+                            base_tier=cand.base_visibility_tier,
+                            base_orgs=cand.base_owner_org_codes,
+                            base_roles=cand.base_acl_roles,
+                            active_chunks=active_chunks,
+                            has_structured_support=is_struct_re,
+                        )
+                        eff_tier_re, eff_orgs_re, eff_roles_re = await cap_visibility_by_policy_endpoints(
+                            tx, subj_ent, obj_ent, (eff_tier_re, eff_orgs_re, eff_roles_re)
+                        )
+                        existing.rel_props = copy.deepcopy(cand.rel_props)
+                        existing.source_channel = cand.source_channel
+                        existing.has_structured_support = is_struct_re
+                        existing.authority_rank = cand.authority_rank
+                        existing.confidence = cand.confidence
+                        existing.valid_to = None
+                        existing.is_masked = False
+                        existing.ingested_at = tx_now
+                        existing.invalidated_at = None
+                        existing.source_chunk_ids = sorted(set(cand.source_chunk_ids))
+                        existing.chunk_evidence_map = _merge_chunk_evidence_maps(None, cand)
+                        existing.verbatim_quote = cand.verbatim_quote
+                        existing.table_cell_ref = copy.deepcopy(cand.table_cell_ref)
+                        existing.report_publish_date = cand.report_publish_date
+                        existing.effective_visibility_tier = eff_tier_re
+                        existing.owner_org_codes = eff_orgs_re
+                        existing.effective_acl_roles = eff_roles_re
+                        existing.base_visibility_tier = (
+                            cand.base_visibility_tier if keep_base_re else None
+                        )
+                        existing.base_owner_org_codes = (
+                            list(cand.base_owner_org_codes) if keep_base_re else []
+                        )
+                        existing.base_acl_roles = list(cand.base_acl_roles) if keep_base_re else []
+                        env = build_fact_cdc_envelope(
+                            tx,
+                            op_counter,
+                            existing,
+                            subj_ent.canonical_name,
+                            obj_ent.canonical_name,
+                            scalar_only_change=False,
+                        )
+                        await tx.upsert_fact(existing)
+                        await tx.emit_cdc_event(env)
+                        _mark_impacted(subj_id, obj_id)
+                        upserted_cnt += 1
                 else:
                     was_active_preexisting = (
                         existing.ingested_at < tx_now
@@ -1929,9 +2009,17 @@ async def apply_bitemporal_facts_in_tx(
             upserted_cnt += 1
             continue
 
-        # Phase 1: Cross-all-overlaps & masked `S-0` authority rank check (`S-1`)
-        if any(cand.authority_rank < e.authority_rank for e in overlaps) or (
-            masked_same is not None and cand.authority_rank < masked_same.authority_rank
+        masked_cross_org_blocked = False
+        if masked_same is not None and cand.submitter_org_code:
+            masked_owners = await collect_fact_owner_orgs_in_tx(tx, masked_same)
+            if masked_owners and masked_owners != {cand.submitter_org_code}:
+                masked_cross_org_blocked = True
+
+        # Phase 1: Cross-all-overlaps & masked `S-0` authority rank / cross-org ownership check (`S-1`)
+        if (
+            any(cand.authority_rank < e.authority_rank for e in overlaps)
+            or (masked_same is not None and cand.authority_rank < masked_same.authority_rank)
+            or masked_cross_org_blocked
         ):
             await tx.enqueue_review(
                 doc_id=cand.source_doc_id,
@@ -1951,6 +2039,11 @@ async def apply_bitemporal_facts_in_tx(
                     "effective_visibility_tier": cand.base_visibility_tier,
                     "owner_org_codes": list(cand.base_owner_org_codes),
                     "effective_acl_roles": list(cand.base_acl_roles),
+                    **(
+                        {"submitter_org_code": cand.submitter_org_code}
+                        if cand.submitter_org_code
+                        else {}
+                    ),
                 },
                 nli_score=cand.confidence,
                 trigger_reason=ReviewTriggerReason.AUTHORITY_RANK_SUPPRESSED.value,

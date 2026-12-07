@@ -8,9 +8,11 @@ from typing import Any
 
 from kanonrag.core.codecs.crypto import compute_cert_no_hmac, encrypt_cert_no, mask_cert_no
 from kanonrag.core.codecs.ids import (
+    extract_entity_owner_orgs,
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     make_entity_id,
+    make_entity_owner_org_marker,
     normalize_policy_doc_id_aliases,
     parse_unindexed_policy_marker_specs,
     uuid7_hex,
@@ -106,11 +108,14 @@ async def _is_policy_entity_allowed(
         elif not _can_doc_reference_target(src_doc, ref_doc):
             return False
 
+    stub_owners = extract_entity_owner_orgs(ent.normalized_aliases)
     for ref_doc_id in doc_ids:
-        if ref_doc_id.startswith(("ext_", "prov_")) and not ref_doc_id.startswith(
-            (f"ext_{eff_org}_", f"prov_{eff_org}_")
-        ):
-            return False
+        if ref_doc_id.startswith(("ext_", "prov_")):
+            if stub_owners:
+                if eff_org not in stub_owners:
+                    return False
+            elif not ref_doc_id.startswith((f"ext_{eff_org}_", f"prov_{eff_org}_")):
+                return False
 
     marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
     if marker_specs:
@@ -184,6 +189,8 @@ async def _is_policy_entity_allowed(
                 ]
             ):
                 return True
+            if stub_owners:
+                return eff_org in stub_owners
             return (
                 bool(doc_ids)
                 and all(
@@ -332,7 +339,7 @@ async def disambiguate_document_candidates(
                         entity_id=iso_c_eid,
                         entity_type=m_type,
                         canonical_name=norm_name,
-                        normalized_aliases=[],
+                        normalized_aliases=[make_entity_owner_org_marker(doc.org_code)],
                         cert_no_hmac=None,
                         cert_no_cipher=None,
                         cert_no_masked=None,
@@ -402,7 +409,7 @@ async def disambiguate_document_candidates(
                 entity_id=eid,
                 entity_type=EntityType.COMPANY.value,
                 canonical_name=norm_name,
-                normalized_aliases=[],
+                normalized_aliases=[make_entity_owner_org_marker(doc.org_code)],
                 cert_no_hmac=None,
                 cert_no_cipher=None,
                 cert_no_masked=None,
@@ -464,7 +471,10 @@ async def disambiguate_document_candidates(
                     entity_id=eid,
                     entity_type=ext_etype,
                     canonical_name=norm_name,
-                    normalized_aliases=[f"DOC_ID:{ext_doc_key}"],
+                    normalized_aliases=[
+                        f"DOC_ID:{ext_doc_key}",
+                        make_entity_owner_org_marker(doc.org_code),
+                    ],
                     cert_no_hmac=None,
                     cert_no_cipher=None,
                     cert_no_masked=None,
@@ -532,7 +542,7 @@ async def disambiguate_document_candidates(
             entity_id=eid,
             entity_type=EntityType.PERSON.value,
             canonical_name=norm_p,
-            normalized_aliases=[],
+            normalized_aliases=[make_entity_owner_org_marker(doc.org_code)],
             cert_no_hmac=None,
             cert_no_cipher=None,
             cert_no_masked=None,
@@ -698,11 +708,18 @@ async def disambiguate_document_candidates(
                             doc_id=prov_doc_token,
                             section_path=spath_iso,
                         )
-                        aliases = [f"DOC_ID:{prov_doc_token}", f"CLAUSE:{prov_doc_token}:{spath_iso}"]
+                        aliases = [
+                            f"DOC_ID:{prov_doc_token}",
+                            f"CLAUSE:{prov_doc_token}:{spath_iso}",
+                            make_entity_owner_org_marker(doc.org_code),
+                        ]
                         iso_cname = f"{rc['target_title']} {spath_iso}".strip()
                     else:
                         tgt_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=prov_doc_token)
-                        aliases = [f"DOC_ID:{prov_doc_token}"]
+                        aliases = [
+                            f"DOC_ID:{prov_doc_token}",
+                            make_entity_owner_org_marker(doc.org_code),
+                        ]
                         iso_cname = rc["target_title"]
                     if rc.get("target_doc_no"):
                         aliases.append(rc["target_doc_no"])
@@ -781,7 +798,10 @@ async def disambiguate_document_candidates(
                         )
                         canon_prov = None
                 if canon_prov is None:
-                    aliases = [f"DOC_ID:{prov_doc_token}"]
+                    aliases = [
+                        f"DOC_ID:{prov_doc_token}",
+                        make_entity_owner_org_marker(doc.org_code),
+                    ]
                     if rc.get("target_doc_no"):
                         aliases.append(rc["target_doc_no"])
                     entities_by_id.setdefault(

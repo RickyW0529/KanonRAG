@@ -19,10 +19,12 @@ from kanonrag.core.codecs.crypto import (
 )
 from kanonrag.core.codecs.ids import (
     compute_bucket_id,
+    extract_entity_owner_orgs,
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     jcs_canonicalize,
     make_entity_id,
+    make_entity_owner_org_marker,
     make_unindexed_policy_marker,
     parse_unindexed_policy_marker_specs,
     parse_unindexed_policy_markers,
@@ -59,8 +61,10 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     build_entity_cdc_envelope,
     build_fact_cdc_envelope,
     cap_visibility_by_policy_endpoints,
+    collect_fact_owner_orgs_in_tx,
     compute_policy_entity_visibility_and_mask,
     does_org_own_fact_in_tx,
+    does_org_solely_own_fact_in_tx,
     emit_entity_cdc_with_backing_doc_in_tx,
     expand_marker_specs_for_entity,
     extend_entity_facts_with_marker_fids_in_tx,
@@ -908,10 +912,10 @@ async def execute_mask_edges_in_tx(
                 message=f"Fact {fid!r} not found",
             )
         if caller_org is not None:
-            if not await does_org_own_fact_in_tx(tx, f, caller_org):
+            if not await does_org_solely_own_fact_in_tx(tx, f, caller_org):
                 raise KanonError(
                     code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                    message=f"Caller org_code {caller_org!r} cannot mask or unmask fact {fid!r} owned by another org",
+                    message=f"Caller org_code {caller_org!r} cannot mask or unmask fact {fid!r} owned or co-owned by another org",
                 )
             if not is_masked:
                 for ep_id in (f.subj_entity_id, f.obj_entity_id):
@@ -957,12 +961,24 @@ async def execute_mask_edges_in_tx(
             f.is_masked = True
             if f.invalidated_at is None:
                 f.invalidated_at = tx_now
-            if f.chunk_evidence_map and "__merge_self_masked__" in f.chunk_evidence_map:
-                ev_clean = dict(f.chunk_evidence_map)
-                ev_clean.pop("__merge_self_masked__", None)
-                f.chunk_evidence_map = ev_clean
+            ev_clean = dict(f.chunk_evidence_map or {})
+            ev_clean.pop("__merge_self_masked__", None)
+            ev_clean["__gov_masked__"] = {"masked": True}
+            f.chunk_evidence_map = ev_clean
             await tx.upsert_fact(f)
         else:
+            s_ep_chk = locked_ents.get(f.subj_entity_id) or await tx.get_entity(f.subj_entity_id)
+            o_ep_chk = locked_ents.get(f.obj_entity_id) or await tx.get_entity(f.obj_entity_id)
+            if (s_ep_chk is not None and s_ep_chk.entity_status == EntityStatus.MERGED.value) or (
+                o_ep_chk is not None and o_ep_chk.entity_status == EntityStatus.MERGED.value
+            ):
+                raise KanonError(
+                    code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                    message=(
+                        f"Cannot unmask fact {f.fact_id} while an endpoint entity is MERGED; "
+                        f"split the entity merge first."
+                    ),
+                )
             if f.exclusivity_mode in (
                 ExclusivityMode.TARGET_EXCLUSIVE.value,
                 ExclusivityMode.SYMMETRIC_EXCLUSIVE.value,
@@ -986,6 +1002,14 @@ async def execute_mask_edges_in_tx(
             f.is_masked = False
             if f.valid_to is None:
                 f.invalidated_at = None
+            if f.chunk_evidence_map and (
+                "__gov_masked__" in f.chunk_evidence_map
+                or "__merge_self_masked__" in f.chunk_evidence_map
+            ):
+                ev_unm = dict(f.chunk_evidence_map)
+                ev_unm.pop("__gov_masked__", None)
+                ev_unm.pop("__merge_self_masked__", None)
+                f.chunk_evidence_map = ev_unm
             await tx.upsert_fact(f)
 
     # Re-cap dependent policy facts via greatest fixed point BEFORE emitting mask/unmask CDC for `facts`
@@ -1215,7 +1239,21 @@ async def execute_entity_merge_or_split_in_tx(
                         )
                     )
                     if s_fb_orgs and not s_fb_roles:
-                        s_fb_roles = sorted(DEFAULT_STRICT_FALLBACK_ROLES)
+                        s_fb_roles = sorted(
+                            {
+                                r
+                                for d in (*s_dmap.values(), *t_dmap.values())
+                                for r in d.acl_roles
+                                if r
+                            }
+                            | {
+                                r
+                                for tf in t_facts
+                                for r in (*tf.effective_acl_roles, *tf.base_acl_roles)
+                                if r
+                            }
+                            | set(DEFAULT_STRICT_FALLBACK_ROLES)
+                        )
                     s_pre_vis = (s_pre_vis[0], s_fb_orgs, s_fb_roles)
             if t_own_unidx:
                 t_eval_facts = await extend_entity_facts_with_marker_fids_in_tx(
@@ -1254,7 +1292,21 @@ async def execute_entity_merge_or_split_in_tx(
                         )
                     )
                     if t_fb_orgs and not t_fb_roles:
-                        t_fb_roles = sorted(DEFAULT_STRICT_FALLBACK_ROLES)
+                        t_fb_roles = sorted(
+                            {
+                                r
+                                for d in (*s_dmap.values(), *t_dmap.values())
+                                for r in d.acl_roles
+                                if r
+                            }
+                            | {
+                                r
+                                for sf in s_facts
+                                for r in (*sf.effective_acl_roles, *sf.base_acl_roles)
+                                if r
+                            }
+                            | set(DEFAULT_STRICT_FALLBACK_ROLES)
+                        )
                     t_pre_vis = (t_pre_vis[0], t_fb_orgs, t_fb_roles)
 
         # 4. Rewrite endpoints of facts referencing source (persist endpoint & mask updates FIRST,
@@ -1371,14 +1423,33 @@ async def execute_entity_merge_or_split_in_tx(
         # Keep `SELF_MASKED` / `TARGET_MASKED` / pre-masked fact IDs in `m_fids` (and never coerce `[]` to `None`)
         # so when all `m_fids` of a lineage are masked, `derive_marker_spec_visibility` downgrades to `STRICT_ISOLATED`!
         existing_tgt_names = {tgt.canonical_name} | set(tgt.normalized_aliases)
+        t_has_own_owner_org = bool(extract_entity_owner_orgs(tgt.normalized_aliases))
+        t_is_empty_stub = (
+            not t_facts
+            and (not t_has_substance if tgt.entity_type in ("PolicyDoc", "Clause") else True)
+            and not t_has_own_owner_org
+        )
+        t_is_indexed_pol = tgt.entity_type in ("PolicyDoc", "Clause") and bool(
+            extract_policy_doc_ids(tgt.normalized_aliases)
+        ) and not t_own_unidx
         cand_names: list[str] = [src.canonical_name]
         for raw_al in src.normalized_aliases:
+            if raw_al.startswith("OWNER_ORG:") and not t_is_empty_stub:
+                continue
             if (
                 s_is_zero_fact_unidx
                 and t_has_substance
                 and raw_al.startswith(("DOC_ID:", "CLAUSE:"))
             ):
                 continue
+            if t_is_indexed_pol and raw_al.startswith(("DOC_ID:", "CLAUSE:")):
+                al_did = (
+                    raw_al.split(":", 1)[1]
+                    if raw_al.startswith("DOC_ID:")
+                    else (raw_al.split(":", 2)[1] if len(raw_al.split(":", 2)) >= 2 else "")
+                )
+                if al_did.startswith(("ext_", "prov_")):
+                    continue
             cand_names.append(raw_al)
 
         s_fact_ids = {sf.fact_id for sf in s_facts}
@@ -1756,8 +1827,8 @@ async def execute_entity_merge_or_split_in_tx(
             f = await tx.get_fact(fid) or involved_facts.get(fid)
             if f is None:
                 continue
-            can_unmask = True
-            if f.exclusivity_mode in (
+            can_unmask = not bool((f.chunk_evidence_map or {}).get("__gov_masked__"))
+            if can_unmask and f.exclusivity_mode in (
                 ExclusivityMode.TARGET_EXCLUSIVE.value,
                 ExclusivityMode.SYMMETRIC_EXCLUSIVE.value,
             ):
@@ -1942,12 +2013,16 @@ async def _is_policy_entity_allowed_for_doc(
         ):
             return False
 
+    stub_owners = extract_entity_owner_orgs(ent_probe.normalized_aliases)
     for ref_doc_id in doc_ids:
-        if ref_doc_id.startswith(("ext_", "prov_")) and (
-            not eff_org
-            or not ref_doc_id.startswith((f"ext_{eff_org}_", f"prov_{eff_org}_"))
-        ):
-            return False
+        if ref_doc_id.startswith(("ext_", "prov_")):
+            if stub_owners:
+                if not eff_org or eff_org not in stub_owners:
+                    return False
+            elif not eff_org or not ref_doc_id.startswith(
+                (f"ext_{eff_org}_", f"prov_{eff_org}_")
+            ):
+                return False
 
     marker_specs = parse_unindexed_policy_marker_specs(ent_probe.normalized_aliases)
     if marker_specs:
@@ -2015,6 +2090,8 @@ async def _is_policy_entity_allowed_for_doc(
                 )
             ):
                 return True
+            if stub_owners:
+                return bool(eff_org) and eff_org in stub_owners
             return (
                 bool(doc_ids)
                 and all(
@@ -2248,7 +2325,9 @@ async def _prepare_review_endpoint_in_tx(
             entity_id=eid,
             entity_type=EntityType.PERSON.value,
             canonical_name=norm_name,
-            normalized_aliases=[],
+            normalized_aliases=(
+                [make_entity_owner_org_marker(eff_org)] if eff_org else []
+            ),
             cert_no_hmac=None,
             cert_no_cipher=None,
             cert_no_masked=None,
@@ -2306,7 +2385,10 @@ async def _prepare_review_endpoint_in_tx(
             entity_id=eid,
             entity_type=ext_etype,
             canonical_name=norm_name,
-            normalized_aliases=[f"DOC_ID:{ext_doc_key}"],
+            normalized_aliases=[
+                f"DOC_ID:{ext_doc_key}",
+                *([make_entity_owner_org_marker(eff_org)] if eff_org else []),
+            ],
             cert_no_hmac=None,
             cert_no_cipher=None,
             cert_no_masked=None,
@@ -2335,7 +2417,9 @@ async def _prepare_review_endpoint_in_tx(
         entity_id=eid,
         entity_type=etype,
         canonical_name=norm_name,
-        normalized_aliases=[],
+        normalized_aliases=(
+            [make_entity_owner_org_marker(eff_org)] if eff_org else []
+        ),
         cert_no_hmac=None,
         cert_no_cipher=None,
         cert_no_masked=None,
@@ -2379,6 +2463,9 @@ async def execute_review_decision_in_tx(
     item_orgs = [
         o for o in (item.candidate_json.get("owner_org_codes") or []) if isinstance(o, str) and o
     ]
+    sub_org = item.candidate_json.get("submitter_org_code")
+    if not item_orgs and isinstance(sub_org, str) and sub_org:
+        item_orgs = [sub_org]
     if caller_org is not None:
         if doc is not None and doc.org_code != caller_org:
             raise KanonError(
@@ -2727,6 +2814,39 @@ async def execute_review_decision_in_tx(
             )
             overlaps = [e for e in scope if intervals_overlap(vf, vt, e.valid_from, e.valid_to)]
             rank = max([rank, 100, *(e.authority_rank for e in overlaps)])
+
+    if eff_caller_org is not None:
+        chk_rule = ontology_rules.get(cand["rel_type"])
+        chk_excl = (
+            chk_rule.resolve_exclusivity(cand.get("rel_sub_type") or "")
+            if chk_rule
+            else "NONE"
+        )
+        ns_id, no_id = subj_id, obj_id
+        if chk_excl == ExclusivityMode.SYMMETRIC_EXCLUSIVE.value and ns_id > no_id:
+            ns_id, no_id = no_id, ns_id
+        probe_facts = list(await tx.list_facts_for_entity(no_id))
+        if ns_id != no_id:
+            seen_pf = {pf.fact_id for pf in probe_facts}
+            for pf in await tx.list_facts_for_entity(ns_id):
+                if pf.fact_id not in seen_pf:
+                    probe_facts.append(pf)
+        for pf in probe_facts:
+            if (
+                pf.is_masked
+                and pf.subj_entity_id == ns_id
+                and pf.obj_entity_id == no_id
+                and pf.rel_type == cand["rel_type"]
+                and pf.rel_sub_type == (cand.get("rel_sub_type") or "")
+                and pf.external_biz_key == (cand.get("external_biz_key") or "")
+                and pf.valid_from == vf
+            ):
+                pf_owners = await collect_fact_owner_orgs_in_tx(tx, pf)
+                if pf_owners and pf_owners != {eff_caller_org}:
+                    raise KanonError(
+                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                        message="Cross-org override of masked fact owned by another org forbidden",
+                    )
 
     base_tier = (
         doc.visibility_tier
