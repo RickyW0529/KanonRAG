@@ -348,6 +348,8 @@ def expand_marker_specs_for_entity(
     ],
     related_facts: list[FactRecord],
     owner_entity_id: str | None = None,
+    *,
+    owner_orgs: Iterable[str] | None = None,
 ) -> list[tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None]]:
     """Include post-merge facts written by the owning org directly to `owner_entity_id` in its own lineage marker."""
     if not marker_specs or not owner_entity_id or not related_facts:
@@ -368,16 +370,32 @@ def expand_marker_specs_for_entity(
     ]
     if not raw_post_merge:
         return marker_specs
+    explicit_owners = {o for o in (owner_orgs or ()) if o}
     out: list[tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None]] = []
     for meid, m_tr, m_fids in marker_specs:
         if meid == owner_entity_id:
             mtr_orgs = {o for o in m_tr[1] if o} if m_tr is not None else set()
+            mfid_set = set(m_fids or ())
+            mfid_orgs = (
+                {
+                    o
+                    for f in related_facts
+                    if f.fact_id in mfid_set
+                    for o in _extract_fact_fallback_orgs(f)
+                    if o
+                }
+                if mfid_set
+                else set()
+            )
+            lineage_orgs = explicit_owners or mtr_orgs or mfid_orgs
             own_post = [
                 f
                 for f in raw_post_merge
-                if not mtr_orgs
-                or not _extract_fact_fallback_orgs(f)
-                or bool(_extract_fact_fallback_orgs(f) & mtr_orgs)
+                if not lineage_orgs
+                or (
+                    not (f_orgs := _extract_fact_fallback_orgs(f))
+                    or f_orgs.issubset(lineage_orgs)
+                )
             ]
             if not own_post:
                 out.append((meid, m_tr, m_fids))
@@ -394,12 +412,16 @@ def expand_marker_specs_for_entity(
                         (m_tr[0], post_union[0]),
                         key=lambda t: VISIBILITY_RANK.get(t, 1),
                     )
-                    eff_orgs = (
-                        sorted(mtr_orgs)
-                        if mtr_orgs
-                        else sorted(set(m_tr[1]) | set(post_union[1]))
-                    )
-                    eff_roles = sorted(set(m_tr[2]) | set(post_union[2]))
+                    if eff_tier == VisibilityTier.PUBLIC_FULL.value:
+                        eff_orgs: list[str] = []
+                        eff_roles: list[str] = []
+                    else:
+                        eff_orgs = (
+                            sorted(lineage_orgs)
+                            if lineage_orgs
+                            else sorted(set(m_tr[1]) | set(post_union[1]))
+                        )
+                        eff_roles = sorted(set(m_tr[2]) | set(post_union[2]))
                     out.append((meid, (eff_tier, eff_orgs, eff_roles), merged_fids))
                 else:
                     out.append((meid, m_tr, merged_fids))
@@ -418,6 +440,7 @@ def derive_strictest_policy_fact_visibility(
     | None = None,
     *,
     owner_entity_id: str | None = None,
+    owner_orgs: Iterable[str] | None = None,
     fallback_roles: Iterable[str] | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Intersect ACL visibility across merged/mixed unindexed policy facts and lineage markers."""
@@ -425,7 +448,7 @@ def derive_strictest_policy_fact_visibility(
     triplets: list[tuple[str, list[str], list[str]]] = []
     if marker_specs:
         eff_specs = expand_marker_specs_for_entity(
-            marker_specs, related_facts, owner_entity_id
+            marker_specs, related_facts, owner_entity_id, owner_orgs=owner_orgs
         )
         for ms in eff_specs:
             _, m_tr, m_fids = ms
@@ -982,10 +1005,12 @@ def compute_policy_entity_visibility_and_mask(
 
     if is_merged_or_mixed:
         doc_fb_roles = [r for d in e_docs for r in d.acl_roles if r]
+        ent_owner_orgs = extract_entity_owner_orgs(entity.normalized_aliases)
         unidx_vis = derive_strictest_policy_fact_visibility(
             related_facts,
             marker_specs or None,
             owner_entity_id=entity.entity_id,
+            owner_orgs=ent_owner_orgs,
             fallback_roles=doc_fb_roles,
         )
         vis = intersect_visibility_triplets(doc_vis, unidx_vis) if doc_vis is not None else unidx_vis
@@ -1038,7 +1063,9 @@ async def _can_infer_backing_doc_for_aliasless_entity_in_tx(
     marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
     if marker_specs:
         own_facts = await extend_entity_facts_with_marker_fids_in_tx(tx, ent, own_facts)
-        eff_specs = expand_marker_specs_for_entity(marker_specs, own_facts, ent.entity_id)
+        eff_specs = expand_marker_specs_for_entity(
+            marker_specs, own_facts, ent.entity_id, owner_orgs=stub_owners
+        )
         if any(not is_marker_spec_allowed_for_org(ms, own_facts, doc_org) for ms in eff_specs):
             return False
 
@@ -2049,7 +2076,8 @@ async def apply_bitemporal_facts_in_tx(
             ),
             None,
         )
-        masked_same: FactRecord | None = None
+        canonical_n_fid = n_fid
+        guarded_masked_same: FactRecord | None = None
         masked_same_rows: list[FactRecord] = []
         if merged_same is not None:
             n_fid = merged_same.fact_id
@@ -2082,12 +2110,15 @@ async def apply_bitemporal_facts_in_tx(
                 ):
                     masked_same_rows.append(e)
                     seen_mf.add(e.fact_id)
-            if masked_same_rows:
-                masked_same = max(
-                    masked_same_rows,
-                    key=lambda m: (m.authority_rank, m.fact_id == n_fid, m.fact_id),
+            guarded_masked_rows = [
+                m for m in masked_same_rows if requires_cross_org_masked_ownership_guard(m)
+            ]
+            if guarded_masked_rows:
+                guarded_masked_same = max(
+                    guarded_masked_rows,
+                    key=lambda m: (m.authority_rank, m.fact_id == canonical_n_fid, m.fact_id),
                 )
-                n_fid = masked_same.fact_id
+                n_fid = guarded_masked_same.fact_id
 
         # Historical backfill auto-capping condition (SPEC-003 §4 Step 2.2)
         auto_capped = False
@@ -2107,9 +2138,9 @@ async def apply_bitemporal_facts_in_tx(
 
         # Co-evidencing check for `S-0` same-tuple low-rank document extraction (#6):
         # when the ONLY overlapping exclusive edge is the exact same `(subj, obj, rel, valid_from)` fact
-        # (and no masked higher-rank fact guards `n_fid`), merge chunk evidence & visibility!
+        # (and no explicitly masked higher-rank fact guards `n_fid`), merge chunk evidence & visibility!
         if (
-            masked_same is None
+            guarded_masked_same is None
             and len(overlaps) == 1
             and overlaps[0].fact_id == n_fid
             and cand.authority_rank < overlaps[0].authority_rank
@@ -2187,10 +2218,13 @@ async def apply_bitemporal_facts_in_tx(
                         masked_cross_org_blocked = True
                         break
 
-        # Phase 1: Cross-all-overlaps & masked `S-0` authority rank / cross-org ownership check (`S-1`)
+        # Phase 1: Cross-all-overlaps & guarded masked `S-0` authority rank / cross-org ownership check (`S-1`)
         if (
             any(cand.authority_rank < e.authority_rank for e in overlaps)
-            or (masked_same is not None and cand.authority_rank < masked_same.authority_rank)
+            or (
+                guarded_masked_same is not None
+                and cand.authority_rank < guarded_masked_same.authority_rank
+            )
             or masked_cross_org_blocked
         ):
             await tx.enqueue_review(
@@ -2226,28 +2260,23 @@ async def apply_bitemporal_facts_in_tx(
         # Closing (`cand.valid_to is not None`) an explicitly governance-masked or merge-self-masked `S-0`
         # exclusive fact must keep `is_masked=True` and preserve original `invalidated_at` & pre-mask visibility
         # without evicting active peers; `S-3`/`S-4`-evicted facts proceed through Phase 2 segmentation!
-        if (
-            masked_same is not None
-            and cand.valid_to is not None
-            and bool(
-                (masked_same.chunk_evidence_map or {}).get("__gov_masked__")
-                or (masked_same.chunk_evidence_map or {}).get("__merge_self_masked__")
+        if guarded_masked_same is not None and cand.valid_to is not None:
+            guarded_masked_same.is_masked = True
+            if guarded_masked_same.invalidated_at is None:
+                guarded_masked_same.invalidated_at = tx_now
+            guarded_masked_same.valid_to = cand.valid_to
+            guarded_masked_same.authority_rank = max(
+                guarded_masked_same.authority_rank, cand.authority_rank
             )
-        ):
-            masked_same.is_masked = True
-            if masked_same.invalidated_at is None:
-                masked_same.invalidated_at = tx_now
-            masked_same.valid_to = cand.valid_to
-            masked_same.authority_rank = max(masked_same.authority_rank, cand.authority_rank)
             env_mc = build_fact_cdc_envelope(
                 tx,
                 op_counter,
-                masked_same,
+                guarded_masked_same,
                 subj_ent.canonical_name,
                 obj_ent.canonical_name,
                 scalar_only_change=False,
             )
-            await tx.upsert_fact(masked_same)
+            await tx.upsert_fact(guarded_masked_same)
             await tx.emit_cdc_event(env_mc)
             _mark_impacted(subj_id, obj_id)
             upserted_cnt += 1
@@ -2355,7 +2384,7 @@ async def apply_bitemporal_facts_in_tx(
         # Upsert `N` (covers fresh insert and `S-0` same-PK / post-merge same-tuple re-entry;
         # if `raw_prev_same` was `S-3`/`S-4`-evicted and non-public or cross-org / historical, archive its `[t0, t1)` row
         # under a fresh `VARCHAR(64)` `fact_id` before starting a clean lifecycle at `n_fid` with `ingested_at = tx_now`!)
-        raw_prev_same = merged_same or masked_same or await tx.get_fact(n_fid)
+        raw_prev_same = merged_same or guarded_masked_same or await tx.get_fact(n_fid)
         if raw_prev_same is not None and raw_prev_same.is_masked:
             raw_prev_ev = raw_prev_same.chunk_evidence_map or {}
             if (

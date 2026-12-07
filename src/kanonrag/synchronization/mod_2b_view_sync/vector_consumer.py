@@ -8,6 +8,7 @@ from typing import Any
 from kanonrag.adapters.model_spi.client import ModelSPIClient
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_entity_owner_orgs,
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     jcs_canonicalize,
@@ -87,7 +88,10 @@ def desensitize_fact_for_semantic_index(
             if facts_by_ent is not None and ent.entity_id in facts_by_ent:
                 efacts = facts_by_ent[ent.entity_id]
                 eff_specs = expand_marker_specs_for_entity(
-                    marker_specs, efacts, ent.entity_id
+                    marker_specs,
+                    efacts,
+                    ent.entity_id,
+                    owner_orgs=extract_entity_owner_orgs(ent.normalized_aliases),
                 )
                 for ms in eff_specs:
                     m_tier, _, _ = derive_marker_spec_visibility(ms, efacts)

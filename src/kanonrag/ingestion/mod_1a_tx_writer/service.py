@@ -2468,20 +2468,25 @@ class Mod1ATransactionService:
                         existing_e.entity_status != EntityStatus.MERGED.value
                         and any(did.startswith(("ext_", "prov_")) for did in ent_dids_b)
                     )
-                    allowed_be = await _is_policy_entity_allowed_for_doc(
-                        tx,
-                        existing_e,
-                        doc,
-                        caller_org=doc.org_code,
-                        for_doc_ownership=req_raw_doc_ownership,
-                    ) and (
-                        res_be is None
-                        or await _is_policy_entity_allowed_for_doc(
+                    allowed_be = (
+                        existing_e.entity_type == ent.entity_type
+                        and (res_be is None or res_be.entity_type == ent.entity_type)
+                        and await _is_policy_entity_allowed_for_doc(
                             tx,
-                            res_be,
+                            existing_e,
                             doc,
                             caller_org=doc.org_code,
-                            for_doc_ownership=is_own_doc_ent,
+                            for_doc_ownership=req_raw_doc_ownership,
+                        )
+                        and (
+                            res_be is None
+                            or await _is_policy_entity_allowed_for_doc(
+                                tx,
+                                res_be,
+                                doc,
+                                caller_org=doc.org_code,
+                                for_doc_ownership=is_own_doc_ent,
+                            )
                         )
                     )
                     if not allowed_be:
@@ -2619,12 +2624,35 @@ class Mod1ATransactionService:
                     "Company",
                     "Person",
                 ):
-                    allowed_prov_be = await is_provisional_entity_allowed_for_org_in_tx(
-                        tx, existing_e, doc.org_code
-                    ) and (
-                        res_be is None
-                        or await is_provisional_entity_allowed_for_org_in_tx(
-                            tx, res_be, doc.org_code
+                    in_prov_owners = extract_entity_owner_orgs(ent.normalized_aliases)
+                    ex_prov_owners = extract_entity_owner_orgs(existing_e.normalized_aliases)
+                    res_prov_owners = (
+                        extract_entity_owner_orgs(res_be.normalized_aliases)
+                        if res_be is not None
+                        else []
+                    )
+                    has_foreign_prov_owner = bool(in_prov_owners) and (
+                        (
+                            bool(ex_prov_owners)
+                            and any(o != doc.org_code for o in ex_prov_owners)
+                        )
+                        or (
+                            bool(res_prov_owners)
+                            and any(o != doc.org_code for o in res_prov_owners)
+                        )
+                    )
+                    allowed_prov_be = (
+                        existing_e.entity_type == ent.entity_type
+                        and (res_be is None or res_be.entity_type == ent.entity_type)
+                        and not has_foreign_prov_owner
+                        and await is_provisional_entity_allowed_for_org_in_tx(
+                            tx, existing_e, doc.org_code
+                        )
+                        and (
+                            res_be is None
+                            or await is_provisional_entity_allowed_for_org_in_tx(
+                                tx, res_be, doc.org_code
+                            )
                         )
                     )
                     if not allowed_prov_be:
@@ -2853,13 +2881,36 @@ class Mod1ATransactionService:
                         )
                     )
                 )
-                if not is_foreign_policy:
+                le_prov_owners = (
+                    extract_entity_owner_orgs(le.normalized_aliases)
+                    if le.entity_type in ("Company", "Person")
+                    else []
+                )
+                is_foreign_prov = (
+                    eid not in pending_new_batch_ents
+                    and le.entity_type in ("Company", "Person")
+                    and (
+                        le.entity_status == EntityStatus.PROVISIONAL.value
+                        or not le.cert_no_hmac
+                    )
+                    and bool(le_prov_owners)
+                    and any(o != doc.org_code for o in le_prov_owners)
+                )
+                if not is_foreign_policy and not is_foreign_prov:
                     le.canonical_name = incoming.canonical_name
                     merged_b_al = sorted(
                         set(le.normalized_aliases) | set(incoming.normalized_aliases)
                     )
                     if le.entity_type in ("PolicyDoc", "Clause"):
                         merged_b_al = sorted(normalize_policy_doc_id_aliases(merged_b_al))
+                    elif (
+                        le.entity_type in ("Company", "Person")
+                        and le.cert_no_hmac
+                        and le.entity_status == EntityStatus.VERIFIED.value
+                    ):
+                        merged_b_al = [
+                            al for al in merged_b_al if not has_internal_alias_prefix(al)
+                        ]
                     le.normalized_aliases = merged_b_al
                     le.updated_at = tx_now
                     await tx.upsert_entity(le)

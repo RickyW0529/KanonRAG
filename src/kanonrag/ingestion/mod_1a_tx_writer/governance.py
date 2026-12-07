@@ -970,6 +970,14 @@ async def execute_mask_edges_in_tx(
             f.chunk_evidence_map = ev_clean
             await tx.upsert_fact(f)
         else:
+            if bool((f.chunk_evidence_map or {}).get("__archived_evicted__")):
+                raise KanonError(
+                    code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                    message=(
+                        f"Cannot unmask archived historical eviction snapshot {f.fact_id}; "
+                        f"submit a new active fact via facts:batch instead."
+                    ),
+                )
             s_ep_chk = locked_ents.get(f.subj_entity_id) or await tx.get_entity(f.subj_entity_id)
             o_ep_chk = locked_ents.get(f.obj_entity_id) or await tx.get_entity(f.obj_entity_id)
             if (s_ep_chk is not None and s_ep_chk.entity_status == EntityStatus.MERGED.value) or (
@@ -1133,7 +1141,9 @@ async def _inspect_policy_merge_ownership_in_tx(
     all_efacts = await extend_entity_facts_with_marker_fids_in_tx(tx, ent_probe, efacts)
     marker_specs = parse_unindexed_policy_marker_specs(ent_probe.normalized_aliases)
     eff_specs = (
-        expand_marker_specs_for_entity(marker_specs, all_efacts, ent_probe.entity_id)
+        expand_marker_specs_for_entity(
+            marker_specs, all_efacts, ent_probe.entity_id, owner_orgs=stub_owners
+        )
         if marker_specs
         else []
     )
@@ -1154,23 +1164,41 @@ async def _inspect_policy_merge_ownership_in_tx(
             ms_foreign = True
         if m_tr is not None and any(o != caller_org for o in m_tr[1]):
             ms_foreign = True
-        if m_eid != ent_probe.entity_id:
-            m_ent = await tx.get_entity(m_eid)
-            if m_ent is not None:
-                m_owners = extract_entity_owner_orgs(m_ent.normalized_aliases)
+        m_ent = (
+            ent_probe
+            if m_eid == ent_probe.entity_id
+            else await tx.get_entity(m_eid)
+        )
+        m_has_explicit_primary_tier = False
+        if m_ent is not None:
+            m_owners = extract_entity_owner_orgs(m_ent.normalized_aliases)
+            m_dids = extract_policy_doc_ids(m_ent.normalized_aliases)
+            m_dmap: dict[str, DocumentRecord] = {}
+            for mdid in m_dids:
+                mdoc = await get_doc_fn(mdid)
+                if mdoc is not None:
+                    m_dmap[mdid] = mdoc
+            m_unidx_ext = [
+                mdid
+                for mdid in m_dids
+                if mdid.startswith(("ext_", "prov_")) and mdid not in m_dmap
+            ]
+            if m_dmap:
+                m_has_explicit_primary_tier = True
+                if any(mdoc.org_code != caller_org for mdoc in m_dmap.values()):
+                    ms_foreign = True
+            elif m_owners:
+                m_has_explicit_primary_tier = True
                 if any(o != caller_org for o in m_owners):
                     ms_foreign = True
-                for mdid in extract_policy_doc_ids(m_ent.normalized_aliases):
-                    mdoc = await get_doc_fn(mdid)
-                    if mdoc is not None and mdoc.org_code != caller_org:
-                        ms_foreign = True
-                    if (
-                        mdid.startswith(("ext_", "prov_"))
-                        and not m_owners
-                        and not is_own_ext_or_prov_doc_id(mdid, caller_org)
-                    ):
-                        ms_foreign = True
-        if m_fids:
+            elif m_unidx_ext:
+                m_has_explicit_primary_tier = True
+                if any(
+                    not is_own_ext_or_prov_doc_id(mdid, caller_org)
+                    for mdid in m_unidx_ext
+                ):
+                    ms_foreign = True
+        if m_fids and not m_has_explicit_primary_tier:
             for mfid in m_fids:
                 mf = mf_by_id.get(mfid) or await tx.get_fact(mfid)
                 if mf is not None:
@@ -1474,6 +1502,19 @@ async def execute_entity_merge_or_split_in_tx(
                     code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
                     message="Cross-org merge into another org's PROVISIONAL entity forbidden",
                 )
+
+        if (
+            s_pre.entity_type in (EntityType.COMPANY.value, EntityType.PERSON.value)
+            and s_pre.cert_no_hmac
+            and (
+                not t_pre.cert_no_hmac
+                or t_pre.entity_status == EntityStatus.PROVISIONAL.value
+            )
+        ):
+            raise KanonError(
+                code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                message="Cannot merge a certified VERIFIED entity into an uncertified PROVISIONAL entity",
+            )
 
         lock_set = await expand_transitive_policy_lock_eids_in_tx(
             tx,
@@ -2401,9 +2442,12 @@ async def execute_entity_merge_or_split_in_tx(
         for tok in mask_tokens:
             _, fid = tok.split(":", 1)
             f = await tx.get_fact(fid) or involved_facts.get(fid)
-            if f is None:
+            if f is None or not f.is_masked:
                 continue
-            can_unmask = not bool((f.chunk_evidence_map or {}).get("__gov_masked__"))
+            can_unmask = not bool(
+                (f.chunk_evidence_map or {}).get("__gov_masked__")
+                or (f.chunk_evidence_map or {}).get("__archived_evicted__")
+            )
             if can_unmask and f.exclusivity_mode in (
                 ExclusivityMode.TARGET_EXCLUSIVE.value,
                 ExclusivityMode.SYMMETRIC_EXCLUSIVE.value,
@@ -2629,7 +2673,7 @@ async def _is_policy_entity_allowed_for_doc(
             tx, ent_probe, await tx.list_facts_for_entity(ent_probe.entity_id)
         )
         eff_specs = expand_marker_specs_for_entity(
-            marker_specs, all_efacts, ent_probe.entity_id
+            marker_specs, all_efacts, ent_probe.entity_id, owner_orgs=stub_owners
         )
         for ms in eff_specs:
             if not is_marker_spec_allowed_for_org(ms, all_efacts, eff_org):
@@ -3063,14 +3107,16 @@ async def _prepare_review_endpoint_in_tx(
             resolved_ext = await resolve_tx_merge_chain(tx, existing_ext.entity_id)
             resolved_ext_ent = await tx.get_entity(resolved_ext)
             if (
-                await _is_policy_entity_allowed_for_doc(
+                existing_ext.entity_type == ext_etype
+                and resolved_ext_ent is not None
+                and resolved_ext_ent.entity_type == ext_etype
+                and await _is_policy_entity_allowed_for_doc(
                     tx,
                     existing_ext,
                     src_doc,
                     caller_org=eff_org,
                     for_doc_ownership=True,
                 )
-                and resolved_ext_ent is not None
                 and await _is_policy_entity_allowed_for_doc(
                     tx,
                     resolved_ext_ent,
@@ -3080,13 +3126,15 @@ async def _prepare_review_endpoint_in_tx(
                 )
             ):
                 return resolved_ext, None
-            ext_doc_key = f"{ext_doc_key}_{uuid7_hex()[:8]}"
-            if etype == EntityType.CLAUSE.value:
-                eid = make_entity_id(
-                    EntityType.CLAUSE.value, doc_id=ext_doc_key, section_path=norm_name
-                )
-            else:
-                eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
+            base_ext_doc_key = ext_doc_key
+            while await tx.get_entity(eid) is not None:
+                ext_doc_key = f"{base_ext_doc_key}_{uuid7_hex()[:8]}"
+                if etype == EntityType.CLAUSE.value:
+                    eid = make_entity_id(
+                        EntityType.CLAUSE.value, doc_id=ext_doc_key, section_path=norm_name
+                    )
+                else:
+                    eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
         ent = EntityRecord(
             entity_id=eid,
             entity_type=ext_etype,

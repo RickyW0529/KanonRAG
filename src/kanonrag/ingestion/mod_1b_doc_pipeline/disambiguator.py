@@ -87,7 +87,10 @@ async def _is_policy_entity_allowed(
                     cand_ms = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
                     if cand_ms:
                         eff_cand_ms = expand_marker_specs_for_entity(
-                            cand_ms, cached_facts, ent.entity_id
+                            cand_ms,
+                            cached_facts,
+                            ent.entity_id,
+                            owner_orgs=ent_owners or [cand_org],
                         )
                         if any(
                             not is_marker_spec_allowed_for_org(ms, cached_facts, cand_org)
@@ -161,7 +164,7 @@ async def _is_policy_entity_allowed(
         )
         cached_facts = all_facts
         eff_specs = expand_marker_specs_for_entity(
-            marker_specs, all_facts, ent.entity_id
+            marker_specs, all_facts, ent.entity_id, owner_orgs=stub_owners
         )
         for ms in eff_specs:
             if not is_marker_spec_allowed_for_org(ms, all_facts, eff_org):
@@ -384,12 +387,17 @@ async def disambiguate_document_candidates(
                 canon_de, _ = await relational.resolve_entity_chain(
                     de.entity_id, use_primary=True
                 )
-                disallowed_de = not await _is_policy_entity_allowed(
-                    relational, raw_de, doc, for_doc_ownership=True
-                ) or (
-                    canon_de is not None
-                    and not await _is_policy_entity_allowed(
-                        relational, canon_de, doc, for_doc_ownership=True
+                disallowed_de = (
+                    raw_de.entity_type != de.entity_type
+                    or (canon_de is not None and canon_de.entity_type != de.entity_type)
+                    or not await _is_policy_entity_allowed(
+                        relational, raw_de, doc, for_doc_ownership=True
+                    )
+                    or (
+                        canon_de is not None
+                        and not await _is_policy_entity_allowed(
+                            relational, canon_de, doc, for_doc_ownership=True
+                        )
                     )
                 )
                 if disallowed_de:
@@ -623,26 +631,38 @@ async def disambiguate_document_candidates(
             raw_ext_map = await relational.get_entities_by_ids([eid], use_primary=True)
             raw_ext = raw_ext_map.get(eid)
             canon_ext, _ = await relational.resolve_entity_chain(eid, use_primary=True)
-            if canon_ext is not None:
+            if raw_ext is not None or canon_ext is not None:
                 if (
-                    raw_ext is None
-                    or await _is_policy_entity_allowed(
-                        relational, raw_ext, doc, for_doc_ownership=True
+                    canon_ext is not None
+                    and canon_ext.entity_type == ext_etype
+                    and (
+                        raw_ext is None
+                        or (
+                            raw_ext.entity_type == ext_etype
+                            and await _is_policy_entity_allowed(
+                                relational, raw_ext, doc, for_doc_ownership=True
+                            )
+                        )
                     )
-                ) and await _is_policy_entity_allowed(
-                    relational, canon_ext, doc, for_doc_ownership=True
+                    and await _is_policy_entity_allowed(
+                        relational, canon_ext, doc, for_doc_ownership=True
+                    )
                 ):
                     provisional_ext_policy_by_key[(ext_etype, norm_name)] = canon_ext.entity_id
                     entities_by_id.setdefault(canon_ext.entity_id, canon_ext)
                     return canon_ext.entity_id
-                ext_doc_key = f"{ext_doc_key}_{uuid7_hex()[:8]}"
-                eid = (
-                    make_entity_id(
-                        EntityType.CLAUSE.value, doc_id=ext_doc_key, section_path=norm_name
+                base_ext_doc_key = ext_doc_key
+                while True:
+                    ext_doc_key = f"{base_ext_doc_key}_{uuid7_hex()[:8]}"
+                    eid = (
+                        make_entity_id(
+                            EntityType.CLAUSE.value, doc_id=ext_doc_key, section_path=norm_name
+                        )
+                        if ext_etype == EntityType.CLAUSE.value
+                        else make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
                     )
-                    if ext_etype == EntityType.CLAUSE.value
-                    else make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
-                )
+                    if not await relational.get_entities_by_ids([eid], use_primary=True):
+                        break
             provisional_ext_policy_by_key[(ext_etype, norm_name)] = eid
             entities_by_id.setdefault(
                 eid,
@@ -980,14 +1000,22 @@ async def disambiguate_document_candidates(
                     raw_prov_map = await relational.get_entities_by_ids([tgt_eid], use_primary=True)
                     raw_prov = raw_prov_map.get(tgt_eid)
                     canon_prov, _ = await relational.resolve_entity_chain(tgt_eid, use_primary=True)
-                    if canon_prov is not None:
+                    if raw_prov is not None or canon_prov is not None:
                         if (
-                            raw_prov is None
-                            or await _is_policy_entity_allowed(
-                                relational, raw_prov, doc, for_doc_ownership=True
+                            canon_prov is not None
+                            and canon_prov.entity_type == EntityType.POLICY_DOC.value
+                            and (
+                                raw_prov is None
+                                or (
+                                    raw_prov.entity_type == EntityType.POLICY_DOC.value
+                                    and await _is_policy_entity_allowed(
+                                        relational, raw_prov, doc, for_doc_ownership=True
+                                    )
+                                )
                             )
-                        ) and await _is_policy_entity_allowed(
-                            relational, canon_prov, doc, for_doc_ownership=True
+                            and await _is_policy_entity_allowed(
+                                relational, canon_prov, doc, for_doc_ownership=True
+                            )
                         ):
                             tgt_eid = canon_prov.entity_id
                             provisional_ref_policy_by_key[ref_key] = tgt_eid
@@ -995,10 +1023,16 @@ async def disambiguate_document_candidates(
                             hit_cids = []
                             target_doc_id_val = ""
                         else:
-                            prov_doc_token = f"{prov_doc_token}_{uuid7_hex()[:8]}"
-                            tgt_eid = make_entity_id(
-                                EntityType.POLICY_DOC.value, doc_id=prov_doc_token
-                            )
+                            base_prov_token = prov_doc_token
+                            while True:
+                                prov_doc_token = f"{base_prov_token}_{uuid7_hex()[:8]}"
+                                tgt_eid = make_entity_id(
+                                    EntityType.POLICY_DOC.value, doc_id=prov_doc_token
+                                )
+                                if not await relational.get_entities_by_ids(
+                                    [tgt_eid], use_primary=True
+                                ):
+                                    break
                             canon_prov = None
                     if canon_prov is None:
                         aliases = [

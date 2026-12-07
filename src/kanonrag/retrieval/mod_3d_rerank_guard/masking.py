@@ -121,7 +121,10 @@ def sanitize_policy_entity_for_caller(
     if marker_specs:
         if related_facts is not None:
             marker_specs = expand_marker_specs_for_entity(
-                marker_specs, related_facts, ent.entity_id
+                marker_specs,
+                related_facts,
+                ent.entity_id,
+                owner_orgs=extract_entity_owner_orgs(ent.normalized_aliases),
             )
         facts_full_access = True
         for ms in marker_specs:

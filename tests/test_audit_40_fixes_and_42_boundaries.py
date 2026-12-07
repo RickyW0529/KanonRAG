@@ -18309,4 +18309,701 @@ async def test_r7_p1_2_archive_nonpublic_s3_s4_evicted_rows_without_oracle_and_p
         )
 
 
+@pytest.mark.asyncio
+async def test_r7_rev2_marker_lineage_isolation_crosstype_presquat_premerge_eviction_split_and_verified_kidnap_guard() -> None:
+    """Round 7 Reviewer Regressions:
+    1. R7-P0-2: Foreign `STRICT_ISOLATED` citation on an owning org's merged unindexed `PUBLIC_FULL` PolicyDoc never pollutes `expand_marker_specs_for_entity` (`owner_org_codes == []`, `ORG_B` update & MERGE -> 200 OK).
+    2. R7-P1-1: Cross-type pre-squatting (`entity_type="Company"`) at deterministic `prov_` / `ext_` PolicyDoc/Clause IDs across all 3 sites + `commit_internal_ingestion_batch` never binds `ORG_A` graph or triggers 422 DoS.
+    3. R7-P1-2: Pre-merge non-canonical `fact_id` `S-3` eviction + cross-org `PUBLIC_FULL` overwrite preserves canonical `n_fid` and keeps `ORG_B` active fact intact across `ORG_A` `SPLIT`; dead `S-3` evicted private rows never leak authority_rank suppression when no active overlaps exist; frozen `fca_...` archive rows reject `edges:mask(is_masked=False)` with 422; multi-cycle `S-3` archives coexist across `[t0, t1)` and `[t2, t3)`.
+    4. R7-P0-3: Block `MERGE` of global certified `VERIFIED` Company/Person into an uncertified `PROVISIONAL` stub (422) so global `cert_no` entities cannot be kidnapped into an org-private `OWNER_ORG:` stub.
+    5. R7-P0-1/P0-2: 3-hop mixed-org PolicyDoc `MERGE` + LIFO `SPLIT` (`ORG_A` stub -> `ORG_B` `pb1`, `ORG_B` `pb1 -> pb2`, LIFO `SPLIT` by `ORG_B` and `ORG_B`/`ORG_A`).
+    """
+    from kanonrag.core.codecs.ids import make_fact_id
+    from kanonrag.core.domain.models import DocumentRecord, EntityRecord
+    from kanonrag.ingestion.mod_1b_doc_pipeline.disambiguator import (
+        disambiguate_document_candidates,
+    )
+
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    app = create_app(runtime=rt)
+    w_roles = "ROLE_INGEST_WRITER,ROLE_KG_GOVERNOR,ROLE_ANALYST"
+    mid = rt.settings.active_embedding_model_id
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # 1. Merged unindexed PUBLIC_FULL PolicyDoc of ORG_B cited by ORG_C STRICT_ISOLATED -> ORG_B keeps ownership!
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_B", roles=w_roles, idem="r7rev2-b-seed"),
+                json={
+                    "batch_source": "R7_REV2",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_r7r2_sb1",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "乙未索引公开存根1",
+                        },
+                        {
+                            "entity_id": "ent_r7r2_pbu",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "乙未索引主公开指引",
+                        },
+                        {
+                            "entity_id": "ent_r7r2_anc",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "乙未索引锚点",
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r7r2_sb1",
+                            "obj_entity_id": "ent_r7r2_anc",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        },
+                        {
+                            "subj_entity_id": "ent_r7r2_pbu",
+                            "obj_entity_id": "ent_r7r2_anc",
+                            "rel_type": "SUPPLEMENTS",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        },
+                    ],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_B", roles=w_roles, idem="r7rev2-b-mrg-sb1"),
+                json={
+                    "action_type": "MERGE",
+                    "source_entity_id": "ent_r7r2_sb1",
+                    "target_entity_id": "ent_r7r2_pbu",
+                    "operator_id": "gov_b",
+                    "reason": "same_org_unidx_merge",
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_C", roles=w_roles, idem="r7rev2-c-strict-cite"),
+                json={
+                    "batch_source": "R7_REV2_C",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_r7r2_csec",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "丙绝密内部细则",
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r7r2_csec",
+                            "obj_entity_id": "ent_r7r2_pbu",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-02",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_C"],
+                            "effective_acl_roles": ["ROLE_ANALYST"],
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        await rt.sync_once()
+        pbu_emb = rt.storage.relational.graph_embeddings[mid][("ENTITY", "ent_r7r2_pbu")]  # type: ignore[attr-defined]
+        assert pbu_emb.visibility_tier == "PUBLIC_FULL"
+        assert pbu_emb.owner_org_codes == []
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_B", roles=w_roles, idem="r7rev2-b-upd-pbu"),
+                json={
+                    "batch_source": "R7_REV2",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_r7r2_pbu",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "乙未索引主公开指引（官方修订）",
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r7r2_pbu",
+                            "obj_entity_id": "ent_r7r2_anc",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-05",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+
+        # 2. Cross-type pre-squatting (`Company` at deterministic `prov_`/`ext_` PolicyDoc/Clause IDs across all 3 sites)
+        sq_prov = make_entity_id("PolicyDoc", doc_id="prov_ORG_A_跨类型抢注外规")
+        sq_ext_pol = make_entity_id("PolicyDoc", doc_id="ext_ORG_A_跨类型抢注制度")
+        sq_ext_cls = make_entity_id(
+            "Clause", doc_id="ext_ORG_A_跨类型抢注第五条", section_path="跨类型抢注第五条"
+        )
+        sq_rev_pol = make_entity_id("PolicyDoc", doc_id="ext_ORG_A_跨类型复核指引")
+        sq_set = {sq_prov, sq_ext_pol, sq_ext_cls, sq_rev_pol}
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_B", roles=w_roles, idem="r7rev2-b-xtype-squat"),
+                json={
+                    "batch_source": "R7_REV2_B",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": sq_prov,
+                            "entity_type": "Company",
+                            "canonical_name": "毒化抢注企业一",
+                        },
+                        {
+                            "entity_id": sq_ext_pol,
+                            "entity_type": "Company",
+                            "canonical_name": "毒化抢注企业二",
+                        },
+                        {
+                            "entity_id": sq_ext_cls,
+                            "entity_type": "Company",
+                            "canonical_name": "毒化抢注企业三",
+                        },
+                        {
+                            "entity_id": sq_rev_pol,
+                            "entity_type": "Company",
+                            "canonical_name": "毒化抢注企业四",
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": sq_prov,
+                            "obj_entity_id": sq_ext_pol,
+                            "rel_type": "GUARANTEES",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_B"],
+                            "effective_acl_roles": ["ROLE_ANALYST"],
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+
+        now_dt = datetime.now(UTC)
+        doc_a = DocumentRecord(
+            doc_id="doc_r7r2_a",
+            doc_title="甲绝密风控办法",
+            masked_doc_title="内部办法",
+            doc_no=None,
+            doc_category="POLICY",
+            provenance_type="POLICY_ORIGINAL",
+            visibility_tier="STRICT_ISOLATED",
+            org_code="ORG_A",
+            acl_roles=["ROLE_ANALYST"],
+            ocr_confidence=1.0,
+            ingest_status="PARSING",
+            publish_date=date(2026, 2, 1),
+            valid_from=date(2026, 2, 1),
+            valid_to=None,
+            content_uri="s3://kb-raw-docs/raw/r7r2_a.md",
+            content_sha256="c" * 64,
+            ingested_at=now_dt,
+            invalidated_at=None,
+        )
+        da_ent = EntityRecord(
+            entity_id=make_entity_id("PolicyDoc", doc_id="doc_r7r2_a"),
+            entity_type="PolicyDoc",
+            canonical_name="甲绝密风控办法",
+            normalized_aliases=["DOC_ID:doc_r7r2_a"],
+            cert_no_hmac=None,
+            cert_no_cipher=None,
+            cert_no_masked=None,
+            risk_status="正常",
+            entity_status="VERIFIED",
+            merged_into_id=None,
+            ver_tli=1,
+            ver_lsn="0/1",
+            ver_seq=1,
+            created_at=now_dt,
+            updated_at=now_dt,
+        )
+        d_ents, d_facts = await disambiguate_document_candidates(
+            doc=doc_a,
+            verified_extractions=[
+                {
+                    "subj_name": "跨类型抢注制度",
+                    "subj_type": "PolicyDoc",
+                    "obj_name": "跨类型抢注第五条",
+                    "obj_type": "Clause",
+                    "rel_type": "REFERS_TO",
+                    "chunk_id": "chk_r7r2_1",
+                    "verbatim_quote": "引用条款。",
+                    "confidence": 0.95,
+                }
+            ],
+            doc_entities=[da_ent],
+            raw_ref_candidates=[
+                {
+                    "kind": "EXTERNAL",
+                    "subj_entity_id": da_ent.entity_id,
+                    "subj_chunk_id": "chk_r7r2_1",
+                    "target_title": "跨类型抢注外规",
+                    "target_doc_no": None,
+                    "target_clause": None,
+                    "rel_type": "REFERS_TO",
+                    "verbatim_quote": "参见外规。",
+                }
+            ],
+            relational=rt.storage.relational,
+            settings=rt.settings,
+        )
+        used_eids = (
+            {e.entity_id for e in d_ents}
+            | {f.subj_entity_id for f in d_facts}
+            | {f.obj_entity_id for f in d_facts}
+        )
+        assert used_eids.isdisjoint(sq_set)
+
+        async with rt.storage.relational.transaction() as tx:
+            rv_xtype = await tx.enqueue_review(
+                doc_id=None,
+                chunk_id=None,
+                candidate_json={
+                    "subj_name": "跨类型复核指引",
+                    "subj_type": "PolicyDoc",
+                    "obj_name": "甲新建合规指引",
+                    "obj_type": "PolicyDoc",
+                    "rel_type": "REFERS_TO",
+                    "authority_rank": 90,
+                    "valid_from": "2026-02-02",
+                    "effective_visibility_tier": "STRICT_ISOLATED",
+                    "owner_org_codes": ["ORG_A"],
+                    "effective_acl_roles": ["ROLE_ANALYST"],
+                },
+                nli_score=0.95,
+                trigger_reason="MANUAL_ESCALATION",
+            )
+        r_rv_xt = await client.post(
+            "/v1/governance/reviews:decide",
+            headers=_headers("ORG_A", roles=w_roles, idem="r7rev2-a-rev-xtype"),
+            json={
+                "review_id": rv_xtype.review_id,
+                "approve": True,
+                "operator_id": "gov_a",
+                "reason": "approve_xtype_squatted_ext",
+            },
+        )
+        assert r_rv_xt.status_code == 200
+
+        # 3. Pre-merge non-canonical fact_id S-3 eviction + cross-org overwrite + SPLIT integrity,
+        # dead S-3 rank non-oracle, frozen fca_... unmask guard (422), and multi-cycle fca_... coexistence!
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r7rev2-premerge-seed"),
+                json={
+                    "batch_source": "R7_REV2_A",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 50,
+                    "entities": [
+                        {
+                            "entity_id": "ent_r7r2_prov_p",
+                            "entity_type": "Person",
+                            "canonical_name": "韩代持",
+                        },
+                        {
+                            "entity_type": "Person",
+                            "canonical_name": "韩真身",
+                            "cert_no": "31010419850505913X",
+                        },
+                        {
+                            "entity_type": "Person",
+                            "canonical_name": "冯替任",
+                            "cert_no": "31010419860606914X",
+                        },
+                        {
+                            "entity_type": "Company",
+                            "canonical_name": "瀚海智造股份有限公司",
+                            "cert_no": "91310000727272926X",
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r7r2_prov_p",
+                            "obj_cert_no": "91310000727272926X",
+                            "obj_entity_type": "Company",
+                            "rel_type": "LEGAL_REP_OF",
+                            "valid_from": "2026-01-01",
+                            "authority_rank": 50,
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_A"],
+                            "effective_acl_roles": ["ROLE_ANALYST"],
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        p_ver = next(
+            e.entity_id
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+            if e.canonical_name == "韩真身"
+        )
+        p_rep = next(
+            e.entity_id
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+            if e.canonical_name == "冯替任"
+        )
+        c_co = next(
+            e.entity_id
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+            if e.canonical_name == "瀚海智造股份有限公司"
+        )
+        rm_pm = await client.post(
+            "/v1/governance/entities:merge",
+            headers=_headers("ORG_A", roles=w_roles, idem="r7rev2-premerge-mrg"),
+            json={
+                "action_type": "MERGE",
+                "source_entity_id": "ent_r7r2_prov_p",
+                "target_entity_id": p_ver,
+                "operator_id": "gov_a",
+                "reason": "merge_prov_person",
+            },
+        )
+        assert rm_pm.status_code == 200
+
+        # S-3 evict migrated non-canonical fact, then ORG_B writes rank=100 PUBLIC_FULL (p_ver -> c_co), then ORG_A SPLITs!
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r7rev2-premerge-evict"),
+                json={
+                    "batch_source": "R7_REV2_A",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 80,
+                    "entities": [],
+                    "facts": [
+                        {
+                            "subj_entity_id": p_rep,
+                            "obj_entity_id": c_co,
+                            "rel_type": "LEGAL_REP_OF",
+                            "valid_from": "2026-01-01",
+                            "authority_rank": 80,
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_B", roles=w_roles, idem="r7rev2-premerge-orgb"),
+                json={
+                    "batch_source": "R7_REV2_B",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 100,
+                    "entities": [],
+                    "facts": [
+                        {
+                            "subj_entity_id": p_ver,
+                            "obj_entity_id": c_co,
+                            "rel_type": "LEGAL_REP_OF",
+                            "valid_from": "2026-01-01",
+                            "authority_rank": 100,
+                            "verbatim_quote": "乙权威工商核准法人韩真身",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_A", roles=w_roles, idem="r7rev2-premerge-split"),
+                json={
+                    "action_type": "SPLIT",
+                    "source_entity_id": "ent_r7r2_prov_p",
+                    "parent_merge_id": rm_pm.json()["lineage_id"],
+                    "operator_id": "gov_a",
+                    "reason": "split_prov_person",
+                },
+            )
+        ).status_code == 200
+        canon_pver_fid = make_fact_id(
+            p_ver, "LEGAL_REP_OF", "", c_co, "", "2026-01-01", "TARGET_EXCLUSIVE"
+        )
+        orgb_live = rt.storage.relational.facts[canon_pver_fid]  # type: ignore[attr-defined]
+        assert orgb_live.is_masked is False
+        assert orgb_live.subj_entity_id == p_ver
+        assert orgb_live.verbatim_quote == "乙权威工商核准法人韩真身"
+
+        # Multi-cycle S-3 eviction + cross-org overwrite + dead S-3 rank non-oracle + frozen fca_... unmask guard (422)
+        assert (
+            await client.post(
+                "/v1/governance/edges:mask",
+                headers=_headers("ORG_B", roles=w_roles, idem="r7rev2-mask-live-1"),
+                json={
+                    "fact_ids": [canon_pver_fid],
+                    "is_masked": True,
+                    "operator_id": "gov_b",
+                    "reason": "mask_live_pver",
+                },
+            )
+        ).status_code == 200
+        # p_rep -> c_co was rank=80 S-3 evicted (NOT __gov_masked__) and now 0 active overlaps exist: ORG_C rank=60 write succeeds!
+        r_c60 = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_C", roles=w_roles, idem="r7rev2-c60-after-s3"),
+            json={
+                "batch_source": "R7_REV2_C",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 60,
+                "entities": [],
+                "facts": [
+                    {
+                        "subj_entity_id": p_rep,
+                        "obj_entity_id": c_co,
+                        "rel_type": "LEGAL_REP_OF",
+                        "valid_from": "2026-01-01",
+                        "authority_rank": 60,
+                        "verbatim_quote": "丙低秩补录法人冯替任",
+                        "effective_visibility_tier": "STRICT_ISOLATED",
+                        "owner_org_codes": ["ORG_C"],
+                        "effective_acl_roles": ["ROLE_ANALYST"],
+                    }
+                ],
+            },
+        )
+        assert r_c60.status_code == 200
+        assert r_c60.json()["upserted_fact_count"] == 1
+        assert r_c60.json()["suppressed_to_review_count"] == 0
+
+        # Second cycle: S-3 evict ORG_C's p_rep -> c_co and overwrite with ORG_A rank=90 PUBLIC_FULL -> 2 distinct fca_... archives coexist!
+        assert (
+            await client.post(
+                "/v1/governance/edges:mask",
+                headers=_headers("ORG_B", roles=w_roles, idem="r7rev2-unmask-live-1"),
+                json={
+                    "fact_ids": [canon_pver_fid],
+                    "is_masked": False,
+                    "operator_id": "gov_b",
+                    "reason": "unmask_first",
+                },
+            )
+        ).status_code == 422  # conflicts with ORG_C's active p_rep -> c_co
+        # Evict ORG_C's p_rep -> c_co via a third person, then ORG_A writes p_rep -> c_co PUBLIC_FULL
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r7rev2-p3-evict"),
+                json={
+                    "batch_source": "R7_REV2_A",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 70,
+                    "entities": [
+                        {
+                            "entity_type": "Person",
+                            "canonical_name": "陈过渡",
+                            "cert_no": "31010419870707915X",
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "subj_cert_no": "31010419870707915X",
+                            "subj_entity_type": "Person",
+                            "obj_entity_id": c_co,
+                            "rel_type": "LEGAL_REP_OF",
+                            "valid_from": "2026-01-01",
+                            "authority_rank": 70,
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r7rev2-prep-cycle2"),
+                json={
+                    "batch_source": "R7_REV2_A",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [],
+                    "facts": [
+                        {
+                            "subj_entity_id": p_rep,
+                            "obj_entity_id": c_co,
+                            "rel_type": "LEGAL_REP_OF",
+                            "valid_from": "2026-01-01",
+                            "authority_rank": 90,
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        prep_fcas = [
+            f
+            for f in rt.storage.relational.facts.values()  # type: ignore[attr-defined]
+            if f.fact_id.startswith("fca_")
+            and f.subj_entity_id == p_rep
+            and f.obj_entity_id == c_co
+        ]
+        assert len(prep_fcas) == 2
+        c_fca = next(f for f in prep_fcas if f.owner_org_codes == ["ORG_C"])
+        # Frozen fca_... archive rows cannot be resurrected via edges:mask(is_masked=False) -> 422!
+        assert (
+            await client.post(
+                "/v1/governance/edges:mask",
+                headers=_headers("ORG_C", roles=w_roles, idem="r7rev2-unmask-fca-422"),
+                json={
+                    "fact_ids": [c_fca.fact_id],
+                    "is_masked": False,
+                    "operator_id": "gov_c",
+                    "reason": "attempt_resurrect_fca",
+                },
+            )
+        ).status_code == 422
+
+        # 4. Block kidnapping global VERIFIED certified Company into ORG_A's PROVISIONAL stub (422)
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_A", roles=w_roles, idem="r7rev2-kidnap-ver-422"),
+                json={
+                    "action_type": "MERGE",
+                    "source_entity_id": p_ver,
+                    "target_entity_id": "ent_r7r2_prov_p",
+                    "operator_id": "gov_a",
+                    "reason": "kidnap_certified_into_provisional",
+                },
+            )
+        ).status_code == 422
+
+        # 5. 3-hop mixed-org PolicyDoc MERGE + LIFO SPLIT (`ORG_A` stub -> `ORG_B` `pb1`, `ORG_B` `pb1 -> pb2`, LIFO SPLIT)
+        md1 = "第一章 总则\n\n第一条 乙一制度。\n".encode()
+        md2 = "第一章 总则\n\n第一条 乙二制度。\n".encode()
+        u1 = await rt.storage.objects.put_object("kb-raw-docs", "raw/r7r2_b1.md", md1)
+        u2 = await rt.storage.objects.put_object("kb-raw-docs", "raw/r7r2_b2.md", md2)
+        for did, tit, u, raw in (
+            ("doc_r7r2_b1", "乙一制度", u1, md1),
+            ("doc_r7r2_b2", "乙二制度", u2, md2),
+        ):
+            assert (
+                await client.post(
+                    "/v1/ingestion/documents",
+                    headers=_headers("ORG_B", roles=w_roles, idem=f"r7rev2-{did}"),
+                    json={
+                        "doc_id": did,
+                        "doc_title": tit,
+                        "masked_doc_title": "公开制度",
+                        "doc_category": "POLICY",
+                        "provenance_type": "POLICY_ORIGINAL",
+                        "visibility_tier": "PUBLIC_FULL",
+                        "org_code": "ORG_B",
+                        "acl_roles": ["ROLE_ANALYST"],
+                        "publish_date": "2026-01-01",
+                        "valid_from": "2026-01-01",
+                        "content_uri": u,
+                        "content_sha256": hashlib.sha256(raw).hexdigest(),
+                    },
+                )
+            ).status_code in (200, 202)
+        await rt.sync_once()
+        pb1 = make_entity_id("PolicyDoc", doc_id="doc_r7r2_b1")
+        pb2 = make_entity_id("PolicyDoc", doc_id="doc_r7r2_b2")
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r7rev2-3hop-sa"),
+                json={
+                    "batch_source": "R7_REV2_A",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_r7r2_3hop_sa",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "甲三跳公开外规存根",
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r7r2_3hop_sa",
+                            "obj_entity_id": pb2,
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        rm_3h_1 = await client.post(
+            "/v1/governance/entities:merge",
+            headers=_headers("ORG_A", roles=w_roles, idem="r7rev2-3hop-m1"),
+            json={
+                "action_type": "MERGE",
+                "source_entity_id": "ent_r7r2_3hop_sa",
+                "target_entity_id": pb1,
+                "operator_id": "gov_a",
+                "reason": "sa_into_pb1",
+            },
+        )
+        assert rm_3h_1.status_code == 200
+        rm_3h_2 = await client.post(
+            "/v1/governance/entities:merge",
+            headers=_headers("ORG_B", roles=w_roles, idem="r7rev2-3hop-m2"),
+            json={
+                "action_type": "MERGE",
+                "source_entity_id": pb1,
+                "target_entity_id": pb2,
+                "operator_id": "gov_b",
+                "reason": "pb1_into_pb2",
+            },
+        )
+        assert rm_3h_2.status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_B", roles=w_roles, idem="r7rev2-3hop-s2"),
+                json={
+                    "action_type": "SPLIT",
+                    "source_entity_id": pb1,
+                    "parent_merge_id": rm_3h_2.json()["lineage_id"],
+                    "operator_id": "gov_b",
+                    "reason": "lifo_split_pb1_pb2",
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_B", roles=w_roles, idem="r7rev2-3hop-s1"),
+                json={
+                    "action_type": "SPLIT",
+                    "source_entity_id": "ent_r7r2_3hop_sa",
+                    "parent_merge_id": rm_3h_1.json()["lineage_id"],
+                    "operator_id": "gov_b",
+                    "reason": "target_owner_lifo_split_sa_pb1",
+                },
+            )
+        ).status_code == 200
 
