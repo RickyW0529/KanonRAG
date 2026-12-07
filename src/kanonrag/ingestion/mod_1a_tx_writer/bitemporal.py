@@ -254,22 +254,31 @@ def derive_marker_spec_visibility(
         if m_unmasked:
             dyn_vis = _derive_fact_pool_union_visibility(m_unmasked)
             return intersect_visibility_triplets(m_tr, dyn_vis) if m_tr is not None else dyn_vis
-        m_clue_self = [
+        m_pub_or_clue_self = [
             f
             for f in m_related
             if f.is_masked
             and bool((f.chunk_evidence_map or {}).get("__merge_self_masked__"))
-            and f.effective_visibility_tier == VisibilityTier.CROSS_ORG_CLUE.value
+            and not bool((f.chunk_evidence_map or {}).get("__gov_masked__"))
+            and f.effective_visibility_tier
+            in (
+                VisibilityTier.CROSS_ORG_CLUE.value,
+                VisibilityTier.PUBLIC_FULL.value,
+            )
         ]
         if (
             m_tr is not None
-            and m_tr[0] == VisibilityTier.CROSS_ORG_CLUE.value
-            and m_clue_self
-        ):
-            dyn_clue = _derive_fact_pool_union_visibility(
-                [replace(f, is_masked=False) for f in m_clue_self]
+            and m_tr[0]
+            in (
+                VisibilityTier.CROSS_ORG_CLUE.value,
+                VisibilityTier.PUBLIC_FULL.value,
             )
-            return intersect_visibility_triplets(m_tr, dyn_clue)
+            and m_pub_or_clue_self
+        ):
+            dyn_self = _derive_fact_pool_union_visibility(
+                [replace(f, is_masked=False) for f in m_pub_or_clue_self]
+            )
+            return intersect_visibility_triplets(m_tr, dyn_self)
         fb_orgs = sorted(
             {o for f in m_related for o in _extract_fact_fallback_orgs(f)}
             | ({o for o in m_tr[1] if o} if m_tr is not None else set())
@@ -742,7 +751,13 @@ async def is_provisional_entity_allowed_for_org_in_tx(
                         mf = await tx.get_fact(mfid)
                         if (
                             mf is not None
-                            and not mf.is_masked
+                            and (
+                                not mf.is_masked
+                                or (
+                                    bool((mf.chunk_evidence_map or {}).get("__merge_self_masked__"))
+                                    and not bool((mf.chunk_evidence_map or {}).get("__gov_masked__"))
+                                )
+                            )
                             and mf.effective_visibility_tier
                             == VisibilityTier.PUBLIC_FULL.value
                         ):
@@ -840,7 +855,13 @@ async def is_provisional_entity_allowed_for_org_ro(
                         else {}
                     )
                     if not any(
-                        not mf.is_masked
+                        (
+                            not mf.is_masked
+                            or (
+                                bool((mf.chunk_evidence_map or {}).get("__merge_self_masked__"))
+                                and not bool((mf.chunk_evidence_map or {}).get("__gov_masked__"))
+                            )
+                        )
                         and mf.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
                         for mf in fetched_mfs.values()
                     ):
@@ -1140,7 +1161,8 @@ async def cap_visibility_by_policy_endpoints(
             continue
         ep_vis, _ = await resolve_policy_backing_doc_in_tx(tx, ent)
         if ep_vis is not None:
-            cur = intersect_visibility_triplets(cur, ep_vis)
+            if ep_vis[0] != VisibilityTier.PUBLIC_FULL.value:
+                cur = intersect_visibility_triplets(cur, ep_vis)
             continue
         # Unmerged unindexed policy defense-in-depth: a cross-org citation cannot upgrade an existing
         # STRICT_ISOLATED / CROSS_ORG_CLUE policy's visibility to PUBLIC_FULL.

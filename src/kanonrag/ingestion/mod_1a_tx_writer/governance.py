@@ -1779,15 +1779,33 @@ async def execute_entity_merge_or_split_in_tx(
         # Keep `SELF_MASKED` / `TARGET_MASKED` / pre-masked fact IDs in `m_fids` (and never coerce `[]` to `None`)
         # so when all `m_fids` of a lineage are masked, `derive_marker_spec_visibility` downgrades to `STRICT_ISOLATED`!
         existing_tgt_names = {tgt.canonical_name} | set(tgt.normalized_aliases)
-        t_has_own_owner_org = bool(extract_entity_owner_orgs(tgt.normalized_aliases))
+        t_owners_mrg = extract_entity_owner_orgs(tgt.normalized_aliases)
+        t_has_own_owner_org = bool(t_owners_mrg)
         t_is_empty_stub = (
             not t_facts
             and (not t_has_substance if tgt.entity_type in ("PolicyDoc", "Clause") else True)
             and not t_has_own_owner_org
         )
-        t_is_indexed_pol = tgt.entity_type in ("PolicyDoc", "Clause") and bool(
-            extract_policy_doc_ids(tgt.normalized_aliases)
-        ) and not t_own_unidx
+        t_has_indexed_doc = tgt.entity_type in ("PolicyDoc", "Clause") and (
+            bool(t_dmap)
+            or (bool(extract_policy_doc_ids(tgt.normalized_aliases)) and not t_own_unidx)
+        )
+        t_has_foreign_target_owner = (
+            tgt.entity_type in ("PolicyDoc", "Clause")
+            and bool(caller_org)
+            and (
+                any(d.org_code != caller_org for d in t_dmap.values())
+                or any(o != caller_org for o in t_owners_mrg)
+                or (
+                    not t_owners_mrg
+                    and any(
+                        did.startswith(("ext_", "prov_"))
+                        and not is_own_ext_or_prov_doc_id(did, caller_org)
+                        for did in t_dids
+                    )
+                )
+            )
+        )
         cand_names: list[str] = (
             []
             if has_internal_alias_prefix(src.canonical_name)
@@ -1810,13 +1828,25 @@ async def execute_entity_merge_or_split_in_tx(
                 and raw_al.startswith(("DOC_ID:", "CLAUSE:"))
             ):
                 continue
-            if t_is_indexed_pol and raw_al.startswith(("DOC_ID:", "CLAUSE:")):
+            if tgt.entity_type in ("PolicyDoc", "Clause") and raw_al.startswith(
+                ("DOC_ID:", "CLAUSE:")
+            ):
                 al_did = (
                     raw_al.split(":", 1)[1]
                     if raw_al.startswith("DOC_ID:")
                     else (raw_al.split(":", 2)[1] if len(raw_al.split(":", 2)) >= 2 else "")
                 )
-                if al_did.startswith(("ext_", "prov_")) or al_did not in s_dmap:
+                if t_has_foreign_target_owner:
+                    continue
+                if t_has_indexed_doc and (
+                    al_did.startswith(("ext_", "prov_")) or al_did not in s_dmap
+                ):
+                    continue
+                if (
+                    caller_org is not None
+                    and al_did.startswith(("ext_", "prov_"))
+                    and not is_own_ext_or_prov_doc_id(al_did, caller_org)
+                ):
                     continue
             cand_names.append(raw_al)
 
@@ -2011,8 +2041,15 @@ async def execute_entity_merge_or_split_in_tx(
 
             src_unm = [sf for sf in src_mig_facts if not sf.is_masked]
             src_has_unm_pub = any(
-                sf.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
-                for sf in src_unm
+                (
+                    not sf.is_masked
+                    or (
+                        bool((sf.chunk_evidence_map or {}).get("__merge_self_masked__"))
+                        and not bool((sf.chunk_evidence_map or {}).get("__gov_masked__"))
+                    )
+                )
+                and sf.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                for sf in src_mig_facts
             )
             src_has_non_pub = any(
                 sf.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
@@ -2527,20 +2564,73 @@ async def _is_policy_entity_allowed_for_doc(
         eff_specs = expand_marker_specs_for_entity(
             marker_specs, all_efacts, ent_probe.entity_id
         )
+        has_own_primary_policy = bool(eff_org) and (
+            (bool(dmap) and all(d.org_code == eff_org for d in dmap.values()))
+            or (
+                bool(stub_owners)
+                and eff_org in stub_owners
+                and not any(o != eff_org for o in stub_owners)
+            )
+            or (
+                not dmap
+                and not stub_owners
+                and bool(doc_ids)
+                and all(is_own_ext_or_prov_doc_id(did, eff_org) for did in doc_ids)
+            )
+        )
         for ms in eff_specs:
             if not is_marker_spec_allowed_for_org(ms, all_efacts, eff_org):
                 return False
-            if for_doc_ownership and ms[1] is not None and any(
-                o != eff_org for o in ms[1][1]
-            ):
-                return False
-        if for_doc_ownership and any(
-            not f.is_masked
-            and f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
-            and not (bool(eff_org) and eff_org in f.owner_org_codes)
-            for f in all_efacts
-        ):
-            return False
+            if for_doc_ownership:
+                ms_tier, ms_orgs, _ = derive_marker_spec_visibility(ms, all_efacts)
+                ms_is_pub = ms_tier == VisibilityTier.PUBLIC_FULL.value and (
+                    ms[1] is None or ms[1][0] == VisibilityTier.PUBLIC_FULL.value
+                )
+                if not ms_is_pub:
+                    if (
+                        not eff_org
+                        or any(o != eff_org for o in ms_orgs)
+                        or (ms[1] is not None and any(o != eff_org for o in ms[1][1]))
+                    ):
+                        return False
+                elif not has_own_primary_policy:
+                    if ms[1] is not None and any(o != eff_org for o in ms[1][1]):
+                        return False
+                    if not (
+                        bool(eff_org)
+                        and bool(all_efacts)
+                        and all(
+                            [
+                                eff_org in f.owner_org_codes
+                                or await does_org_own_fact_in_tx(tx, f, eff_org)
+                                for f in all_efacts
+                            ]
+                        )
+                    ):
+                        return False
+                elif (
+                    ms[0] == ent_probe.entity_id
+                    and ms[1] is not None
+                    and any(o != eff_org for o in ms[1][1])
+                ):
+                    return False
+        if for_doc_ownership:
+            for f in all_efacts:
+                if (
+                    f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
+                    or (f.base_visibility_tier not in (None, VisibilityTier.PUBLIC_FULL.value))
+                    or (
+                        f.is_masked
+                        and bool((f.chunk_evidence_map or {}).get("__gov_masked__"))
+                    )
+                ) and not (
+                    bool(eff_org)
+                    and (
+                        eff_org in f.owner_org_codes
+                        or await does_org_own_fact_in_tx(tx, f, eff_org)
+                    )
+                ):
+                    return False
 
     if ent_probe.entity_status == EntityStatus.MERGED.value:
         own_facts = await tx.list_facts_for_entity(ent_probe.entity_id)
@@ -2575,7 +2665,13 @@ async def _is_policy_entity_allowed_for_doc(
                     mf = await tx.get_fact(mfid)
                     if (
                         mf is not None
-                        and not mf.is_masked
+                        and (
+                            not mf.is_masked
+                            or (
+                                bool((mf.chunk_evidence_map or {}).get("__merge_self_masked__"))
+                                and not bool((mf.chunk_evidence_map or {}).get("__gov_masked__"))
+                            )
+                        )
                         and mf.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
                     ):
                         has_pub_mig = True

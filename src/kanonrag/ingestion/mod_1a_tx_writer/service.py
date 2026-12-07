@@ -1378,6 +1378,16 @@ class Mod1ATransactionService:
                     incoming_aliases: list[str],
                     incoming_cert_hmac: str | None = None,
                 ) -> None:
+                    req_etype = e_payload.get("entity_type")
+                    if req_etype and chk_ent.entity_type != req_etype:
+                        raise KanonError(
+                            code=ErrorCode.INVALID_ARGUMENT,
+                            message=(
+                                f"Entity {chk_ent.entity_id!r} has entity_type={chk_ent.entity_type!r}; "
+                                f"cannot submit as {req_etype!r}"
+                            ),
+                            trace_id=ctx.trace_id,
+                        )
                     if chk_ent.entity_type in (
                         "PolicyDoc",
                         "Clause",
@@ -1429,6 +1439,10 @@ class Mod1ATransactionService:
                                 and eff_in_cert_hmac != chk_ent.cert_no_hmac
                             )
                             or e_payload.get("risk_status", "正常") != chk_ent.risk_status
+                            or (
+                                e_payload.get("entity_status") is not None
+                                and e_payload.get("entity_status") != chk_ent.entity_status
+                            )
                         )
                         if is_unc_chk or is_mutating:
                             raise KanonError(
@@ -1456,6 +1470,12 @@ class Mod1ATransactionService:
 
                 for e_in in raw_entities:
                     etype = e_in["entity_type"]
+                    if etype not in ("Company", "Person", "PolicyDoc", "Clause"):
+                        raise KanonError(
+                            code=ErrorCode.INVALID_ARGUMENT,
+                            message=f"Unsupported entity_type: {etype!r}",
+                            trace_id=ctx.trace_id,
+                        )
                     if has_internal_alias_prefix(e_in.get("canonical_name", "")):
                         raise KanonError(
                             code=ErrorCode.INVALID_ARGUMENT,
@@ -1492,6 +1512,21 @@ class Mod1ATransactionService:
                                         message="PolicyDoc/Clause DOC_ID:/CLAUSE: aliases must use exact ASCII uppercase prefix",
                                         trace_id=ctx.trace_id,
                                     )
+                                if stripped_al.startswith("DOC_ID:"):
+                                    if not stripped_al[7:].strip():
+                                        raise KanonError(
+                                            code=ErrorCode.INVALID_ARGUMENT,
+                                            message="DOC_ID: alias must include a non-empty doc_id",
+                                            trace_id=ctx.trace_id,
+                                        )
+                                else:
+                                    cls_parts = stripped_al.split(":", 2)
+                                    if len(cls_parts) < 2 or not cls_parts[1].strip():
+                                        raise KanonError(
+                                            code=ErrorCode.INVALID_ARGUMENT,
+                                            message="CLAUSE: alias must include a non-empty doc_id",
+                                            trace_id=ctx.trace_id,
+                                        )
                                 in_aliases.append(stripped_al)
                             else:
                                 in_aliases.append(al)
@@ -1555,10 +1590,20 @@ class Mod1ATransactionService:
                         ) from exc
 
                     existing_ent = prepared_by_id.get(eid) or await tx.get_entity(eid)
-                    if existing_ent is not None and eid not in new_entities_by_id:
-                        await _assert_entity_batch_ownership(
-                            existing_ent, e_in, in_aliases, cert_hmac
-                        )
+                    if existing_ent is not None:
+                        if existing_ent.entity_type != etype:
+                            raise KanonError(
+                                code=ErrorCode.INVALID_ARGUMENT,
+                                message=(
+                                    f"Entity {existing_ent.entity_id!r} has entity_type={existing_ent.entity_type!r}; "
+                                    f"cannot submit as {etype!r}"
+                                ),
+                                trace_id=ctx.trace_id,
+                            )
+                        if eid not in new_entities_by_id:
+                            await _assert_entity_batch_ownership(
+                                existing_ent, e_in, in_aliases, cert_hmac
+                            )
                     eff_cert_hmac = cert_hmac or (
                         existing_ent.cert_no_hmac if existing_ent else None
                     )
@@ -1924,7 +1969,13 @@ class Mod1ATransactionService:
                     merged_le_al = sorted(
                         set(le.normalized_aliases) | set(prep.normalized_aliases)
                     )
-                    if le.entity_type in ("PolicyDoc", "Clause"):
+                    if le.entity_type in ("Company", "Person"):
+                        merged_le_al = [
+                            al
+                            for al in merged_le_al
+                            if not has_internal_alias_prefix(al) or al.startswith("OWNER_ORG:")
+                        ]
+                    elif le.entity_type in ("PolicyDoc", "Clause"):
                         merged_le_al = sorted(normalize_policy_doc_id_aliases(merged_le_al))
                     le.normalized_aliases = merged_le_al
                     le.cert_no_hmac = prep.cert_no_hmac or le.cert_no_hmac
@@ -2427,25 +2478,42 @@ class Mod1ATransactionService:
                         and res_be_id != ent.entity_id
                     ):
                         batch_entity_remap[ent.entity_id] = res_be_id
-                        merged_tgt_al = list(res_be.normalized_aliases)
-                        for al in (
-                            *(
-                                []
-                                if has_internal_alias_prefix(ent.canonical_name)
-                                else [ent.canonical_name]
-                            ),
-                            *ent.normalized_aliases,
-                        ):
-                            if has_internal_alias_prefix(al) and not al.startswith(
-                                INTERNAL_ENTITY_ALIAS_PREFIXES
+                        res_be_owned_by_doc_org = is_own_doc_ent or await _is_policy_entity_allowed_for_doc(
+                            tx,
+                            res_be,
+                            doc,
+                            caller_org=doc.org_code,
+                            for_doc_ownership=True,
+                        )
+                        if res_be_owned_by_doc_org:
+                            merged_tgt_al = list(res_be.normalized_aliases)
+                            tgt_has_owner = bool(extract_entity_owner_orgs(merged_tgt_al))
+                            for al in (
+                                *(
+                                    []
+                                    if has_internal_alias_prefix(ent.canonical_name)
+                                    else [ent.canonical_name]
+                                ),
+                                *ent.normalized_aliases,
                             ):
-                                continue
-                            if al and al != res_be.canonical_name and al not in merged_tgt_al:
-                                merged_tgt_al.append(al)
-                        res_be.normalized_aliases = normalize_policy_doc_id_aliases(merged_tgt_al)
-                        batch_ents_by_id[res_be_id] = res_be
+                                if has_internal_alias_prefix(al):
+                                    if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES):
+                                        continue
+                                    if al.startswith("UNINDEXED_POL:"):
+                                        continue
+                                    if al.startswith("OWNER_ORG:") and (
+                                        tgt_has_owner
+                                        or al != make_entity_owner_org_marker(doc.org_code)
+                                    ):
+                                        continue
+                                if al and al != res_be.canonical_name and al not in merged_tgt_al:
+                                    merged_tgt_al.append(al)
+                            res_be.normalized_aliases = normalize_policy_doc_id_aliases(
+                                merged_tgt_al
+                            )
+                            batch_ents_by_id[res_be_id] = res_be
+                            effective_batch_ent_ids.append(res_be_id)
                         involved_eids.add(res_be_id)
-                        effective_batch_ent_ids.append(res_be_id)
                         if is_own_doc_ent and res_be_id not in existing_doc_policy_eids:
                             existing_doc_policy_eids.add(res_be_id)
                             for pf in await tx.list_facts_for_entity(res_be_id):
@@ -2683,14 +2751,23 @@ class Mod1ATransactionService:
                 if le.entity_status == EntityStatus.MERGED.value:
                     continue
                 le_dids = extract_policy_doc_ids(le.normalized_aliases)
-                is_foreign_indexed_policy = (
+                is_foreign_policy = (
                     eid not in pending_new_batch_ents
                     and le.entity_type in ("PolicyDoc", "Clause")
                     and batch.doc_id not in le_dids
                     and eid not in existing_doc_policy_eids
-                    and any(not did.startswith(("ext_", "prov_")) for did in le_dids)
+                    and (
+                        any(not did.startswith(("ext_", "prov_")) for did in le_dids)
+                        or not await _is_policy_entity_allowed_for_doc(
+                            tx,
+                            le,
+                            doc,
+                            caller_org=doc.org_code,
+                            for_doc_ownership=True,
+                        )
+                    )
                 )
-                if not is_foreign_indexed_policy:
+                if not is_foreign_policy:
                     le.canonical_name = incoming.canonical_name
                     merged_b_al = sorted(
                         set(le.normalized_aliases) | set(incoming.normalized_aliases)

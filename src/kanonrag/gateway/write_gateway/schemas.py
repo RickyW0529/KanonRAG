@@ -202,6 +202,13 @@ class BatchEntityInput(BaseModel):
                         raise ValueError(
                             "PolicyDoc/Clause DOC_ID:/CLAUSE: aliases must use exact ASCII uppercase prefix"
                         )
+                    if stripped_al.startswith("DOC_ID:"):
+                        if not stripped_al[7:].strip():
+                            raise ValueError("DOC_ID: alias must include a non-empty doc_id")
+                    else:
+                        cls_parts = stripped_al.split(":", 2)
+                        if len(cls_parts) < 2 or not cls_parts[1].strip():
+                            raise ValueError("CLAUSE: alias must include a non-empty doc_id")
                     cleaned_aliases.append(stripped_al)
                 else:
                     cleaned_aliases.append(al)

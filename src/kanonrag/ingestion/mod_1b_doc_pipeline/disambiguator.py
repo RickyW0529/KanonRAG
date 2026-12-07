@@ -25,6 +25,7 @@ from kanonrag.core.domain.enums import DocCategory, EntityStatus, EntityType, Vi
 from kanonrag.core.domain.models import DocumentRecord, EntityRecord
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     CandidateFactInput,
+    derive_marker_spec_visibility,
     does_org_own_fact_ro,
     expand_marker_specs_for_entity,
     intersect_document_visibility,
@@ -137,16 +138,69 @@ async def _is_policy_entity_allowed(
         eff_specs = expand_marker_specs_for_entity(
             marker_specs, all_facts, ent.entity_id
         )
+        has_own_primary_pol = (
+            (bool(dmap) and all(d.org_code == eff_org for d in dmap.values()))
+            or (
+                bool(stub_owners)
+                and eff_org in stub_owners
+                and not any(o != eff_org for o in stub_owners)
+            )
+            or (
+                not dmap
+                and not stub_owners
+                and bool(doc_ids)
+                and all(is_own_ext_or_prov_doc_id(did, eff_org) for did in doc_ids)
+            )
+        )
         for ms in eff_specs:
             if not is_marker_spec_allowed_for_org(ms, all_facts, eff_org):
                 return False
-        if for_doc_ownership and any(
-            not f.is_masked
-            and f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
-            and eff_org not in f.owner_org_codes
-            for f in all_facts
-        ):
-            return False
+            if for_doc_ownership:
+                ms_tier, ms_orgs, _ = derive_marker_spec_visibility(ms, all_facts)
+                ms_is_pub = ms_tier == VisibilityTier.PUBLIC_FULL.value and (
+                    ms[1] is None or ms[1][0] == VisibilityTier.PUBLIC_FULL.value
+                )
+                if not ms_is_pub:
+                    if any(o != eff_org for o in ms_orgs) or (
+                        ms[1] is not None and any(o != eff_org for o in ms[1][1])
+                    ):
+                        return False
+                elif not has_own_primary_pol:
+                    if ms[1] is not None and any(o != eff_org for o in ms[1][1]):
+                        return False
+                    if not (
+                        bool(all_facts)
+                        and all(
+                            [
+                                eff_org in f.owner_org_codes
+                                or await does_org_own_fact_ro(
+                                    relational, f, eff_org, use_primary=True
+                                )
+                                for f in all_facts
+                            ]
+                        )
+                    ):
+                        return False
+                elif (
+                    ms[0] == ent.entity_id
+                    and ms[1] is not None
+                    and any(o != eff_org for o in ms[1][1])
+                ):
+                    return False
+        if for_doc_ownership:
+            for f in all_facts:
+                if (
+                    f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
+                    or (f.base_visibility_tier not in (None, VisibilityTier.PUBLIC_FULL.value))
+                    or (
+                        f.is_masked
+                        and bool((f.chunk_evidence_map or {}).get("__gov_masked__"))
+                    )
+                ) and not (
+                    eff_org in f.owner_org_codes
+                    or await does_org_own_fact_ro(relational, f, eff_org, use_primary=True)
+                ):
+                    return False
 
     if ent.entity_status == EntityStatus.MERGED.value:
         own_facts = await relational.list_facts_for_entities_ro(
@@ -326,6 +380,7 @@ async def disambiguate_document_candidates(
                     doc_ent_remap[de.entity_id] = canon_de.entity_id
                     tgt_de = entities_by_id.get(canon_de.entity_id, canon_de)
                     merged_al = list(tgt_de.normalized_aliases)
+                    tgt_de_has_owner = bool(extract_entity_owner_orgs(merged_al))
                     for al in (
                         *(
                             []
@@ -334,10 +389,16 @@ async def disambiguate_document_candidates(
                         ),
                         *de.normalized_aliases,
                     ):
-                        if has_internal_alias_prefix(al) and not al.startswith(
-                            INTERNAL_ENTITY_ALIAS_PREFIXES
-                        ):
-                            continue
+                        if has_internal_alias_prefix(al):
+                            if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES):
+                                continue
+                            if al.startswith("UNINDEXED_POL:"):
+                                continue
+                            if al.startswith("OWNER_ORG:") and (
+                                tgt_de_has_owner
+                                or al != make_entity_owner_org_marker(doc.org_code)
+                            ):
+                                continue
                         if al and al != tgt_de.canonical_name and al not in merged_al:
                             merged_al.append(al)
                     tgt_de.normalized_aliases = normalize_policy_doc_id_aliases(merged_al)
