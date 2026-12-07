@@ -493,7 +493,7 @@ class PostgresTxSession:
     ) -> list[FactRecord]:
         if not chunk_ids:
             return []
-        cond = "valid_to IS NULL" if active_only else "is_masked = FALSE"
+        cond = "valid_to IS NULL AND is_masked = FALSE" if active_only else "is_masked = FALSE"
         rows = await self._conn.fetch(
             f"""
             SELECT * FROM kb_canonical_facts
@@ -1879,7 +1879,7 @@ class PostgresRelationalStore:
             rows = await conn.fetch(
                 """
                 SELECT * FROM kb_canonical_facts
-                WHERE source_chunk_ids && $1::text[] AND valid_to IS NULL
+                WHERE source_chunk_ids && $1::text[] AND valid_to IS NULL AND is_masked = FALSE
                 """,
                 chunk_ids,
             )

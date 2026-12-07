@@ -167,10 +167,11 @@ class BatchEntityInput(BaseModel):
 
     @model_validator(mode="after")
     def _chk_entity_id_and_status(self) -> BatchEntityInput:
-        if self.entity_type in ("PolicyDoc", "Clause") and not (
-            self.entity_id and self.entity_id.strip()
-        ):
-            raise ValueError(f"entity_id is required when entity_type is {self.entity_type!r}")
+        if self.entity_type in ("PolicyDoc", "Clause"):
+            if self.cert_no is not None:
+                raise ValueError(f"{self.entity_type} entity cannot carry cert_no")
+            if not (self.entity_id and self.entity_id.strip()):
+                raise ValueError(f"entity_id is required when entity_type is {self.entity_type!r}")
         if self.entity_type in ("Company", "Person"):
             is_uncertified_new_or_prov = self.cert_no is None and (
                 not self.entity_id or self.entity_id.startswith("ent_prov_")

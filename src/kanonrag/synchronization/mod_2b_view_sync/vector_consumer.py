@@ -98,8 +98,8 @@ def desensitize_fact_for_semantic_index(
                 if san_m is None or san_m.canonical_name != ent.canonical_name:
                     return san_m.canonical_name if san_m is not None else default_mask
             elif any(
-                m_tr is None or m_tr[0] != VisibilityTier.PUBLIC_FULL.value
-                for _, m_tr, _ in marker_specs
+                m_tr is None or m_fids is not None or m_tr[0] != VisibilityTier.PUBLIC_FULL.value
+                for _, m_tr, m_fids in marker_specs
             ):
                 return default_mask
         elif facts_by_ent is not None and ent.entity_id in facts_by_ent:

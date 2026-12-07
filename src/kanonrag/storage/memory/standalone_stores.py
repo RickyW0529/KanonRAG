@@ -341,7 +341,8 @@ class _StandaloneTx:
         return [
             copy.deepcopy(f)
             for f in self.facts.values()
-            if (f.valid_to is None if active_only else not f.is_masked)
+            if not f.is_masked
+            and (not active_only or f.valid_to is None)
             and bool(cset.intersection(f.source_chunk_ids))
         ]
 
@@ -1035,7 +1036,9 @@ class InMemoryRelationalStore:
         return [
             copy.deepcopy(f)
             for f in self.facts.values()
-            if f.valid_to is None and bool(cset.intersection(f.source_chunk_ids))
+            if f.valid_to is None
+            and not f.is_masked
+            and bool(cset.intersection(f.source_chunk_ids))
         ]
 
     async def find_active_1_to_2_hop_org_matches(

@@ -63,6 +63,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.governance import (
     execute_mask_edges_in_tx,
     execute_review_decision_in_tx,
     execute_supersede_in_tx,
+    expand_transitive_policy_lock_eids_in_tx,
     recap_dependent_policy_facts_in_tx,
 )
 from kanonrag.ingestion.mod_1a_tx_writer.governance import (
@@ -269,28 +270,28 @@ class Mod1ATransactionService:
                         else await tx.get_entity(res_pe_eid)
                     )
                     pre_check_pairs.append((cand_pe, res_pe))
-                    if res_pe is not None and res_pe.entity_status != EntityStatus.MERGED.value:
-                        pre_owned_map[res_pe.entity_id] = res_pe
 
-                if existing is None and pre_check_pairs and not used_doc_override:
-                    for raw_pe, res_pe in pre_check_pairs:
-                        disallowed_pe = not await _is_policy_entity_allowed_for_doc(
+                pre_direct_allowed = False
+                eff_doc_org = payload["org_code"]
+                for raw_pe, res_pe in pre_check_pairs:
+                    disallowed_pe = not await _is_policy_entity_allowed_for_doc(
+                        tx,
+                        raw_pe,
+                        None,
+                        caller_org=eff_doc_org,
+                        for_doc_ownership=True,
+                    ) or (
+                        res_pe is not None
+                        and not await _is_policy_entity_allowed_for_doc(
                             tx,
-                            raw_pe,
+                            res_pe,
                             None,
-                            caller_org=ctx.org_code,
+                            caller_org=eff_doc_org,
                             for_doc_ownership=True,
-                        ) or (
-                            res_pe is not None
-                            and not await _is_policy_entity_allowed_for_doc(
-                                tx,
-                                res_pe,
-                                None,
-                                caller_org=ctx.org_code,
-                                for_doc_ownership=True,
-                            )
                         )
-                        if disallowed_pe:
+                    )
+                    if disallowed_pe and not used_doc_override:
+                        if existing is None:
                             if await self._breaker.try_reserve_override_token(
                                 ctx.governance_override_token,
                                 batch_source=doc_override_src,
@@ -298,12 +299,24 @@ class Mod1ATransactionService:
                                 idempotency_key=ctx.idempotency_key,
                             ):
                                 used_doc_override = True
-                                break
-                            raise KanonError(
-                                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                message=f"Caller org_code {ctx.org_code!r} cannot bind document {doc_id!r} owned by another org's non-public PolicyDoc/Clause",
-                                trace_id=ctx.trace_id,
-                            )
+                            else:
+                                raise KanonError(
+                                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                                    message=f"Caller org_code {ctx.org_code!r} cannot bind document {doc_id!r} owned by another org's non-public PolicyDoc/Clause",
+                                    trace_id=ctx.trace_id,
+                                )
+                        else:
+                            continue
+                    if raw_pe.entity_id == pre_doc_eid:
+                        pre_direct_allowed = True
+                    if res_pe is not None and res_pe.entity_status != EntityStatus.MERGED.value:
+                        pre_owned_map[res_pe.entity_id] = res_pe
+
+                if used_doc_override:
+                    pre_direct_allowed = pre_direct_ent is not None
+                    for _, res_pe in pre_check_pairs:
+                        if res_pe is not None and res_pe.entity_status != EntityStatus.MERGED.value:
+                            pre_owned_map[res_pe.entity_id] = res_pe
 
                 if prov == ProvenanceType.AI_DERIVED_SUMMARY.value:
                     b_tier = payload["visibility_tier"]
@@ -362,7 +375,7 @@ class Mod1ATransactionService:
                                 b_tier = eff_bt
                                 b_org = eff_borgs[0] if eff_borgs else b_org
                                 b_roles = eff_broles
-                        if pre_direct_ent is not None:
+                        if pre_direct_ent is not None and pre_direct_allowed:
                             if pre_direct_ent.entity_status != EntityStatus.MERGED.value:
                                 b_title = pre_direct_ent.canonical_name
                             if not _is_safe_masked_title_for_raw(
@@ -409,13 +422,14 @@ class Mod1ATransactionService:
                             if not ef.is_masked:
                                 bf_map.setdefault(ef.fact_id, ef)
                     b_facts = list(bf_map.values())
-                    b_lock_eids = sorted(
+                    b_lock_set = await expand_transitive_policy_lock_eids_in_tx(
+                        tx,
                         {f.subj_entity_id for f in b_facts}
                         | {f.obj_entity_id for f in b_facts}
-                        | b_owned_eids
+                        | b_owned_eids,
                     )
                     await tx.upsert_document(blocked_doc)
-                    b_locked = await tx.lock_entities_ascending(b_lock_eids)
+                    b_locked = await tx.lock_entities_ascending(sorted(b_lock_set))
 
                     for peid in sorted(b_owned_eids):
                         if peid in b_locked and b_locked[peid].entity_status != EntityStatus.MERGED.value:
@@ -561,15 +575,46 @@ class Mod1ATransactionService:
 
                     alias_doc_ents = await _find_policy_entities_for_doc_in_tx(tx, doc_id)
                     direct_doc_ent = await tx.get_entity(doc_ent_id)
-                    existing_owned_eids: set[str] = {e.entity_id for e in alias_doc_ents}
-                    if direct_doc_ent is not None:
-                        res_dd_eid = await resolve_tx_merge_chain(tx, doc_ent_id)
-                        existing_owned_eids.add(res_dd_eid)
+                    cand_meta_ents: list[EntityRecord] = list(alias_doc_ents)
+                    seen_meta_eids = {e.entity_id for e in cand_meta_ents}
+                    if direct_doc_ent is not None and doc_ent_id not in seen_meta_eids:
+                        cand_meta_ents.append(direct_doc_ent)
+                        seen_meta_eids.add(doc_ent_id)
                     for cls_eid in clause_spath_by_eid:
-                        ce = await tx.get_entity(cls_eid)
-                        if ce is not None:
-                            res_ce_eid = await resolve_tx_merge_chain(tx, cls_eid)
-                            existing_owned_eids.add(res_ce_eid)
+                        if cls_eid not in seen_meta_eids:
+                            ce = await tx.get_entity(cls_eid)
+                            if ce is not None:
+                                cand_meta_ents.append(ce)
+                                seen_meta_eids.add(cls_eid)
+
+                    existing_owned_eids: set[str] = set()
+                    for cand_me in cand_meta_ents:
+                        res_me_eid = await resolve_tx_merge_chain(tx, cand_me.entity_id)
+                        res_me = (
+                            cand_me
+                            if res_me_eid == cand_me.entity_id
+                            else await tx.get_entity(res_me_eid)
+                        )
+                        if used_doc_override or (
+                            await _is_policy_entity_allowed_for_doc(
+                                tx,
+                                cand_me,
+                                existing,
+                                caller_org=existing.org_code,
+                                for_doc_ownership=True,
+                            )
+                            and (
+                                res_me is None
+                                or await _is_policy_entity_allowed_for_doc(
+                                    tx,
+                                    res_me,
+                                    existing,
+                                    caller_org=existing.org_code,
+                                    for_doc_ownership=True,
+                                )
+                            )
+                        ):
+                            existing_owned_eids.add(res_me_eid)
 
                     doc_owned_eids: set[str] = set(existing_owned_eids)
                     if direct_doc_ent is None:
@@ -585,17 +630,22 @@ class Mod1ATransactionService:
                                 rel_facts_by_id.setdefault(ef.fact_id, ef)
                     rel_facts = list(rel_facts_by_id.values())
 
-                    eids = sorted(
+                    meta_lock_set = await expand_transitive_policy_lock_eids_in_tx(
+                        tx,
                         {f.subj_entity_id for f in rel_facts}
                         | {f.obj_entity_id for f in rel_facts}
-                        | doc_owned_eids
+                        | doc_owned_eids,
                     )
-                    locked = await tx.lock_entities_ascending(eids)
+                    locked = await tx.lock_entities_ascending(sorted(meta_lock_set))
 
                     # Update PolicyDoc & Clause entity names & persist in-tx before FACT_UPSERT so fact
                     # capping & semantic vectors see updated canonical_name and DOC_ID: aliases (#20).
                     renamed_doc_eids: set[str] = set()
-                    if doc_ent_id in locked and locked[doc_ent_id].entity_status != EntityStatus.MERGED.value:
+                    if (
+                        doc_ent_id in locked
+                        and doc_ent_id in doc_owned_eids
+                        and locked[doc_ent_id].entity_status != EntityStatus.MERGED.value
+                    ):
                         d_ent = locked[doc_ent_id]
                         if d_ent.canonical_name != existing.doc_title:
                             renamed_doc_eids.add(doc_ent_id)
@@ -877,9 +927,12 @@ class Mod1ATransactionService:
                                 rf_map.setdefault(ef.fact_id, ef)
                     reupload_facts = list(rf_map.values())
                     reupload_lock_eids = sorted(
-                        {f.subj_entity_id for f in reupload_facts}
-                        | {f.obj_entity_id for f in reupload_facts}
-                        | reupload_owned_eids
+                        await expand_transitive_policy_lock_eids_in_tx(
+                            tx,
+                            {f.subj_entity_id for f in reupload_facts}
+                            | {f.obj_entity_id for f in reupload_facts}
+                            | reupload_owned_eids,
+                        )
                     )
 
                 await tx.upsert_document(new_doc)
@@ -1317,6 +1370,12 @@ class Mod1ATransactionService:
 
                     try:
                         if cert_plain:
+                            if etype in ("PolicyDoc", "Clause"):
+                                raise KanonError(
+                                    code=ErrorCode.INVALID_ARGUMENT,
+                                    message=f"{etype} entity cannot carry cert_no",
+                                    trace_id=ctx.trace_id,
+                                )
                             cert_hmac = compute_cert_no_hmac(
                                 cert_plain, self._settings.cert_hmac_key
                             )
@@ -1499,6 +1558,19 @@ class Mod1ATransactionService:
                             }
                             if pre_pol is not None and pre_pol_eid != eid:
                                 cand_did_ents[pre_pol_eid] = pre_pol
+                            for al in ent_rec.normalized_aliases:
+                                if isinstance(al, str) and al.startswith(f"CLAUSE:{did}:"):
+                                    parts = al.split(":", 2)
+                                    if len(parts) == 3 and parts[2]:
+                                        pre_cls_eid = make_entity_id(
+                                            EntityType.CLAUSE.value,
+                                            doc_id=did,
+                                            section_path=parts[2],
+                                        )
+                                        if pre_cls_eid != eid and pre_cls_eid not in cand_did_ents:
+                                            pre_cls = await tx.get_entity(pre_cls_eid)
+                                            if pre_cls is not None:
+                                                cand_did_ents[pre_cls_eid] = pre_cls
                             for cand_pe in cand_did_ents.values():
                                 res_pol_eid = await resolve_tx_merge_chain(tx, cand_pe.entity_id)
                                 res_pol = (
@@ -1662,15 +1734,11 @@ class Mod1ATransactionService:
                             involved_eids.add(rf.subj_entity_id)
                             involved_eids.add(rf.obj_entity_id)
 
-                # Pre-expand `involved_eids` for any PolicyDoc/Clause endpoints so dependent peer fact
-                # endpoints are locked in the single ascending lock pass.
-                for ep_eid in list(involved_eids):
-                    ep_ent = await tx.get_entity(ep_eid)
-                    if ep_ent is not None and ep_ent.entity_type in ("PolicyDoc", "Clause"):
-                        for pf in await tx.list_facts_for_entity(ep_eid):
-                            if not pf.is_masked:
-                                involved_eids.add(pf.subj_entity_id)
-                                involved_eids.add(pf.obj_entity_id)
+                # Pre-expand `involved_eids` transitively for any PolicyDoc/Clause endpoints and exclusive
+                # relation neighbors so dependent peer fact endpoints are locked in the single ascending lock pass.
+                involved_eids = await expand_transitive_policy_lock_eids_in_tx(
+                    tx, involved_eids, include_exclusive_neighbors=True
+                )
 
                 # 3. Insert brand-new entities (`DO NOTHING`) in ascending order, then acquire ascending `FOR UPDATE` locks (#17)
                 for new_eid in sorted(new_entities_by_id):
@@ -1910,6 +1978,7 @@ class Mod1ATransactionService:
                     operator_id=payload["operator_id"],
                     reason=payload["reason"],
                     tx_now=tx_now,
+                    caller_org=ctx.org_code,
                 )
                 _, _, _, commit_lsn = tx.allocate_lsn(max(1, op_counter.seq))
                 resp = {
@@ -2288,13 +2357,9 @@ class Mod1ATransactionService:
                     filtered_batch_facts.append(cf)
             batch.facts = filtered_batch_facts
 
-            for ep_eid in list(involved_eids):
-                ep_ent = await tx.get_entity(ep_eid)
-                if ep_ent is not None and ep_ent.entity_type in ("PolicyDoc", "Clause"):
-                    for pf in await tx.list_facts_for_entity(ep_eid):
-                        if not pf.is_masked:
-                            involved_eids.add(pf.subj_entity_id)
-                            involved_eids.add(pf.obj_entity_id)
+            involved_eids = await expand_transitive_policy_lock_eids_in_tx(
+                tx, involved_eids, include_exclusive_neighbors=True
+            )
 
             for new_eid in sorted(pending_new_batch_ents):
                 await tx.insert_entity_if_absent(pending_new_batch_ents[new_eid])

@@ -46,12 +46,18 @@ async def _is_policy_entity_allowed(
     src_doc: DocumentRecord,
     *,
     for_doc_ownership: bool = False,
+    _visited: set[str] | None = None,
 ) -> bool:
     if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
         return True
+    seen = set(_visited or ())
+    if ent.entity_id in seen:
+        return False
+    seen.add(ent.entity_id)
     eff_org = src_doc.org_code
     doc_ids = extract_policy_doc_ids(ent.normalized_aliases)
     dmap = await relational.get_documents_map(doc_ids, use_primary=True) if doc_ids else {}
+    cached_facts: list[Any] | None = None
     if not dmap and not doc_ids:
         # Check if entity_id deterministically matches an indexed/queued PolicyDoc in kb_documents
         raw_matches = await relational.find_documents_by_no_or_title_ro(
@@ -59,8 +65,36 @@ async def _is_policy_entity_allowed(
         )
         for cand_d in raw_matches:
             if make_entity_id(EntityType.POLICY_DOC.value, doc_id=cand_d.doc_id) == ent.entity_id:
-                dmap[cand_d.doc_id] = cand_d
-                doc_ids.append(cand_d.doc_id)
+                if cached_facts is None:
+                    cached_facts = await relational.list_facts_for_entities_ro(
+                        [ent.entity_id], use_primary=True
+                    )
+                cand_org = cand_d.org_code
+                cand_ms = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
+                cand_ok = True
+                if cand_ms:
+                    eff_cand_ms = expand_marker_specs_for_entity(
+                        cand_ms, cached_facts, ent.entity_id
+                    )
+                    if any(
+                        not is_marker_spec_allowed_for_org(ms, cached_facts, cand_org)
+                        for ms in eff_cand_ms
+                    ):
+                        cand_ok = False
+                if cand_ok:
+                    unm_cf = [f for f in cached_facts if not f.is_masked]
+                    pool_cf = [f for f in unm_cf if f.valid_to is None] or unm_cf
+                    if pool_cf:
+                        cand_ok = all(
+                            f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                            or cand_org in f.owner_org_codes
+                            for f in pool_cf
+                        )
+                    elif cached_facts:
+                        cand_ok = all(cand_org in f.owner_org_codes for f in cached_facts)
+                if cand_ok:
+                    dmap[cand_d.doc_id] = cand_d
+                    doc_ids.append(cand_d.doc_id)
 
     for ref_doc in dmap.values():
         if for_doc_ownership:
@@ -77,8 +111,10 @@ async def _is_policy_entity_allowed(
 
     marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
     if marker_specs:
-        all_facts = await relational.list_facts_for_entities_ro(
-            [ent.entity_id], use_primary=True
+        all_facts = (
+            cached_facts
+            if cached_facts is not None
+            else await relational.list_facts_for_entities_ro([ent.entity_id], use_primary=True)
         )
         eff_specs = expand_marker_specs_for_entity(
             marker_specs, all_facts, ent.entity_id
@@ -95,23 +131,35 @@ async def _is_policy_entity_allowed(
             return False
 
     if ent.entity_status == EntityStatus.MERGED.value:
-        own_facts = await relational.list_facts_for_entities_ro(
-            [ent.entity_id], use_primary=True
+        own_facts = (
+            cached_facts
+            if cached_facts is not None
+            else await relational.list_facts_for_entities_ro([ent.entity_id], use_primary=True)
         )
         if own_facts and not all(eff_org in f.owner_org_codes for f in own_facts):
             return False
-        canon_ent, _ = await relational.resolve_entity_chain(ent.entity_id, use_primary=True)
-        if canon_ent is None or canon_ent.entity_id == ent.entity_id:
+        next_eid = ent.merged_into_id
+        if not next_eid or next_eid == ent.entity_id:
+            return False
+        next_map = await relational.get_entities_by_ids([next_eid], use_primary=True)
+        next_ent = next_map.get(next_eid)
+        if next_ent is None:
             return False
         return await _is_policy_entity_allowed(
-            relational, canon_ent, src_doc, for_doc_ownership=for_doc_ownership
+            relational,
+            next_ent,
+            src_doc,
+            for_doc_ownership=for_doc_ownership,
+            _visited=seen,
         )
 
     if not marker_specs and has_unindexed_policy_lineage(
         ent.entity_type, ent.normalized_aliases, dmap
     ):
-        all_facts = await relational.list_facts_for_entities_ro(
-            [ent.entity_id], use_primary=True
+        all_facts = (
+            cached_facts
+            if cached_facts is not None
+            else await relational.list_facts_for_entities_ro([ent.entity_id], use_primary=True)
         )
         unmasked = [f for f in all_facts if not f.is_masked]
         pool = [f for f in unmasked if f.valid_to is None] or unmasked
@@ -346,9 +394,13 @@ async def disambiguate_document_candidates(
             else:
                 eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
                 ext_etype = EntityType.POLICY_DOC.value
+            raw_ext_map = await relational.get_entities_by_ids([eid], use_primary=True)
+            raw_ext = raw_ext_map.get(eid)
             canon_ext, _ = await relational.resolve_entity_chain(eid, use_primary=True)
             if canon_ext is not None:
-                if await _is_policy_entity_allowed(relational, canon_ext, doc):
+                if (
+                    raw_ext is None or await _is_policy_entity_allowed(relational, raw_ext, doc)
+                ) and await _is_policy_entity_allowed(relational, canon_ext, doc):
                     entities_by_id.setdefault(canon_ext.entity_id, canon_ext)
                     return canon_ext.entity_id
                 ext_doc_key = f"{ext_doc_key}_{uuid7_hex()[:8]}"
@@ -654,9 +706,14 @@ async def disambiguate_document_candidates(
                 ref_key = f"{doc.org_code}_{rc['target_doc_no'] or rc['target_title']}"
                 prov_doc_token = f"prov_{ref_key}"
                 tgt_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=prov_doc_token)
+                raw_prov_map = await relational.get_entities_by_ids([tgt_eid], use_primary=True)
+                raw_prov = raw_prov_map.get(tgt_eid)
                 canon_prov, _ = await relational.resolve_entity_chain(tgt_eid, use_primary=True)
                 if canon_prov is not None:
-                    if await _is_policy_entity_allowed(relational, canon_prov, doc):
+                    if (
+                        raw_prov is None
+                        or await _is_policy_entity_allowed(relational, raw_prov, doc)
+                    ) and await _is_policy_entity_allowed(relational, canon_prov, doc):
                         tgt_eid = canon_prov.entity_id
                         entities_by_id.setdefault(tgt_eid, canon_prov)
                         hit_cids = []

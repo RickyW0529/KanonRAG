@@ -210,10 +210,21 @@ def derive_marker_spec_visibility(
     _, m_tr, m_fids = marker_spec
     if m_fids is not None:
         fid_set = set(m_fids)
-        dyn_vis = _derive_fact_pool_union_visibility(
-            [f for f in related_facts if f.fact_id in fid_set]
+        m_related = [f for f in related_facts if f.fact_id in fid_set]
+        m_unmasked = [f for f in m_related if not f.is_masked]
+        if m_unmasked:
+            dyn_vis = _derive_fact_pool_union_visibility(m_unmasked)
+            return intersect_visibility_triplets(m_tr, dyn_vis) if m_tr is not None else dyn_vis
+        fb_orgs = sorted(
+            {o for f in m_related for o in f.owner_org_codes if o}
+            | ({o for o in m_tr[1] if o} if m_tr is not None else set())
         )
-        return intersect_visibility_triplets(m_tr, dyn_vis) if m_tr is not None else dyn_vis
+        fb_roles = sorted(
+            {r for f in m_related for r in f.effective_acl_roles if r}
+            | ({r for r in m_tr[2] if r} if m_tr is not None else set())
+        )
+        dyn_empty = (VisibilityTier.STRICT_ISOLATED.value, fb_orgs, fb_roles)
+        return intersect_visibility_triplets(m_tr, dyn_empty) if m_tr is not None else dyn_empty
     if m_tr is not None:
         return m_tr[0], list(m_tr[1]), list(m_tr[2])
     return derive_strictest_policy_fact_visibility(related_facts, marker_specs=None)
@@ -259,7 +270,7 @@ def expand_marker_specs_for_entity(
     """Include post-merge facts written directly to `owner_entity_id` in its own lineage marker."""
     if not marker_specs or not owner_entity_id or not related_facts:
         return marker_specs
-    if not any(meid == owner_entity_id and m_fids is not None for meid, _, m_fids in marker_specs):
+    if not any(meid == owner_entity_id for meid, _, _ in marker_specs):
         return marker_specs
     claimed_fids = {
         fid
@@ -283,8 +294,8 @@ def expand_marker_specs_for_entity(
     ]
     out: list[tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None]] = []
     for meid, m_tr, m_fids in marker_specs:
-        if meid == owner_entity_id and m_fids is not None:
-            merged_fids = list(dict.fromkeys([*m_fids, *post_merge_own_fids]))
+        if meid == owner_entity_id and (m_fids is not None or bool(post_unmasked_active)):
+            merged_fids = list(dict.fromkeys([*(m_fids or []), *post_merge_own_fids]))
             if m_tr is not None and post_unmasked_active:
                 post_union = _derive_fact_pool_union_visibility(post_unmasked_active)
                 eff_tier = max(
@@ -417,6 +428,66 @@ def compute_policy_entity_visibility_and_mask(
     return vis, masked_title
 
 
+async def _can_infer_backing_doc_for_aliasless_entity_in_tx(
+    tx: RelationalTxPort,
+    ent: EntityRecord,
+    doc: DocumentRecord,
+    related_facts: list[FactRecord] | None = None,
+    *,
+    _visited: set[str] | None = None,
+) -> bool:
+    """Ensure heuristic doc/chunk inference never hijacks an alias-less PolicyDoc/Clause owned by another org."""
+    seen = set(_visited or ())
+    if ent.entity_id in seen:
+        return False
+    seen.add(ent.entity_id)
+
+    doc_org = doc.org_code
+    get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
+    for ref_did in extract_policy_doc_ids(ent.normalized_aliases):
+        if ref_did.startswith(("ext_", "prov_")) and not ref_did.startswith(
+            (f"ext_{doc_org}_", f"prov_{doc_org}_")
+        ):
+            return False
+        ref_doc = await get_doc_fn(ref_did)
+        if ref_doc is not None and ref_doc.org_code != doc_org:
+            return False
+
+    own_facts = (
+        list(related_facts)
+        if related_facts is not None
+        else await tx.list_facts_for_entity(ent.entity_id)
+    )
+    marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
+    if marker_specs:
+        eff_specs = expand_marker_specs_for_entity(marker_specs, own_facts, ent.entity_id)
+        if any(not is_marker_spec_allowed_for_org(ms, own_facts, doc_org) for ms in eff_specs):
+            return False
+
+    unmasked = [f for f in own_facts if not f.is_masked]
+    pool = [f for f in unmasked if f.valid_to is None] or unmasked
+    if pool:
+        if any(
+            f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
+            and doc_org not in f.owner_org_codes
+            for f in pool
+        ):
+            return False
+    elif own_facts and not all(doc_org in f.owner_org_codes for f in own_facts):
+        return False
+
+    if ent.entity_status == "MERGED":
+        if not ent.merged_into_id or ent.merged_into_id == ent.entity_id:
+            return False
+        nxt = await tx.get_entity(ent.merged_into_id)
+        if nxt is None:
+            return False
+        return await _can_infer_backing_doc_for_aliasless_entity_in_tx(
+            tx, nxt, doc, None, _visited=seen
+        )
+    return True
+
+
 async def resolve_policy_backing_doc_in_tx(
     tx: RelationalTxPort,
     ent: EntityRecord | None,
@@ -461,7 +532,13 @@ async def resolve_policy_backing_doc_in_tx(
         find_by_eid_fn = getattr(tx, "find_document_by_policy_entity_id", None)
         if callable(find_by_eid_fn):
             doc = await find_by_eid_fn(ent.entity_id)
-            if doc is not None and doc.doc_id not in seen_doc_ids:
+            if (
+                doc is not None
+                and doc.doc_id not in seen_doc_ids
+                and await _can_infer_backing_doc_for_aliasless_entity_in_tx(
+                    tx, ent, doc, related_facts
+                )
+            ):
                 seen_doc_ids.add(doc.doc_id)
                 found_docs.append(doc)
 
@@ -483,6 +560,9 @@ async def resolve_policy_backing_doc_in_tx(
                     if (
                         make_entity_id("PolicyDoc", doc_id=doc.doc_id) == ent.entity_id
                         and doc.doc_id not in seen_doc_ids
+                        and await _can_infer_backing_doc_for_aliasless_entity_in_tx(
+                            tx, ent, doc, related_facts
+                        )
                     ):
                         seen_doc_ids.add(doc.doc_id)
                         found_docs.append(doc)
@@ -848,6 +928,8 @@ def build_fact_cdc_envelope(
 
 
 async def resolve_tx_merge_chain(tx: RelationalTxPort, entity_id: str, max_hops: int = 8) -> str:
+    if not isinstance(entity_id, str):
+        raise TypeError(f"resolve_tx_merge_chain requires str entity_id, got {type(entity_id)!r}")
     cur = entity_id
     seen: set[str] = set()
     for _ in range(max_hops + 1):

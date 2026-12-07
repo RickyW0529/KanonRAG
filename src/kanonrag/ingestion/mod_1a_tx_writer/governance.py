@@ -129,6 +129,56 @@ async def _recompute_and_cap_fact_visibility_in_tx(
     return eff_t, eff_o, eff_r
 
 
+async def expand_transitive_policy_lock_eids_in_tx(
+    tx: RelationalTxPort,
+    seed_entity_ids: Iterable[str],
+    *,
+    include_exclusive_neighbors: bool = False,
+) -> set[str]:
+    """Expand lock set transitively across merge chains and connected PolicyDoc/Clause components."""
+    lock_set: set[str] = {eid for eid in seed_entity_ids if eid}
+    queue: list[str] = sorted(lock_set)
+    visited_policy: set[str] = set()
+    visited_excl: set[str] = set()
+    idx = 0
+    while idx < len(queue):
+        eid = queue[idx]
+        idx += 1
+        ent = await tx.get_entity(eid)
+        if ent is None:
+            continue
+        if ent.entity_status == EntityStatus.MERGED.value and ent.merged_into_id:
+            res_eid = await resolve_tx_merge_chain(tx, eid)
+            if res_eid not in lock_set:
+                lock_set.add(res_eid)
+                queue.append(res_eid)
+            continue
+        if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+            if include_exclusive_neighbors and eid not in visited_excl:
+                visited_excl.add(eid)
+                for ef in await tx.list_facts_for_entity(eid):
+                    if not ef.is_masked and ef.exclusivity_mode in (
+                        ExclusivityMode.TARGET_EXCLUSIVE.value,
+                        ExclusivityMode.SYMMETRIC_EXCLUSIVE.value,
+                    ):
+                        for ep_id in (ef.subj_entity_id, ef.obj_entity_id):
+                            if ep_id not in lock_set:
+                                lock_set.add(ep_id)
+                                queue.append(ep_id)
+            continue
+        if eid in visited_policy:
+            continue
+        visited_policy.add(eid)
+        for pf in await tx.list_facts_for_entity(eid):
+            if pf.is_masked:
+                continue
+            for ep_id in (pf.subj_entity_id, pf.obj_entity_id):
+                if ep_id not in lock_set:
+                    lock_set.add(ep_id)
+                    queue.append(ep_id)
+    return lock_set
+
+
 async def recap_dependent_policy_facts_in_tx(
     tx: RelationalTxPort,
     op_counter: TxOpCounter,
@@ -543,21 +593,38 @@ async def execute_supersede_in_tx(
     dead_chunk_ids = [chk.chunk_id for chk in active_chunks]
     affected_facts = await tx.list_active_facts_referencing_chunks(dead_chunk_ids)
 
+    find_pol_fn = getattr(tx, "find_policy_entities_by_doc_id", None)
+    old_doc_pol_eids: set[str] = set()
+    if callable(find_pol_fn):
+        for pe in await find_pol_fn(old_doc_id):
+            old_doc_pol_eids.add(await resolve_tx_merge_chain(tx, pe.entity_id))
+    else:
+        for et in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+            for pe in await tx.find_entities_by_name_or_alias(et, f"DOC_ID:{old_doc_id}"):
+                old_doc_pol_eids.add(await resolve_tx_merge_chain(tx, pe.entity_id))
+    raw_old_doc_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=old_doc.doc_id)
+    if await tx.get_entity(raw_old_doc_eid) is not None:
+        old_doc_pol_eids.add(await resolve_tx_merge_chain(tx, raw_old_doc_eid))
+
     old_ent_id: str | None = None
     new_ent_id: str | None = None
     created_doc_ents: list[tuple[str, DocumentRecord]] = []
+    ensure_doc_tags: list[tuple[str, str]] = []
     pending_new_ents: dict[str, EntityRecord] = {}
     if new_doc is not None:
-        old_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=old_doc.doc_id)
-        new_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=new_doc.doc_id)
-        for doc_obj, eid in ((old_doc, old_ent_id), (new_doc, new_ent_id)):
-            existing_ent = await tx.get_entity(eid)
+        raw_new_doc_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=new_doc.doc_id)
+        resolved_pair: list[str] = []
+        for doc_obj, raw_eid, is_old in (
+            (old_doc, raw_old_doc_eid, True),
+            (new_doc, raw_new_doc_eid, False),
+        ):
+            existing_ent = await tx.get_entity(raw_eid)
             if existing_ent is None:
                 aliases = [f"DOC_ID:{doc_obj.doc_id}"]
                 if doc_obj.doc_no:
                     aliases.append(doc_obj.doc_no)
                 ent = EntityRecord(
-                    entity_id=eid,
+                    entity_id=raw_eid,
                     entity_type=EntityType.POLICY_DOC.value,
                     canonical_name=doc_obj.doc_title,
                     normalized_aliases=aliases,
@@ -573,28 +640,70 @@ async def execute_supersede_in_tx(
                     created_at=tx_now,
                     updated_at=tx_now,
                 )
-                pending_new_ents[eid] = ent
-                created_doc_ents.append((eid, doc_obj))
+                pending_new_ents[raw_eid] = ent
+                created_doc_ents.append((raw_eid, doc_obj))
+                resolved_pair.append(raw_eid)
+            else:
+                res_eid = await resolve_tx_merge_chain(tx, raw_eid)
+                res_ent = (
+                    existing_ent if res_eid == raw_eid else await tx.get_entity(res_eid)
+                )
+                if caller_org is not None:
+                    allowed = await _is_policy_entity_allowed_for_doc(
+                        tx,
+                        existing_ent,
+                        doc_obj if is_old else None,
+                        caller_org=caller_org,
+                        for_doc_ownership=is_old,
+                    ) and (
+                        res_ent is None
+                        or await _is_policy_entity_allowed_for_doc(
+                            tx,
+                            res_ent,
+                            doc_obj if is_old else None,
+                            caller_org=caller_org,
+                            for_doc_ownership=is_old,
+                        )
+                    )
+                    if not allowed:
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org non-public PolicyDoc reference forbidden in supersede",
+                        )
+                if await _is_policy_entity_allowed_for_doc(
+                    tx,
+                    res_ent or existing_ent,
+                    doc_obj,
+                    caller_org=doc_obj.org_code,
+                    for_doc_ownership=True,
+                ):
+                    ensure_doc_tags.append((res_eid, doc_obj.doc_id))
+                resolved_pair.append(res_eid)
+        old_ent_id, new_ent_id = resolved_pair[0], resolved_pair[1]
 
     for eid in sorted(pending_new_ents):
         await tx.insert_entity_if_absent(pending_new_ents[eid])
 
-    lock_eids: set[str] = {
-        f.subj_entity_id for f in affected_facts
-    } | {f.obj_entity_id for f in affected_facts}
-    for ep_eid in list(lock_eids):
-        ep_ent = await tx.get_entity(ep_eid)
-        if ep_ent is not None and ep_ent.entity_type in (
-            EntityType.POLICY_DOC.value,
-            EntityType.CLAUSE.value,
-        ):
-            for pf in await tx.list_facts_for_entity(ep_eid):
-                if not pf.is_masked:
-                    lock_eids.add(pf.subj_entity_id)
-                    lock_eids.add(pf.obj_entity_id)
+    base_lock_eids: set[str] = (
+        {f.subj_entity_id for f in affected_facts}
+        | {f.obj_entity_id for f in affected_facts}
+        | old_doc_pol_eids
+    )
     if old_ent_id is not None and new_ent_id is not None:
-        lock_eids.update((old_ent_id, new_ent_id))
+        base_lock_eids.update((old_ent_id, new_ent_id))
+    lock_eids = await expand_transitive_policy_lock_eids_in_tx(
+        tx, base_lock_eids, include_exclusive_neighbors=(new_doc is not None)
+    )
     locked_ents = await tx.lock_entities_ascending(sorted(lock_eids))
+
+    for tag_eid, tag_did in ensure_doc_tags:
+        if tag_eid in locked_ents and locked_ents[tag_eid].entity_status != EntityStatus.MERGED.value:
+            tag_ent = locked_ents[tag_eid]
+            doc_tag = f"DOC_ID:{tag_did}"
+            if doc_tag not in tag_ent.normalized_aliases:
+                tag_ent.normalized_aliases.insert(0, doc_tag)
+                tag_ent.updated_at = tx_now
+                await tx.upsert_entity(tag_ent)
 
     # 1. Close old document
     old_doc.valid_to = effective_end_date
@@ -626,6 +735,7 @@ async def execute_supersede_in_tx(
         await tx.emit_cdc_event(env_chk)
 
     # 3. Create SUPERSEDES fact if new_doc_id is supplied
+    sup_bitemp_impacted: set[str] = set()
     if new_doc is not None and old_ent_id is not None and new_ent_id is not None:
         for eid, _doc_obj in created_doc_ents:
             ent_locked = locked_ents[eid]
@@ -633,27 +743,29 @@ async def execute_supersede_in_tx(
                 tx, op_counter, ent_locked, []
             )
 
-        await apply_bitemporal_facts_in_tx(
-            tx,
-            op_counter,
-            [
-                CandidateFactInput(
-                    subj_entity_id=new_ent_id,
-                    obj_entity_id=old_ent_id,
-                    rel_type=RelationType.SUPERSEDES.value,
-                    source_channel="STRUCTURED_SYNC",
-                    authority_rank=80,
-                    valid_from=effective_end_date,
-                    valid_to=None,
-                    base_visibility_tier=VisibilityTier.PUBLIC_FULL.value,
-                    base_owner_org_codes=[],
-                    base_acl_roles=[],
-                )
-            ],
-            locked_ents,
-            ontology_rules,
-            tx_now,
-        )
+        if new_ent_id != old_ent_id:
+            await apply_bitemporal_facts_in_tx(
+                tx,
+                op_counter,
+                [
+                    CandidateFactInput(
+                        subj_entity_id=new_ent_id,
+                        obj_entity_id=old_ent_id,
+                        rel_type=RelationType.SUPERSEDES.value,
+                        source_channel="STRUCTURED_SYNC",
+                        authority_rank=80,
+                        valid_from=effective_end_date,
+                        valid_to=None,
+                        base_visibility_tier=VisibilityTier.PUBLIC_FULL.value,
+                        base_owner_org_codes=[],
+                        base_acl_roles=[],
+                    )
+                ],
+                locked_ents,
+                ontology_rules,
+                tx_now,
+                impacted_entity_ids_out=sup_bitemp_impacted,
+            )
 
     # 4. Recompute or close facts referencing dead chunks (persist closures first so policy capping sees them)
     closed_orphan_cnt = 0
@@ -718,16 +830,27 @@ async def execute_supersede_in_tx(
             await tx.emit_cdc_event(env_f)
             recomputed_vis_cnt += 1
 
-        impacted_ep_eids = {
+    impacted_ep_eids = (
+        {
             eid
             for f in affected_facts
             for eid in (f.subj_entity_id, f.obj_entity_id)
             if eid in locked_ents
         }
+        | {eid for eid in (old_doc_pol_eids | sup_bitemp_impacted) if eid in locked_ents}
+    )
+    if old_ent_id is not None and old_ent_id in locked_ents:
+        impacted_ep_eids.add(old_ent_id)
+    if new_ent_id is not None and new_ent_id in locked_ents:
+        impacted_ep_eids.add(new_ent_id)
+    if impacted_ep_eids:
+        created_eids = {eid for eid, _ in created_doc_ents}
         _, impacted_pol_eids = await recap_dependent_policy_facts_in_tx(
             tx, op_counter, locked_ents, impacted_ep_eids
         )
         for eid in sorted(impacted_ep_eids | impacted_pol_eids):
+            if eid in created_eids and eid not in impacted_pol_eids:
+                continue
             ent_locked = locked_ents.get(eid) or await tx.get_entity(eid)
             if ent_locked is None or ent_locked.entity_status == EntityStatus.MERGED.value:
                 continue
@@ -735,7 +858,11 @@ async def execute_supersede_in_tx(
                 eid in impacted_pol_eids
                 or await is_policy_entity_fact_dependent_in_tx(tx, ent_locked)
             )
-            if ent_locked.entity_status == EntityStatus.PROVISIONAL.value or is_unindexed_policy:
+            if (
+                ent_locked.entity_status == EntityStatus.PROVISIONAL.value
+                or is_unindexed_policy
+                or any(teid == eid for teid, _ in ensure_doc_tags)
+            ):
                 efacts = await tx.list_facts_for_entity(eid)
                 await emit_entity_cdc_with_backing_doc_in_tx(
                     tx, op_counter, ent_locked, efacts
@@ -770,17 +897,7 @@ async def execute_mask_edges_in_tx(
         entity_ids.add(f.obj_entity_id)
 
     seed_eids = set(entity_ids)
-    for ep_eid in list(seed_eids):
-        ep_ent = await tx.get_entity(ep_eid)
-        if ep_ent is not None and ep_ent.entity_type in (
-            EntityType.POLICY_DOC.value,
-            EntityType.CLAUSE.value,
-        ):
-            for pf in await tx.list_facts_for_entity(ep_eid):
-                if not pf.is_masked:
-                    entity_ids.add(pf.subj_entity_id)
-                    entity_ids.add(pf.obj_entity_id)
-
+    entity_ids = await expand_transitive_policy_lock_eids_in_tx(tx, seed_eids)
     locked_ents = await tx.lock_entities_ascending(list(entity_ids))
     updated_ids: list[str] = []
 
@@ -865,6 +982,7 @@ async def execute_entity_merge_or_split_in_tx(
     operator_id: str,
     reason: str,
     tx_now: datetime,
+    caller_org: str | None = None,
 ) -> dict[str, Any]:
     if action_type == MergeActionType.MERGE.value:
         if not target_entity_id:
@@ -895,18 +1013,35 @@ async def execute_entity_merge_or_split_in_tx(
                 code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
                 message="Source and target entities must both be non-MERGED",
             )
+        if (
+            caller_org is not None
+            and s_pre.entity_type in ("PolicyDoc", "Clause")
+            and (
+                not await _is_policy_entity_allowed_for_doc(
+                    tx, s_pre, None, caller_org=caller_org
+                )
+                or not await _is_policy_entity_allowed_for_doc(
+                    tx, t_pre, None, caller_org=caller_org
+                )
+            )
+        ):
+            raise KanonError(
+                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                message="Cross-org merge of non-public PolicyDoc/Clause forbidden",
+            )
 
         downstream = await tx.find_downstream_merged_entities(source_entity_id)
         s_facts = await tx.list_facts_for_entity(source_entity_id)
         t_facts = await tx.list_facts_for_entity(target_entity_id)
 
-        lock_set = (
+        lock_set = await expand_transitive_policy_lock_eids_in_tx(
+            tx,
             {source_entity_id, target_entity_id}
             | {d.entity_id for d in downstream}
             | {f.subj_entity_id for f in s_facts}
             | {f.obj_entity_id for f in s_facts}
             | {f.subj_entity_id for f in t_facts}
-            | {f.obj_entity_id for f in t_facts}
+            | {f.obj_entity_id for f in t_facts},
         )
         locked = await tx.lock_entities_ascending(list(lock_set))
         src = locked[source_entity_id]
@@ -961,6 +1096,12 @@ async def execute_entity_merge_or_split_in_tx(
                 s_pre_vis, _ = compute_policy_entity_visibility_and_mask(
                     src, s_dmap, s_facts
                 )
+                if s_pre_vis[0] == VisibilityTier.STRICT_ISOLATED.value and not s_pre_vis[1]:
+                    s_fb_orgs = sorted({o for sf in s_facts for o in sf.owner_org_codes if o})
+                    s_fb_roles = sorted({r for sf in s_facts for r in sf.effective_acl_roles if r})
+                    if not s_fb_orgs and caller_org:
+                        s_fb_orgs = [caller_org]
+                    s_pre_vis = (s_pre_vis[0], s_fb_orgs, s_fb_roles)
             t_dids = extract_policy_doc_ids(tgt.normalized_aliases)
             t_dmap = {
                 did: d for did in t_dids if (d := await get_doc_fn(did)) is not None
@@ -975,6 +1116,12 @@ async def execute_entity_merge_or_split_in_tx(
                 t_pre_vis, _ = compute_policy_entity_visibility_and_mask(
                     tgt, t_dmap, t_facts
                 )
+                if t_pre_vis[0] == VisibilityTier.STRICT_ISOLATED.value and not t_pre_vis[1]:
+                    t_fb_orgs = sorted({o for tf in t_facts for o in tf.owner_org_codes if o})
+                    t_fb_roles = sorted({r for tf in t_facts for r in tf.effective_acl_roles if r})
+                    if not t_fb_orgs and caller_org:
+                        t_fb_orgs = [caller_org]
+                    t_pre_vis = (t_pre_vis[0], t_fb_orgs, t_fb_roles)
 
         # 4. Rewrite endpoints of facts referencing source (persist endpoint & mask updates FIRST,
         # then attach `UNINDEXED_POL:` markers onto `tgt`, and ONLY THEN recompute/cap fact visibilities!)
@@ -1155,6 +1302,7 @@ async def execute_entity_merge_or_split_in_tx(
             await tx.emit_cdc_event(env_mig)
             rewritten_fact_cnt += 1
 
+        step6_touched_fids: set[str] = {f.fact_id for f, _ in migrated_s_items}
         if tgt.entity_type in ("PolicyDoc", "Clause"):
             for ft in t_facts:
                 if ft.fact_id in s_fact_ids:
@@ -1182,25 +1330,30 @@ async def execute_entity_merge_or_split_in_tx(
                     )
                     await tx.upsert_fact(cur_ft)
                     await tx.emit_cdc_event(env_ft_cap)
+                    step6_touched_fids.add(cur_ft.fact_id)
                     rewritten_fact_cnt += 1
 
-            _, extra_pol_eids = await recap_dependent_policy_facts_in_tx(
-                tx,
-                op_counter,
-                locked,
-                {f.subj_entity_id for f in t_facts}
-                | {f.obj_entity_id for f in t_facts}
-                | {f.subj_entity_id for f, _ in migrated_s_items}
-                | {f.obj_entity_id for f, _ in migrated_s_items}
-                - {src.entity_id, tgt.entity_id},
-            )
-            for peid in sorted(extra_pol_eids - {src.entity_id, tgt.entity_id}):
-                pent = locked.get(peid) or await tx.get_entity(peid)
-                if pent is not None and pent.entity_status != EntityStatus.MERGED.value:
-                    pefacts = await tx.list_facts_for_entity(peid)
-                    await emit_entity_cdc_with_backing_doc_in_tx(
-                        tx, op_counter, pent, pefacts
-                    )
+        recapped_mrg_fids, extra_pol_eids = await recap_dependent_policy_facts_in_tx(
+            tx,
+            op_counter,
+            locked,
+            {tgt.entity_id}
+            | {f.subj_entity_id for f in s_facts}
+            | {f.obj_entity_id for f in s_facts}
+            | {f.subj_entity_id for f in t_facts}
+            | {f.obj_entity_id for f in t_facts}
+            | {f.subj_entity_id for f, _ in migrated_s_items}
+            | {f.obj_entity_id for f, _ in migrated_s_items}
+            - {src.entity_id},
+        )
+        rewritten_fact_cnt += len(recapped_mrg_fids - step6_touched_fids)
+        for peid in sorted(extra_pol_eids - {src.entity_id, tgt.entity_id}):
+            pent = locked.get(peid) or await tx.get_entity(peid)
+            if pent is not None and pent.entity_status != EntityStatus.MERGED.value:
+                pefacts = await tx.list_facts_for_entity(peid)
+                await emit_entity_cdc_with_backing_doc_in_tx(
+                    tx, op_counter, pent, pefacts
+                )
 
         updated_t_facts = await tx.list_facts_for_entity(tgt.entity_id)
         await emit_entity_cdc_with_backing_doc_in_tx(
@@ -1274,6 +1427,22 @@ async def execute_entity_merge_or_split_in_tx(
                 code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
                 message="Source entity is not currently merged into the recorded target entity",
             )
+        if (
+            caller_org is not None
+            and t_ent.entity_type in ("PolicyDoc", "Clause")
+            and (
+                not await _is_policy_entity_allowed_for_doc(
+                    tx, s_ent, None, caller_org=caller_org
+                )
+                or not await _is_policy_entity_allowed_for_doc(
+                    tx, t_ent, None, caller_org=caller_org
+                )
+            )
+        ):
+            raise KanonError(
+                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                message="Cross-org split of non-public PolicyDoc/Clause forbidden",
+            )
 
         redirect_ids = [
             tok.split(":", 1)[1]
@@ -1309,6 +1478,7 @@ async def execute_entity_merge_or_split_in_tx(
             extra_eids.add(tf.subj_entity_id)
             extra_eids.add(tf.obj_entity_id)
 
+        extra_eids = await expand_transitive_policy_lock_eids_in_tx(tx, extra_eids)
         locked = await tx.lock_entities_ascending(list(extra_eids))
         src = locked[s_ent.entity_id]
         tgt = locked[t_ent.entity_id]
@@ -1454,7 +1624,7 @@ async def execute_entity_merge_or_split_in_tx(
             tx,
             op_counter,
             locked,
-            [src.entity_id, tgt.entity_id],
+            extra_eids,
             force_policy_eids={
                 e.entity_id
                 for e in (src, tgt)
@@ -1572,9 +1742,14 @@ async def _is_policy_entity_allowed_for_doc(
     caller_org: str | None = None,
     *,
     for_doc_ownership: bool = False,
+    _visited: set[str] | None = None,
 ) -> bool:
     if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
         return True
+    seen = set(_visited or ())
+    if ent.entity_id in seen:
+        return False
+    seen.add(ent.entity_id)
     eff_org = src_doc.org_code if src_doc is not None else caller_org
     ent_probe = copy.deepcopy(ent)
     await resolve_policy_backing_doc_in_tx(tx, ent_probe)
@@ -1626,18 +1801,19 @@ async def _is_policy_entity_allowed_for_doc(
             bool(eff_org) and all(eff_org in f.owner_org_codes for f in own_facts)
         ):
             return False
-        res_eid = await resolve_tx_merge_chain(tx, ent_probe.entity_id)
-        if res_eid == ent_probe.entity_id:
+        next_eid = ent_probe.merged_into_id
+        if not next_eid or next_eid == ent_probe.entity_id:
             return False
-        res_ent = await tx.get_entity(res_eid)
-        if res_ent is None:
+        next_ent = await tx.get_entity(next_eid)
+        if next_ent is None:
             return False
         return await _is_policy_entity_allowed_for_doc(
             tx,
-            res_ent,
+            next_ent,
             src_doc,
             caller_org=eff_org,
             for_doc_ownership=for_doc_ownership,
+            _visited=seen,
         )
 
     if not marker_specs and has_unindexed_policy_lineage(
@@ -1886,8 +2062,14 @@ async def _prepare_review_endpoint_in_tx(
         if existing_ext is not None:
             resolved_ext = await resolve_tx_merge_chain(tx, existing_ext.entity_id)
             resolved_ext_ent = await tx.get_entity(resolved_ext)
-            if resolved_ext_ent is not None and await _is_policy_entity_allowed_for_doc(
-                tx, resolved_ext_ent, src_doc, caller_org=eff_org
+            if (
+                await _is_policy_entity_allowed_for_doc(
+                    tx, existing_ext, src_doc, caller_org=eff_org
+                )
+                and resolved_ext_ent is not None
+                and await _is_policy_entity_allowed_for_doc(
+                    tx, resolved_ext_ent, src_doc, caller_org=eff_org
+                )
             ):
                 return resolved_ext, None
             ext_doc_key = f"{ext_doc_key}_{uuid7_hex()[:8]}"
@@ -2192,17 +2374,9 @@ async def execute_review_decision_in_tx(
     pending_new = {e.entity_id: e for e in (subj_new, obj_new) if e is not None}
     for new_eid in sorted(pending_new):
         await tx.insert_entity_if_absent(pending_new[new_eid])
-    rev_lock_eids: set[str] = {subj_id, obj_id}
-    for ep_eid in (subj_id, obj_id):
-        ep_ent = await tx.get_entity(ep_eid)
-        if ep_ent is not None and ep_ent.entity_type in (
-            EntityType.POLICY_DOC.value,
-            EntityType.CLAUSE.value,
-        ):
-            for pf in await tx.list_facts_for_entity(ep_eid):
-                if not pf.is_masked:
-                    rev_lock_eids.add(pf.subj_entity_id)
-                    rev_lock_eids.add(pf.obj_entity_id)
+    rev_lock_eids = await expand_transitive_policy_lock_eids_in_tx(
+        tx, {subj_id, obj_id}, include_exclusive_neighbors=True
+    )
     locked = await tx.lock_entities_ascending(sorted(rev_lock_eids))
     subj_created = subj_new is not None
     obj_created = obj_new is not None
