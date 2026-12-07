@@ -7,6 +7,7 @@ import unicodedata
 from typing import Any
 
 from kanonrag.adapters.model_spi.client import ModelSPIClient
+from kanonrag.core.codecs.ids import has_internal_alias_prefix
 from kanonrag.core.config.settings import KanonSettings
 from kanonrag.core.domain.enums import ChunkType, ReviewTriggerReason
 from kanonrag.core.domain.models import ChunkRecord, OntologySchemaRule
@@ -34,6 +35,10 @@ def filter_by_ontology_whitelist(
         if item.get("subj_type") not in rule.allowed_subj_types:
             continue
         if item.get("obj_type") not in rule.allowed_obj_types:
+            continue
+        if has_internal_alias_prefix(str(item.get("subj_name") or "")) or has_internal_alias_prefix(
+            str(item.get("obj_name") or "")
+        ):
             continue
         passed.append(item)
     return passed

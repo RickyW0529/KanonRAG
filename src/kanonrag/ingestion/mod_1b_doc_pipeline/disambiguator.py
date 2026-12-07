@@ -8,9 +8,12 @@ from typing import Any
 
 from kanonrag.core.codecs.crypto import compute_cert_no_hmac, encrypt_cert_no, mask_cert_no
 from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
     extract_entity_owner_orgs,
     extract_policy_doc_ids,
+    has_internal_alias_prefix,
     has_unindexed_policy_lineage,
+    is_own_ext_or_prov_doc_id,
     make_entity_id,
     make_entity_owner_org_marker,
     normalize_policy_doc_id_aliases,
@@ -109,12 +112,16 @@ async def _is_policy_entity_allowed(
             return False
 
     stub_owners = extract_entity_owner_orgs(ent.normalized_aliases)
+    if for_doc_ownership and stub_owners and (
+        eff_org not in stub_owners or any(o != eff_org for o in stub_owners)
+    ):
+        return False
     for ref_doc_id in doc_ids:
         if ref_doc_id.startswith(("ext_", "prov_")):
             if stub_owners:
                 if eff_org not in stub_owners:
                     return False
-            elif not ref_doc_id.startswith((f"ext_{eff_org}_", f"prov_{eff_org}_")):
+            elif not is_own_ext_or_prov_doc_id(ref_doc_id, eff_org):
                 return False
 
     marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
@@ -194,9 +201,22 @@ async def _is_policy_entity_allowed(
             return (
                 bool(doc_ids)
                 and all(
-                    did in dmap or did.startswith((f"ext_{eff_org}_", f"prov_{eff_org}_"))
+                    did in dmap or is_own_ext_or_prov_doc_id(did, eff_org)
                     for did in doc_ids
                 )
+            )
+        if (
+            for_doc_ownership
+            and not dmap
+            and not stub_owners
+            and not any(did.startswith(("ext_", "prov_")) for did in doc_ids)
+        ):
+            return bool(all_facts) and all(
+                [
+                    eff_org in f.owner_org_codes
+                    or await does_org_own_fact_ro(relational, f, eff_org, use_primary=True)
+                    for f in all_facts
+                ]
             )
         is_mixed_dids = bool(dmap) or len(doc_ids) > 1 or for_doc_ownership
         if is_mixed_dids:
@@ -256,6 +276,7 @@ async def disambiguate_document_candidates(
                             [
                                 f"DOC_ID:{iso_key}",
                                 f"CLAUSE:{iso_key}:{de.canonical_name}",
+                                make_entity_owner_org_marker(doc.org_code),
                                 *(
                                     a
                                     for a in de.normalized_aliases
@@ -269,9 +290,10 @@ async def disambiguate_document_candidates(
                         )
                         iso_al = [
                             f"DOC_ID:{iso_key}",
+                            make_entity_owner_org_marker(doc.org_code),
                             *(
                                 [doc.doc_no]
-                                if doc.doc_no
+                                if (doc.doc_no and not has_internal_alias_prefix(doc.doc_no))
                                 else []
                             ),
                         ]
@@ -304,7 +326,18 @@ async def disambiguate_document_candidates(
                     doc_ent_remap[de.entity_id] = canon_de.entity_id
                     tgt_de = entities_by_id.get(canon_de.entity_id, canon_de)
                     merged_al = list(tgt_de.normalized_aliases)
-                    for al in (de.canonical_name, *de.normalized_aliases):
+                    for al in (
+                        *(
+                            []
+                            if has_internal_alias_prefix(de.canonical_name)
+                            else [de.canonical_name]
+                        ),
+                        *de.normalized_aliases,
+                    ):
+                        if has_internal_alias_prefix(al) and not al.startswith(
+                            INTERNAL_ENTITY_ALIAS_PREFIXES
+                        ):
+                            continue
                         if al and al != tgt_de.canonical_name and al not in merged_al:
                             merged_al.append(al)
                     tgt_de.normalized_aliases = normalize_policy_doc_id_aliases(merged_al)
@@ -492,8 +525,14 @@ async def disambiguate_document_candidates(
         return None  # Uncertified Person deferred to Round 2
 
     # Round 1: Resolve all certified entities & Company / PolicyDoc mentions
+    safe_extractions = [
+        item
+        for item in verified_extractions
+        if not has_internal_alias_prefix(str(item.get("subj_name") or ""))
+        and not has_internal_alias_prefix(str(item.get("obj_name") or ""))
+    ]
     resolved_slots: list[list[str | None]] = []
-    for item in verified_extractions:
+    for item in safe_extractions:
         s_eid = await _resolve_level1_mention(
             item["subj_name"], item["subj_type"], item.get("subj_cert_no")
         )
@@ -560,7 +599,7 @@ async def disambiguate_document_candidates(
     auth_rank = 80 if doc.doc_category == DocCategory.POLICY.value else 50
     fact_inputs: list[CandidateFactInput] = []
 
-    for idx, item in enumerate(verified_extractions):
+    for idx, item in enumerate(safe_extractions):
         s_eid, o_eid = resolved_slots[idx]
         if s_eid is None:
             s_eid = await _resolve_uncertified_person(item["subj_name"], o_eid)
@@ -630,17 +669,26 @@ async def disambiguate_document_candidates(
                 )
             )
         else:
+            ext_title = (rc.get("target_title") or "").strip()
+            if not ext_title or has_internal_alias_prefix(ext_title):
+                continue
+            ext_doc_no = (rc.get("target_doc_no") or "").strip() or None
+            if ext_doc_no and has_internal_alias_prefix(ext_doc_no):
+                ext_doc_no = None
+            clause_tag = (rc.get("target_clause") or "").strip() or None
+            if clause_tag and has_internal_alias_prefix(clause_tag):
+                clause_tag = None
             rc_ext_subj = doc_ent_remap.get(rc["subj_entity_id"], rc["subj_entity_id"])
-            lookup_tok = rc["target_doc_no"] or rc["target_title"]
+            lookup_tok = ext_doc_no or ext_title
             raw_matched_docs = await relational.find_documents_by_no_or_title_ro(
                 lookup_tok, use_primary=True
             )
             matched_docs = [
                 d for d in raw_matched_docs if _can_doc_reference_target(doc, d)
             ]
-            if not matched_docs and rc["target_doc_no"]:
+            if not matched_docs and ext_doc_no:
                 fallback_docs = await relational.find_documents_by_no_or_title_ro(
-                    rc["target_title"], use_primary=True
+                    ext_title, use_primary=True
                 )
                 matched_docs = [
                     d for d in fallback_docs if _can_doc_reference_target(doc, d)
@@ -656,13 +704,12 @@ async def disambiguate_document_candidates(
                 tgt_chunks = await relational.list_chunks_by_doc_ro(
                     tgt_doc.doc_id, active_only=True, use_primary=True
                 )
-                clause_tag = rc.get("target_clause")
                 hit_cids: list[str] = []
                 tgt_eid: str | None = None
                 tgt_etype = EntityType.POLICY_DOC.value
                 tgt_cname = tgt_doc.doc_title
                 tgt_aliases = [f"DOC_ID:{tgt_doc.doc_id}"]
-                if tgt_doc.doc_no:
+                if tgt_doc.doc_no and not has_internal_alias_prefix(tgt_doc.doc_no):
                     tgt_aliases.append(tgt_doc.doc_no)
                 if clause_tag:
                     for tc in tgt_chunks:
@@ -699,10 +746,10 @@ async def disambiguate_document_candidates(
                     and not await _is_policy_entity_allowed(relational, canon_te, doc)
                 )
                 if te_disallowed:
-                    ref_key = f"{doc.org_code}_{rc['target_doc_no'] or rc['target_title']}_{uuid7_hex()[:8]}"
+                    ref_key = f"{doc.org_code}_{ext_doc_no or ext_title}_{uuid7_hex()[:8]}"
                     prov_doc_token = f"prov_{ref_key}"
                     if tgt_etype == EntityType.CLAUSE.value:
-                        spath_iso = str(clause_tag or rc["target_title"])
+                        spath_iso = str(clause_tag or ext_title)
                         tgt_eid = make_entity_id(
                             EntityType.CLAUSE.value,
                             doc_id=prov_doc_token,
@@ -713,16 +760,16 @@ async def disambiguate_document_candidates(
                             f"CLAUSE:{prov_doc_token}:{spath_iso}",
                             make_entity_owner_org_marker(doc.org_code),
                         ]
-                        iso_cname = f"{rc['target_title']} {spath_iso}".strip()
+                        iso_cname = f"{ext_title} {spath_iso}".strip()
                     else:
                         tgt_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=prov_doc_token)
                         aliases = [
                             f"DOC_ID:{prov_doc_token}",
                             make_entity_owner_org_marker(doc.org_code),
                         ]
-                        iso_cname = rc["target_title"]
-                    if rc.get("target_doc_no"):
-                        aliases.append(rc["target_doc_no"])
+                        iso_cname = ext_title
+                    if ext_doc_no:
+                        aliases.append(ext_doc_no)
                     entities_by_id.setdefault(
                         tgt_eid,
                         EntityRecord(
@@ -776,7 +823,7 @@ async def disambiguate_document_candidates(
                     target_doc_id_val = tgt_doc.doc_id
             else:
                 # External or unauthorized policy: create isolated PROVISIONAL PolicyDoc entity (SPEC-004 §3.3.3)
-                ref_key = f"{doc.org_code}_{rc['target_doc_no'] or rc['target_title']}"
+                ref_key = f"{doc.org_code}_{ext_doc_no or ext_title}"
                 prov_doc_token = f"prov_{ref_key}"
                 tgt_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=prov_doc_token)
                 raw_prov_map = await relational.get_entities_by_ids([tgt_eid], use_primary=True)
@@ -802,14 +849,14 @@ async def disambiguate_document_candidates(
                         f"DOC_ID:{prov_doc_token}",
                         make_entity_owner_org_marker(doc.org_code),
                     ]
-                    if rc.get("target_doc_no"):
-                        aliases.append(rc["target_doc_no"])
+                    if ext_doc_no:
+                        aliases.append(ext_doc_no)
                     entities_by_id.setdefault(
                         tgt_eid,
                         EntityRecord(
                             entity_id=tgt_eid,
                             entity_type=EntityType.POLICY_DOC.value,
-                            canonical_name=rc["target_title"],
+                            canonical_name=ext_title,
                             normalized_aliases=aliases,
                             cert_no_hmac=None,
                             cert_no_cipher=None,

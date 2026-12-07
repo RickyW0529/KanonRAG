@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     extract_policy_doc_ids,
+    has_internal_alias_prefix,
     has_unindexed_policy_lineage,
 )
 from kanonrag.core.config.settings import KanonSettings
@@ -111,7 +112,7 @@ class ChannelAGraphRecall:
 
         for mention in plan.extracted_entity_mentions:
             m_name = mention.get("name") or ""
-            if not m_name or m_name.upper().startswith(INTERNAL_ENTITY_ALIAS_PREFIXES):
+            if not m_name or has_internal_alias_prefix(m_name):
                 continue
             m_type = mention.get("type_hint")
             hits = await self._relational.search_entities_lexical(

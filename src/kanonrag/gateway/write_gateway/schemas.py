@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from kanonrag.core.codecs.crypto import normalize_cert_no
-from kanonrag.core.codecs.ids import parse_and_validate_s3_uri
+from kanonrag.core.codecs.ids import has_internal_alias_prefix, parse_and_validate_s3_uri
 from kanonrag.core.domain.enums import (
     DocCategory,
     ProvenanceType,
@@ -59,6 +59,15 @@ class DocumentSubmitRequest(BaseModel):
     def _non_blank_titles(cls, v: str) -> str:
         if not v.strip():
             raise ValueError("Document titles must not be blank")
+        if has_internal_alias_prefix(v):
+            raise ValueError("Document titles cannot start with a reserved internal alias prefix")
+        return v
+
+    @field_validator("doc_no")
+    @classmethod
+    def _chk_doc_no(cls, v: str | None) -> str | None:
+        if v is not None and has_internal_alias_prefix(v):
+            raise ValueError("doc_no cannot start with a reserved internal alias prefix")
         return v
 
     @field_validator("doc_category")
@@ -146,6 +155,15 @@ class BatchEntityInput(BaseModel):
     risk_status: str = Field(default="正常", max_length=32)
     entity_status: Literal["VERIFIED", "PROVISIONAL"] | None = None
 
+    @field_validator("canonical_name")
+    @classmethod
+    def _forbid_internal_canonical_name(cls, v: str) -> str:
+        if has_internal_alias_prefix(v):
+            raise ValueError(
+                "canonical_name cannot start with a reserved internal alias prefix"
+            )
+        return v
+
     @field_validator("cert_no")
     @classmethod
     def _valid_cert_no(cls, v: str | None) -> str | None:
@@ -159,16 +177,36 @@ class BatchEntityInput(BaseModel):
     @classmethod
     def _forbid_internal_merge_markers(cls, v: list[str]) -> list[str]:
         for al in v:
-            if isinstance(al, str) and al.strip().upper().startswith(
-                ("UNINDEXED_POL:", "OWNER_ORG:")
+            if isinstance(al, str) and has_internal_alias_prefix(
+                al, ("CHUNK_ID:", "UNINDEXED_POL:", "OWNER_ORG:")
             ):
                 raise ValueError(
-                    "Reserved internal alias prefixes ('UNINDEXED_POL:', 'OWNER_ORG:') are forbidden in external input"
+                    "Reserved internal alias prefixes ('CHUNK_ID:', 'UNINDEXED_POL:', 'OWNER_ORG:') are forbidden in external input"
                 )
         return v
 
     @model_validator(mode="after")
     def _chk_entity_id_and_status(self) -> BatchEntityInput:
+        cleaned_aliases: list[str] = []
+        for al in self.normalized_aliases:
+            if self.entity_type in ("Company", "Person"):
+                if has_internal_alias_prefix(al):
+                    raise ValueError(
+                        f"Reserved internal alias prefixes are forbidden for {self.entity_type}"
+                    )
+                cleaned_aliases.append(al)
+            else:
+                if has_internal_alias_prefix(al, ("DOC_ID:", "CLAUSE:")):
+                    stripped_al = al.strip()
+                    if not stripped_al.startswith(("DOC_ID:", "CLAUSE:")):
+                        raise ValueError(
+                            "PolicyDoc/Clause DOC_ID:/CLAUSE: aliases must use exact ASCII uppercase prefix"
+                        )
+                    cleaned_aliases.append(stripped_al)
+                else:
+                    cleaned_aliases.append(al)
+        self.normalized_aliases = cleaned_aliases
+
         if self.entity_type in ("PolicyDoc", "Clause"):
             if self.cert_no is not None:
                 raise ValueError(f"{self.entity_type} entity cannot carry cert_no")

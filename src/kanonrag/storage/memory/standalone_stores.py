@@ -19,6 +19,7 @@ from kanonrag.core.codecs.ids import (
     compute_bucket_id,
     extract_marker_fact_ids,
     extract_policy_doc_ids,
+    has_internal_alias_prefix,
     has_unindexed_policy_lineage,
     make_entity_id,
     normalize_policy_doc_id_aliases,
@@ -216,13 +217,22 @@ class _StandaloneTx:
     async def find_entities_by_name_or_alias(
         self, entity_type: str, norm_name: str
     ) -> list[EntityRecord]:
-        return [
-            copy.deepcopy(e)
-            for e in self.entities.values()
-            if e.entity_type == entity_type
-            and e.entity_status != "MERGED"
-            and (e.canonical_name == norm_name or norm_name in e.normalized_aliases)
-        ]
+        if not norm_name or has_internal_alias_prefix(norm_name):
+            return []
+        out: list[EntityRecord] = []
+        for e in self.entities.values():
+            if (
+                e.entity_type != entity_type
+                or e.entity_status == "MERGED"
+                or has_internal_alias_prefix(e.canonical_name)
+            ):
+                continue
+            public_aliases = [
+                al for al in e.normalized_aliases if not has_internal_alias_prefix(al)
+            ]
+            if e.canonical_name == norm_name or norm_name in public_aliases:
+                out.append(copy.deepcopy(e))
+        return out
 
     async def find_policy_entities_by_doc_id(self, doc_id: str) -> list[EntityRecord]:
         if not doc_id:
@@ -930,17 +940,17 @@ class InMemoryRelationalStore:
     ) -> list[tuple[EntityRecord, float]]:
         scored: list[tuple[EntityRecord, float]] = []
         norm_m = mention.strip()
-        if not norm_m or norm_m.upper().startswith(INTERNAL_ENTITY_ALIAS_PREFIXES):
+        if not norm_m or has_internal_alias_prefix(norm_m):
             return []
         for e in self.entities.values():
-            if e.entity_status == "MERGED":
+            if e.entity_status == "MERGED" or has_internal_alias_prefix(e.canonical_name):
                 continue
             if entity_type and e.entity_type != entity_type:
                 continue
             public_aliases = [
                 al
                 for al in e.normalized_aliases
-                if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                if not has_internal_alias_prefix(al)
             ]
             alias_exact = 1.0 if norm_m in public_aliases else 0.0
             name_exact = 1.0 if norm_m == e.canonical_name else 0.0
@@ -970,13 +980,22 @@ class InMemoryRelationalStore:
     async def find_entities_by_name_or_alias_ro(
         self, entity_type: str, norm_name: str, *, use_primary: bool = False
     ) -> list[EntityRecord]:
-        return [
-            copy.deepcopy(e)
-            for e in self.entities.values()
-            if e.entity_type == entity_type
-            and e.entity_status != "MERGED"
-            and (e.canonical_name == norm_name or norm_name in e.normalized_aliases)
-        ]
+        if not norm_name or has_internal_alias_prefix(norm_name):
+            return []
+        out: list[EntityRecord] = []
+        for e in self.entities.values():
+            if (
+                e.entity_type != entity_type
+                or e.entity_status == "MERGED"
+                or has_internal_alias_prefix(e.canonical_name)
+            ):
+                continue
+            public_aliases = [
+                al for al in e.normalized_aliases if not has_internal_alias_prefix(al)
+            ]
+            if e.canonical_name == norm_name or norm_name in public_aliases:
+                out.append(copy.deepcopy(e))
+        return out
 
     async def list_chunks_by_doc_ro(
         self, doc_id: str, active_only: bool = True, *, use_primary: bool = False

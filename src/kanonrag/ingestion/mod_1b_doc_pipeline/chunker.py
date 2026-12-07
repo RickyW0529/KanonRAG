@@ -7,7 +7,7 @@ from datetime import date
 from typing import Any
 
 from kanonrag.adapters.doc_parser.layout_merger import build_table_coord_meta
-from kanonrag.core.codecs.ids import make_chunk_id, make_entity_id
+from kanonrag.core.codecs.ids import has_internal_alias_prefix, make_chunk_id, make_entity_id
 from kanonrag.core.domain.enums import ChunkType, EntityStatus, EntityType, RelationType
 from kanonrag.core.domain.models import ChunkRecord, DocumentRecord, EntityRecord
 
@@ -294,7 +294,7 @@ def build_chunks_and_doc_entities(
 
     doc_ent_id = make_entity_id(EntityType.POLICY_DOC.value, doc_id=doc.doc_id)
     doc_aliases = [f"DOC_ID:{doc.doc_id}"]
-    if doc.doc_no:
+    if doc.doc_no and not has_internal_alias_prefix(doc.doc_no):
         doc_aliases.append(doc.doc_no)
     doc_entities.append(
         {
@@ -356,6 +356,15 @@ def build_chunks_and_doc_entities(
                     )
 
         for m_ext in _EXTERNAL_REF_RE.finditer(chk.raw_text):
+            ext_title = m_ext.group("title").strip()
+            if not ext_title or has_internal_alias_prefix(ext_title):
+                continue
+            ext_doc_no = (m_ext.group("doc_no") or "").strip() or None
+            if ext_doc_no and has_internal_alias_prefix(ext_doc_no):
+                ext_doc_no = None
+            ext_clause = (m_ext.group("clause") or "").strip() or None
+            if ext_clause and has_internal_alias_prefix(ext_clause):
+                ext_clause = None
             rel_t = (
                 RelationType.SUPPLEMENTS.value
                 if (m_ext.group("verb") == "对" or m_ext.group("supp"))
@@ -366,9 +375,9 @@ def build_chunks_and_doc_entities(
                     "kind": "EXTERNAL",
                     "subj_entity_id": subj_cls_eid,
                     "subj_chunk_id": chk.chunk_id,
-                    "target_title": m_ext.group("title").strip(),
-                    "target_doc_no": (m_ext.group("doc_no") or "").strip() or None,
-                    "target_clause": (m_ext.group("clause") or "").strip() or None,
+                    "target_title": ext_title,
+                    "target_doc_no": ext_doc_no,
+                    "target_clause": ext_clause,
                     "rel_type": rel_t,
                     "verbatim_quote": m_ext.group(0),
                 }

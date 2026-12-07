@@ -8,6 +8,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 from collections.abc import Iterable, Mapping
 from datetime import date
 from typing import Any
@@ -21,6 +22,28 @@ INTERNAL_ENTITY_ALIAS_PREFIXES: tuple[str, ...] = (
 )
 
 _SAFE_S3_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+_SUB_ORG_REST_RE = re.compile(r"^[A-Z][A-Z0-9]*_")
+
+
+def has_internal_alias_prefix(
+    s: str,
+    prefixes: tuple[str, ...] = INTERNAL_ENTITY_ALIAS_PREFIXES,
+) -> bool:
+    """Return True if NFKC-normalized, stripped, uppercased `s` starts with any reserved internal alias prefix."""
+    if not isinstance(s, str):
+        return False
+    return unicodedata.normalize("NFKC", s).strip().upper().startswith(prefixes)
+
+
+def is_own_ext_or_prov_doc_id(doc_id: str, org_code: str | None) -> bool:
+    """Return True iff `ext_...` / `prov_...` `doc_id` belongs to `org_code` and not to an uppercase `<ORG>_<SUB>_...` sub-org."""
+    if not org_code or not isinstance(doc_id, str):
+        return False
+    for pfx in (f"ext_{org_code}_", f"prov_{org_code}_"):
+        if doc_id.startswith(pfx):
+            rest = doc_id[len(pfx) :]
+            return bool(rest) and not bool(_SUB_ORG_REST_RE.match(rest))
+    return False
 
 
 def parse_and_validate_s3_uri(

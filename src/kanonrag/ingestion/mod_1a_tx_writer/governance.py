@@ -7,7 +7,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Iterable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -18,10 +18,13 @@ from kanonrag.core.codecs.crypto import (
     normalize_cert_no,
 )
 from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
     compute_bucket_id,
     extract_entity_owner_orgs,
     extract_policy_doc_ids,
+    has_internal_alias_prefix,
     has_unindexed_policy_lineage,
+    is_own_ext_or_prov_doc_id,
     jcs_canonicalize,
     make_entity_id,
     make_entity_owner_org_marker,
@@ -63,6 +66,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     cap_visibility_by_policy_endpoints,
     collect_fact_owner_orgs_in_tx,
     compute_policy_entity_visibility_and_mask,
+    derive_marker_spec_visibility,
     does_org_own_fact_in_tx,
     does_org_solely_own_fact_in_tx,
     emit_entity_cdc_with_backing_doc_in_tx,
@@ -72,6 +76,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     is_marker_spec_allowed_for_org,
     is_policy_entity_fact_dependent_in_tx,
     is_provisional_entity_allowed_for_org_in_tx,
+    requires_cross_org_masked_ownership_guard,
     resolve_policy_backing_doc_in_tx,
     resolve_tx_merge_chain,
 )
@@ -411,6 +416,10 @@ def validate_modified_candidate_fields(mc: Any) -> None:
             v = mc[nk]
             if not isinstance(v, str) or not v.strip() or len(v) > 256:
                 raise ValueError(f"{nk} in modified_candidate must be a non-empty string (<=256 chars)")
+            if has_internal_alias_prefix(v):
+                raise ValueError(
+                    f"{nk} in modified_candidate cannot start with a reserved internal alias prefix"
+                )
 
     for ik in ("subj_entity_id", "obj_entity_id"):
         if ik in mc:
@@ -610,15 +619,9 @@ async def execute_supersede_in_tx(
     dead_chunk_ids = [chk.chunk_id for chk in active_chunks]
     affected_facts = await tx.list_active_facts_referencing_chunks(dead_chunk_ids)
 
-    find_pol_fn = getattr(tx, "find_policy_entities_by_doc_id", None)
     old_doc_pol_eids: set[str] = set()
-    if callable(find_pol_fn):
-        for pe in await find_pol_fn(old_doc_id):
-            old_doc_pol_eids.add(await resolve_tx_merge_chain(tx, pe.entity_id))
-    else:
-        for et in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
-            for pe in await tx.find_entities_by_name_or_alias(et, f"DOC_ID:{old_doc_id}"):
-                old_doc_pol_eids.add(await resolve_tx_merge_chain(tx, pe.entity_id))
+    for pe in await tx.find_policy_entities_by_doc_id(old_doc_id):
+        old_doc_pol_eids.add(await resolve_tx_merge_chain(tx, pe.entity_id))
     raw_old_doc_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=old_doc.doc_id)
     if await tx.get_entity(raw_old_doc_eid) is not None:
         old_doc_pol_eids.add(await resolve_tx_merge_chain(tx, raw_old_doc_eid))
@@ -638,7 +641,7 @@ async def execute_supersede_in_tx(
             existing_ent = await tx.get_entity(raw_eid)
             if existing_ent is None:
                 aliases = [f"DOC_ID:{doc_obj.doc_id}"]
-                if doc_obj.doc_no:
+                if doc_obj.doc_no and not has_internal_alias_prefix(doc_obj.doc_no):
                     aliases.append(doc_obj.doc_no)
                 ent = EntityRecord(
                     entity_id=raw_eid,
@@ -1048,6 +1051,193 @@ async def execute_mask_edges_in_tx(
     return updated_ids
 
 
+@dataclass(slots=True)
+class _PolicyMergeOwnershipInfo:
+    has_any_backing_doc: bool
+    has_foreign_backing_doc: bool
+    has_own_backing_doc: bool
+    has_foreign_owner_org: bool
+    has_own_stub_marker: bool
+    has_foreign_marker: bool
+    has_non_public_marker: bool
+    has_foreign_fact: bool
+    has_own_fact: bool
+    has_non_public_fact: bool
+    unmasked_pub_fact_count: int
+    is_non_public_or_empty: bool
+    has_any_foreign_claim: bool
+    is_solely_caller_owned: bool
+    is_caller_owned_pub_unindexed_stub: bool
+
+
+async def _inspect_policy_merge_ownership_in_tx(
+    tx: RelationalTxPort,
+    ent: EntityRecord,
+    caller_org: str,
+    *,
+    related_facts: list[FactRecord] | None = None,
+) -> _PolicyMergeOwnershipInfo:
+    ent_probe = copy.deepcopy(ent)
+    efacts = (
+        list(related_facts)
+        if related_facts is not None
+        else await tx.list_facts_for_entity(ent_probe.entity_id)
+    )
+    await resolve_policy_backing_doc_in_tx(tx, ent_probe, related_facts=efacts)
+    get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
+    dids = extract_policy_doc_ids(ent_probe.normalized_aliases)
+    dmap: dict[str, DocumentRecord] = {}
+    for did in dids:
+        d_rec = await get_doc_fn(did)
+        if d_rec is not None:
+            dmap[did] = d_rec
+
+    has_any_backing_doc = bool(dmap)
+    has_foreign_backing_doc = any(d.org_code != caller_org for d in dmap.values())
+    has_own_backing_doc = any(d.org_code == caller_org for d in dmap.values())
+
+    stub_owners = extract_entity_owner_orgs(ent_probe.normalized_aliases)
+    has_foreign_owner_org = any(o != caller_org for o in stub_owners) or (
+        not stub_owners
+        and any(
+            did.startswith(("ext_", "prov_"))
+            and not is_own_ext_or_prov_doc_id(did, caller_org)
+            for did in dids
+        )
+    )
+    has_own_stub_marker = (
+        caller_org in stub_owners and not any(o != caller_org for o in stub_owners)
+    ) or (
+        not stub_owners
+        and any(
+            did.startswith(("ext_", "prov_"))
+            and is_own_ext_or_prov_doc_id(did, caller_org)
+            for did in dids
+        )
+    )
+
+    all_efacts = await extend_entity_facts_with_marker_fids_in_tx(tx, ent_probe, efacts)
+    marker_specs = parse_unindexed_policy_marker_specs(ent_probe.normalized_aliases)
+    eff_specs = (
+        expand_marker_specs_for_entity(marker_specs, all_efacts, ent_probe.entity_id)
+        if marker_specs
+        else []
+    )
+    has_non_public_marker = False
+    has_foreign_marker = False
+    mf_by_id = {f.fact_id: f for f in all_efacts}
+    for ms in eff_specs:
+        m_eid, m_tr, m_fids = ms
+        cur_m_vis = derive_marker_spec_visibility(ms, all_efacts)
+        if (m_tr is not None and m_tr[0] != VisibilityTier.PUBLIC_FULL.value) or (
+            cur_m_vis[0] != VisibilityTier.PUBLIC_FULL.value
+        ):
+            has_non_public_marker = True
+        if not is_marker_spec_allowed_for_org(ms, all_efacts, caller_org):
+            has_foreign_marker = True
+        if m_tr is not None and any(o != caller_org for o in m_tr[1]):
+            has_foreign_marker = True
+        if m_eid != ent_probe.entity_id:
+            m_ent = await tx.get_entity(m_eid)
+            if m_ent is not None:
+                m_owners = extract_entity_owner_orgs(m_ent.normalized_aliases)
+                if any(o != caller_org for o in m_owners):
+                    has_foreign_marker = True
+                for mdid in extract_policy_doc_ids(m_ent.normalized_aliases):
+                    mdoc = await get_doc_fn(mdid)
+                    if mdoc is not None and mdoc.org_code != caller_org:
+                        has_foreign_marker = True
+                    if (
+                        mdid.startswith(("ext_", "prov_"))
+                        and not m_owners
+                        and not is_own_ext_or_prov_doc_id(mdid, caller_org)
+                    ):
+                        has_foreign_marker = True
+        if m_fids:
+            for mfid in m_fids:
+                mf = mf_by_id.get(mfid) or await tx.get_fact(mfid)
+                if mf is not None:
+                    mf_owners = await collect_fact_owner_orgs_in_tx(tx, mf)
+                    if any(o != caller_org for o in mf_owners):
+                        has_foreign_marker = True
+
+    unmasked_pub_fact_count = sum(
+        1
+        for f in efacts
+        if not f.is_masked
+        and f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+    )
+    has_non_public_fact = any(
+        f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
+        or (f.base_visibility_tier not in (None, VisibilityTier.PUBLIC_FULL.value))
+        or (f.is_masked and bool((f.chunk_evidence_map or {}).get("__gov_masked__")))
+        for f in all_efacts
+    )
+    has_foreign_fact = False
+    has_own_fact = False
+    for f in all_efacts:
+        f_owners = await collect_fact_owner_orgs_in_tx(tx, f)
+        if caller_org in f_owners:
+            has_own_fact = True
+        if not f_owners or any(o != caller_org for o in f_owners):
+            has_foreign_fact = True
+
+    is_non_public_entity = (
+        any(
+            d.visibility_tier != VisibilityTier.PUBLIC_FULL.value
+            for d in dmap.values()
+        )
+        or has_non_public_fact
+        or has_non_public_marker
+    )
+    is_non_public_or_empty = is_non_public_entity or (
+        not has_any_backing_doc and unmasked_pub_fact_count == 0
+    )
+    has_any_foreign_claim = (
+        has_foreign_backing_doc
+        or has_foreign_owner_org
+        or has_foreign_marker
+        or has_foreign_fact
+    )
+    is_solely_caller_owned = not has_any_foreign_claim and (
+        has_own_backing_doc or has_own_stub_marker or has_own_fact
+    )
+    is_caller_owned_pub_unindexed_stub = (
+        not has_any_backing_doc
+        and not has_foreign_owner_org
+        and not has_foreign_marker
+        and (
+            has_own_stub_marker
+            or (
+                not stub_owners
+                and not any(did.startswith(("ext_", "prov_")) for did in dids)
+                and has_own_fact
+                and not has_foreign_fact
+            )
+        )
+        and unmasked_pub_fact_count >= 1
+        and not has_non_public_fact
+        and not has_non_public_marker
+    )
+    return _PolicyMergeOwnershipInfo(
+        has_any_backing_doc=has_any_backing_doc,
+        has_foreign_backing_doc=has_foreign_backing_doc,
+        has_own_backing_doc=has_own_backing_doc,
+        has_foreign_owner_org=has_foreign_owner_org,
+        has_own_stub_marker=has_own_stub_marker,
+        has_foreign_marker=has_foreign_marker,
+        has_non_public_marker=has_non_public_marker,
+        has_foreign_fact=has_foreign_fact,
+        has_own_fact=has_own_fact,
+        has_non_public_fact=has_non_public_fact,
+        unmasked_pub_fact_count=unmasked_pub_fact_count,
+        is_non_public_or_empty=is_non_public_or_empty,
+        has_any_foreign_claim=has_any_foreign_claim,
+        is_solely_caller_owned=is_solely_caller_owned,
+        is_caller_owned_pub_unindexed_stub=is_caller_owned_pub_unindexed_stub,
+    )
+
+
 async def execute_entity_merge_or_split_in_tx(
     tx: RelationalTxPort,
     op_counter: TxOpCounter,
@@ -1090,24 +1280,86 @@ async def execute_entity_merge_or_split_in_tx(
                 code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
                 message="Source and target entities must both be non-MERGED",
             )
-        if (
-            caller_org is not None
-            and s_pre.entity_type in ("PolicyDoc", "Clause")
-            and (
-                not await _is_policy_entity_allowed_for_doc(
-                    tx, s_pre, None, caller_org=caller_org
-                )
-                or not await _is_policy_entity_allowed_for_doc(
-                    tx, t_pre, None, caller_org=caller_org
-                )
-            )
-        ):
-            raise KanonError(
-                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                message="Cross-org merge of non-public PolicyDoc/Clause forbidden",
-            )
 
         downstream = await tx.find_downstream_merged_entities(source_entity_id)
+        s_facts = await tx.list_facts_for_entity(source_entity_id)
+        t_facts = await tx.list_facts_for_entity(target_entity_id)
+
+        if caller_org is not None and s_pre.entity_type in ("PolicyDoc", "Clause"):
+            for chk_pol in (s_pre, t_pre, *downstream):
+                if not await _is_policy_entity_allowed_for_doc(
+                    tx, chk_pol, None, caller_org=caller_org
+                ):
+                    raise KanonError(
+                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                        message="Cross-org merge of non-public PolicyDoc/Clause forbidden",
+                    )
+            s_info = await _inspect_policy_merge_ownership_in_tx(
+                tx, s_pre, caller_org, related_facts=s_facts
+            )
+            t_info = await _inspect_policy_merge_ownership_in_tx(
+                tx, t_pre, caller_org, related_facts=t_facts
+            )
+            d_infos = [
+                await _inspect_policy_merge_ownership_in_tx(tx, d, caller_org)
+                for d in downstream
+            ]
+            src_can_tombstone = s_info.is_solely_caller_owned or (
+                s_info.is_caller_owned_pub_unindexed_stub
+                and not t_info.is_non_public_or_empty
+            )
+            if not src_can_tombstone:
+                raise KanonError(
+                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                    message="Cross-org tombstoning of another org's PolicyDoc/Clause forbidden",
+                )
+            for d_info in d_infos:
+                d_can_redirect = (
+                    not d_info.has_foreign_backing_doc
+                    and not d_info.has_foreign_owner_org
+                    and not d_info.has_foreign_marker
+                    and (
+                        not d_info.has_foreign_fact
+                        or (
+                            not d_info.has_any_backing_doc
+                            and d_info.has_own_stub_marker
+                            and not d_info.has_non_public_fact
+                            and not d_info.has_non_public_marker
+                            and not t_info.is_non_public_or_empty
+                        )
+                    )
+                )
+                if not d_can_redirect:
+                    raise KanonError(
+                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                        message="Cross-org redirect of downstream PolicyDoc/Clause forbidden",
+                    )
+            if (s_info.is_non_public_or_empty and t_info.has_any_foreign_claim) or (
+                t_info.is_non_public_or_empty and s_info.has_any_foreign_claim
+            ):
+                raise KanonError(
+                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                    message="Cross-org merge of non-PUBLIC_FULL PolicyDoc/Clause forbidden",
+                )
+            t_has_foreign_entity_owner = (
+                t_info.has_foreign_backing_doc
+                or t_info.has_foreign_owner_org
+                or t_info.has_foreign_marker
+                or (
+                    not t_info.has_own_backing_doc
+                    and not t_info.has_own_stub_marker
+                    and t_info.has_foreign_fact
+                )
+            )
+            if t_has_foreign_entity_owner and not (
+                s_info.is_caller_owned_pub_unindexed_stub
+                and not t_info.is_non_public_or_empty
+            ):
+                raise KanonError(
+                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                    message="Cross-org merge into another org's PolicyDoc/Clause forbidden",
+                )
+
         if caller_org is not None and s_pre.entity_type in (
             EntityType.COMPANY.value,
             EntityType.PERSON.value,
@@ -1120,8 +1372,112 @@ async def execute_entity_merge_or_split_in_tx(
                         code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
                         message="Cross-org merge of non-public PROVISIONAL entity forbidden",
                     )
-        s_facts = await tx.list_facts_for_entity(source_entity_id)
-        t_facts = await tx.list_facts_for_entity(target_entity_id)
+
+            async def _chk_prov_info(
+                ent_p: EntityRecord, pre_facts: list[FactRecord] | None = None
+            ) -> tuple[bool, bool, bool, bool, bool, int]:
+                is_unc = (
+                    ent_p.entity_status == EntityStatus.PROVISIONAL.value
+                    or not ent_p.cert_no_hmac
+                )
+                p_owners = extract_entity_owner_orgs(ent_p.normalized_aliases)
+                foreign_owner_org = bool(
+                    p_owners
+                    and (caller_org not in p_owners or any(o != caller_org for o in p_owners))
+                )
+                pfacts = (
+                    pre_facts
+                    if pre_facts is not None
+                    else await tx.list_facts_for_entity(ent_p.entity_id)
+                )
+                foreign_fact = False
+                foreign_non_pub = False
+                any_non_pub = False
+                unm_pub_cnt = 0
+                for pf in pfacts:
+                    if (
+                        not pf.is_masked
+                        and pf.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                    ):
+                        unm_pub_cnt += 1
+                    pf_non_pub = (
+                        pf.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
+                        or (
+                            pf.base_visibility_tier
+                            not in (None, VisibilityTier.PUBLIC_FULL.value)
+                        )
+                        or (
+                            pf.is_masked
+                            and bool((pf.chunk_evidence_map or {}).get("__gov_masked__"))
+                        )
+                    )
+                    if pf_non_pub:
+                        any_non_pub = True
+                    pf_owners = await collect_fact_owner_orgs_in_tx(tx, pf)
+                    if not pf_owners or pf_owners != {caller_org}:
+                        foreign_fact = True
+                        if pf_non_pub:
+                            foreign_non_pub = True
+                is_foreign_claim = foreign_owner_org or foreign_non_pub or (
+                    not p_owners and foreign_fact
+                )
+                return (
+                    is_unc,
+                    is_foreign_claim,
+                    foreign_fact,
+                    any_non_pub,
+                    bool(p_owners),
+                    unm_pub_cnt,
+                )
+
+            (
+                s_unc,
+                s_for_claim,
+                s_for_fact,
+                s_non_pub,
+                _,
+                s_pub_cnt,
+            ) = await _chk_prov_info(s_pre, s_facts)
+            (
+                t_unc,
+                t_for_claim,
+                t_for_fact,
+                t_non_pub,
+                _,
+                t_pub_cnt,
+            ) = await _chk_prov_info(t_pre, t_facts)
+            if s_unc and (
+                s_for_claim
+                or (s_for_fact and t_unc and (t_non_pub or t_for_claim))
+            ):
+                raise KanonError(
+                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                    message="Cross-org tombstoning of another org's PROVISIONAL entity forbidden",
+                )
+            for d_ent in downstream:
+                d_unc, d_for_claim, d_for_fact, _, _, _ = await _chk_prov_info(d_ent)
+                if d_unc and (
+                    d_for_claim or (d_for_fact and t_unc and (t_non_pub or t_for_claim))
+                ):
+                    raise KanonError(
+                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                        message="Cross-org redirect of downstream PROVISIONAL entity forbidden",
+                    )
+            if (
+                t_unc
+                and (t_for_claim or t_for_fact)
+                and (
+                    t_non_pub
+                    or t_pub_cnt == 0
+                    or not s_unc
+                    or s_non_pub
+                    or s_pub_cnt == 0
+                )
+            ):
+                raise KanonError(
+                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                    message="Cross-org merge with another org's PROVISIONAL entity forbidden",
+                )
 
         lock_set = await expand_transitive_policy_lock_eids_in_tx(
             tx,
@@ -1432,8 +1788,20 @@ async def execute_entity_merge_or_split_in_tx(
         t_is_indexed_pol = tgt.entity_type in ("PolicyDoc", "Clause") and bool(
             extract_policy_doc_ids(tgt.normalized_aliases)
         ) and not t_own_unidx
-        cand_names: list[str] = [src.canonical_name]
+        cand_names: list[str] = (
+            []
+            if has_internal_alias_prefix(src.canonical_name)
+            else [src.canonical_name]
+        )
         for raw_al in src.normalized_aliases:
+            if has_internal_alias_prefix(raw_al):
+                if not raw_al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES):
+                    continue
+                if tgt.entity_type in (
+                    EntityType.COMPANY.value,
+                    EntityType.PERSON.value,
+                ) and not raw_al.startswith("OWNER_ORG:"):
+                    continue
             if raw_al.startswith("OWNER_ORG:") and not t_is_empty_stub:
                 continue
             if (
@@ -1448,7 +1816,7 @@ async def execute_entity_merge_or_split_in_tx(
                     if raw_al.startswith("DOC_ID:")
                     else (raw_al.split(":", 2)[1] if len(raw_al.split(":", 2)) >= 2 else "")
                 )
-                if al_did.startswith(("ext_", "prov_")):
+                if al_did.startswith(("ext_", "prov_")) or al_did not in s_dmap:
                     continue
             cand_names.append(raw_al)
 
@@ -1621,66 +1989,191 @@ async def execute_entity_merge_or_split_in_tx(
                 code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
                 message="Source entity is not currently merged into the recorded target entity",
             )
-        if (
-            caller_org is not None
-            and t_ent.entity_type in ("PolicyDoc", "Clause")
-            and (
-                not await _is_policy_entity_allowed_for_doc(
-                    tx, s_ent, None, caller_org=caller_org
+        if caller_org is not None:
+            src_mig_fids = [
+                tok.split(":", 1)[1]
+                for tok in merge_rec.affected_fact_ids
+                if tok.startswith(
+                    ("SUBJ:", "OBJ:", "SWAP_SUBJ:", "SWAP_OBJ:", "SELF_MASKED:")
                 )
-                or not await _is_policy_entity_allowed_for_doc(
-                    tx, t_ent, None, caller_org=caller_org
-                )
+            ]
+            src_mig_facts: list[FactRecord] = []
+            seen_mig_fids: set[str] = set()
+            for sfid in src_mig_fids:
+                sf_rec = await tx.get_fact(sfid)
+                if sf_rec is not None and sf_rec.fact_id not in seen_mig_fids:
+                    seen_mig_fids.add(sf_rec.fact_id)
+                    src_mig_facts.append(sf_rec)
+            for sf_own in await tx.list_facts_for_entity(s_ent.entity_id):
+                if sf_own.fact_id not in seen_mig_fids:
+                    seen_mig_fids.add(sf_own.fact_id)
+                    src_mig_facts.append(sf_own)
+
+            src_unm = [sf for sf in src_mig_facts if not sf.is_masked]
+            src_has_unm_pub = any(
+                sf.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                for sf in src_unm
             )
-        ):
-            raise KanonError(
-                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                message="Cross-org split of non-public PolicyDoc/Clause forbidden",
+            src_has_non_pub = any(
+                sf.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
+                or (sf.base_visibility_tier not in (None, VisibilityTier.PUBLIC_FULL.value))
+                for sf in src_mig_facts
             )
-        if caller_org is not None and t_ent.entity_type in (
-            EntityType.COMPANY.value,
-            EntityType.PERSON.value,
-        ):
-            if not await is_provisional_entity_allowed_for_org_in_tx(
-                tx, s_ent, caller_org
-            ) or not await is_provisional_entity_allowed_for_org_in_tx(
-                tx, t_ent, caller_org
-            ):
+            stub_owners = extract_entity_owner_orgs(s_ent.normalized_aliases)
+            tgt_owners = extract_entity_owner_orgs(t_ent.normalized_aliases)
+
+            if stub_owners and caller_org not in stub_owners and not src_has_unm_pub:
                 raise KanonError(
                     code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                    message="Cross-org split of non-public PROVISIONAL entity forbidden",
+                    message="Cross-org split of another org's merged stub forbidden",
                 )
-            if (
-                merge_rec.prev_entity_status == EntityStatus.PROVISIONAL.value
-                or not s_ent.cert_no_hmac
+
+            if t_ent.entity_type in ("PolicyDoc", "Clause"):
+                if not await _is_policy_entity_allowed_for_doc(
+                    tx, s_ent, None, caller_org=caller_org
+                ) or not await _is_policy_entity_allowed_for_doc(
+                    tx, t_ent, None, caller_org=caller_org
+                ):
+                    raise KanonError(
+                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                        message="Cross-org split of non-public PolicyDoc/Clause forbidden",
+                    )
+                get_doc_sp_fn = getattr(tx, "get_document_ro", tx.get_document)
+                s_probe_sp = copy.deepcopy(s_ent)
+                t_probe_sp = copy.deepcopy(t_ent)
+                await resolve_policy_backing_doc_in_tx(tx, s_probe_sp)
+                await resolve_policy_backing_doc_in_tx(tx, t_probe_sp)
+                s_sp_dids = extract_policy_doc_ids(s_probe_sp.normalized_aliases)
+                t_sp_dids = extract_policy_doc_ids(t_probe_sp.normalized_aliases)
+                s_sp_dmap = {
+                    did: d
+                    for did in s_sp_dids
+                    if (d := await get_doc_sp_fn(did)) is not None
+                }
+                t_sp_dmap = {
+                    did: d
+                    for did in t_sp_dids
+                    if (d := await get_doc_sp_fn(did)) is not None
+                }
+                if any(d.org_code != caller_org for d in s_sp_dmap.values()):
+                    raise KanonError(
+                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                        message="Cross-org split of another org's indexed PolicyDoc/Clause forbidden",
+                    )
+                s_owned_by_caller = (caller_org in stub_owners) or (
+                    not stub_owners
+                    and any(
+                        did.startswith(("ext_", "prov_"))
+                        and is_own_ext_or_prov_doc_id(did, caller_org)
+                        for did in s_sp_dids
+                    )
+                )
+                t_owned_by_caller = (
+                    (bool(t_sp_dmap) and all(d.org_code == caller_org for d in t_sp_dmap.values()))
+                    or (caller_org in tgt_owners and not any(o != caller_org for o in tgt_owners))
+                    or (
+                        not t_sp_dmap
+                        and not tgt_owners
+                        and any(
+                            did.startswith(("ext_", "prov_"))
+                            and is_own_ext_or_prov_doc_id(did, caller_org)
+                            for did in t_sp_dids
+                        )
+                    )
+                )
+                if any(d.org_code != caller_org for d in t_sp_dmap.values()) and not (
+                    not s_sp_dmap
+                    and s_owned_by_caller
+                    and src_has_unm_pub
+                    and not src_has_non_pub
+                ):
+                    raise KanonError(
+                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                        message="Cross-org split on another org's indexed PolicyDoc/Clause forbidden",
+                    )
+                if (stub_owners and caller_org not in stub_owners) and (
+                    src_has_non_pub or not t_owned_by_caller
+                ):
+                    raise KanonError(
+                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                        message="Cross-org split of another org's PolicyDoc/Clause merge forbidden",
+                    )
+                if (
+                    not s_sp_dmap
+                    and not t_sp_dmap
+                    and not s_owned_by_caller
+                    and not t_owned_by_caller
+                ):
+                    src_owned_sp = bool(src_mig_facts) and all(
+                        [
+                            await does_org_own_fact_in_tx(tx, sf, caller_org)
+                            for sf in src_mig_facts
+                        ]
+                    )
+                    if not src_owned_sp:
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org split of another org's unindexed PolicyDoc/Clause forbidden",
+                        )
+
+            if t_ent.entity_type in (
+                EntityType.COMPANY.value,
+                EntityType.PERSON.value,
             ):
-                src_mig_fids = [
-                    tok.split(":", 1)[1]
-                    for tok in merge_rec.affected_fact_ids
-                    if tok.startswith(("SUBJ:", "OBJ:", "SWAP_SUBJ:", "SWAP_OBJ:", "SELF_MASKED:"))
-                ]
-                src_mig_facts: list[FactRecord] = []
-                for sfid in src_mig_fids:
-                    sf_rec = await tx.get_fact(sfid)
-                    if sf_rec is not None:
-                        src_mig_facts.append(sf_rec)
-                if src_mig_facts:
-                    src_unm = [sf for sf in src_mig_facts if not sf.is_masked]
-                    if not any(
-                        sf.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
-                        for sf in src_unm
+                if not await is_provisional_entity_allowed_for_org_in_tx(
+                    tx, s_ent, caller_org
+                ) or not await is_provisional_entity_allowed_for_org_in_tx(
+                    tx, t_ent, caller_org
+                ):
+                    raise KanonError(
+                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                        message="Cross-org split of non-public PROVISIONAL entity forbidden",
+                    )
+                if (
+                    merge_rec.prev_entity_status == EntityStatus.PROVISIONAL.value
+                    or not s_ent.cert_no_hmac
+                ):
+                    t_prov_owned_by_caller = (
+                        caller_org in tgt_owners
+                        and not any(o != caller_org for o in tgt_owners)
+                    )
+                    if (stub_owners and caller_org not in stub_owners) and (
+                        src_has_non_pub or not t_prov_owned_by_caller
                     ):
-                        chk_pool = src_unm if src_unm else src_mig_facts
-                        src_owned = False
-                        for sf in chk_pool:
-                            if await does_org_own_fact_in_tx(tx, sf, caller_org):
-                                src_owned = True
-                                break
-                        if not src_owned:
-                            raise KanonError(
-                                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                message="Cross-org split of non-public PROVISIONAL entity forbidden",
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org split of another org's PROVISIONAL entity forbidden",
+                        )
+                    if src_mig_facts:
+                        if not src_has_unm_pub:
+                            chk_pool = src_unm if src_unm else src_mig_facts
+                            src_owned = False
+                            for sf in chk_pool:
+                                if await does_org_own_fact_in_tx(tx, sf, caller_org):
+                                    src_owned = True
+                                    break
+                            if not src_owned:
+                                raise KanonError(
+                                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                                    message="Cross-org split of non-public PROVISIONAL entity forbidden",
+                                )
+                        elif not stub_owners and not t_prov_owned_by_caller:
+                            all_mig_owned = all(
+                                [
+                                    await does_org_own_fact_in_tx(tx, sf, caller_org)
+                                    for sf in src_mig_facts
+                                ]
                             )
+                            if not all_mig_owned:
+                                raise KanonError(
+                                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                                    message="Cross-org split of another org's PROVISIONAL entity forbidden",
+                                )
+                    elif not stub_owners and tgt_owners and caller_org not in tgt_owners:
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org split of another org's 0-fact PROVISIONAL entity forbidden",
+                        )
 
         redirect_ids = [
             tok.split(":", 1)[1]
@@ -2014,14 +2507,16 @@ async def _is_policy_entity_allowed_for_doc(
             return False
 
     stub_owners = extract_entity_owner_orgs(ent_probe.normalized_aliases)
+    if for_doc_ownership and stub_owners and (
+        not eff_org or eff_org not in stub_owners or any(o != eff_org for o in stub_owners)
+    ):
+        return False
     for ref_doc_id in doc_ids:
         if ref_doc_id.startswith(("ext_", "prov_")):
             if stub_owners:
                 if not eff_org or eff_org not in stub_owners:
                     return False
-            elif not eff_org or not ref_doc_id.startswith(
-                (f"ext_{eff_org}_", f"prov_{eff_org}_")
-            ):
+            elif not is_own_ext_or_prov_doc_id(ref_doc_id, eff_org):
                 return False
 
     marker_specs = parse_unindexed_policy_marker_specs(ent_probe.normalized_aliases)
@@ -2034,6 +2529,10 @@ async def _is_policy_entity_allowed_for_doc(
         )
         for ms in eff_specs:
             if not is_marker_spec_allowed_for_org(ms, all_efacts, eff_org):
+                return False
+            if for_doc_ownership and ms[1] is not None and any(
+                o != eff_org for o in ms[1][1]
+            ):
                 return False
         if for_doc_ownership and any(
             not f.is_masked
@@ -2056,6 +2555,33 @@ async def _is_policy_entity_allowed_for_doc(
             )
         ):
             return False
+        if not own_facts and stub_owners and (not eff_org or eff_org not in stub_owners):
+            find_latest_mrg_fn = getattr(tx, "find_latest_merge_for_source", None)
+            if callable(find_latest_mrg_fn):
+                latest_mrg = await find_latest_mrg_fn(ent_probe.entity_id)
+                mig_fids = (
+                    [
+                        tok.split(":", 1)[1]
+                        for tok in latest_mrg.affected_fact_ids
+                        if tok.startswith(
+                            ("SUBJ:", "OBJ:", "SWAP_SUBJ:", "SWAP_OBJ:", "SELF_MASKED:")
+                        )
+                    ]
+                    if latest_mrg is not None
+                    else []
+                )
+                has_pub_mig = False
+                for mfid in mig_fids:
+                    mf = await tx.get_fact(mfid)
+                    if (
+                        mf is not None
+                        and not mf.is_masked
+                        and mf.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                    ):
+                        has_pub_mig = True
+                        break
+                if not has_pub_mig:
+                    return False
         next_eid = ent_probe.merged_into_id
         if not next_eid or next_eid == ent_probe.entity_id:
             return False
@@ -2095,9 +2621,25 @@ async def _is_policy_entity_allowed_for_doc(
             return (
                 bool(doc_ids)
                 and all(
-                    did in dmap
-                    or (bool(eff_org) and did.startswith((f"ext_{eff_org}_", f"prov_{eff_org}_")))
+                    did in dmap or is_own_ext_or_prov_doc_id(did, eff_org)
                     for did in doc_ids
+                )
+            )
+        if (
+            for_doc_ownership
+            and not dmap
+            and not stub_owners
+            and not any(did.startswith(("ext_", "prov_")) for did in doc_ids)
+        ):
+            return (
+                bool(eff_org)
+                and bool(all_efacts)
+                and all(
+                    [
+                        eff_org in f.owner_org_codes
+                        or await does_org_own_fact_in_tx(tx, f, eff_org)
+                        for f in all_efacts
+                    ]
                 )
             )
         is_mixed_dids = bool(dmap) or len(doc_ids) > 1 or for_doc_ownership
@@ -2254,6 +2796,11 @@ async def _prepare_review_endpoint_in_tx(
             message=f"Unsupported entity_type in review candidate: {etype!r}",
         )
     norm_name = _normalize_review_name(raw_name or "未知实体")
+    if has_internal_alias_prefix(norm_name):
+        raise KanonError(
+            code=ErrorCode.INVALID_ARGUMENT,
+            message="Endpoint name in review candidate cannot start with a reserved internal alias prefix",
+        )
     if raw_cert:
         if etype in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
             raise KanonError(
@@ -2840,6 +3387,7 @@ async def execute_review_decision_in_tx(
                 and pf.rel_sub_type == (cand.get("rel_sub_type") or "")
                 and pf.external_biz_key == (cand.get("external_biz_key") or "")
                 and pf.valid_from == vf
+                and requires_cross_org_masked_ownership_guard(pf)
             ):
                 pf_owners = await collect_fact_owner_orgs_in_tx(tx, pf)
                 if pf_owners and pf_owners != {eff_caller_org}:

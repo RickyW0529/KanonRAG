@@ -9,7 +9,9 @@ from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     extract_entity_owner_orgs,
     extract_policy_doc_ids,
+    has_internal_alias_prefix,
     has_unindexed_policy_lineage,
+    is_own_ext_or_prov_doc_id,
     parse_unindexed_policy_marker_specs,
 )
 from kanonrag.core.domain.enums import EntityStatus, EntityType, VisibilityTier
@@ -95,7 +97,7 @@ def sanitize_policy_entity_for_caller(
                     (
                         al
                         for al in ent.normalized_aliases
-                        if not al.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                        if not has_internal_alias_prefix(al)
                         and al not in forbidden_raw
                         and not (d0.doc_title and d0.doc_title in al)
                     ),
@@ -259,14 +261,8 @@ def sanitize_policy_entity_for_caller(
                     facts_full_access = False
                 elif not stub_owners:
                     for tok in (ent.entity_id, *doc_ids):
-                        if tok.startswith(("ext_", "prov_")) and (
-                            not predicate.caller_org
-                            or not tok.startswith(
-                                (
-                                    f"ext_{predicate.caller_org}_",
-                                    f"prov_{predicate.caller_org}_",
-                                )
-                            )
+                        if tok.startswith(("ext_", "prov_")) and not is_own_ext_or_prov_doc_id(
+                            tok, predicate.caller_org
                         ):
                             facts_full_access = False
                             break

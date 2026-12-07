@@ -9,11 +9,14 @@ from kanonrag.core.codecs.crypto import (
     verify_governance_override_token,
 )
 from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
     compute_bucket_id,
     compute_cdc_partition,
     compute_request_sha256,
     extract_entity_owner_orgs,
     extract_marker_fact_ids,
+    has_internal_alias_prefix,
+    is_own_ext_or_prov_doc_id,
     jcs_canonicalize,
     make_chunk_id,
     make_community_id,
@@ -36,6 +39,7 @@ from kanonrag.core.codecs.lsn import (
 )
 
 __all__ = [
+    "INTERNAL_ENTITY_ALIAS_PREFIXES",
     "ZERO_LSN_HEX",
     "CompositeLSN",
     "compare_lsn_hex",
@@ -49,7 +53,9 @@ __all__ = [
     "encrypt_cert_no",
     "extract_entity_owner_orgs",
     "extract_marker_fact_ids",
+    "has_internal_alias_prefix",
     "int_to_pg_lsn",
+    "is_own_ext_or_prov_doc_id",
     "jcs_canonicalize",
     "make_chunk_id",
     "make_community_id",

@@ -14500,3 +14500,1349 @@ async def test_r5_reviewer_adversarial_stub_dos_prefix_collision_custom_roles_co
     serialized_env = _json.loads(captured_outbox[0][4])
     assert decode_lsn_hex(serialized_env["lsn_hex"]).ver_lsn_int == 501
     assert serialized_env["event_id"] == f"evt_{serialized_env['lsn_hex']}"
+
+
+@pytest.mark.asyncio
+async def test_r6_p0_1_internal_alias_prefix_sanitization_nfkc_fullwidth_and_mod1b_external_ref_guard() -> None:
+    """R6-P0-1: Block internal alias prefix injection & CHUNK_ID: existence oracle across schemas, MOD-1B _EXTERNAL_REF_RE, and MERGE alias copy."""
+    from kanonrag.core.codecs.ids import has_internal_alias_prefix
+    from kanonrag.core.domain.models import EntityRecord
+
+    for spoof in (
+        "DOC_ID:doc_1",
+        "  doc_id:doc_1 ",
+        "ＤＯＣ＿ＩＤ：doc_1",
+        "CLAUSE:doc_1:第一条",
+        "ＣＬＡＵＳＥ:doc_1:第一条",
+        "CHUNK_ID:chk_1",
+        "ＣＨＵＮＫ_ＩＤ:chk_1",
+        "UNINDEXED_POL:ent_1",
+        "ＵＮＩＮＤＥＸＥＤ_ＰＯＬ:ent_1",
+        "OWNER_ORG:ORG_A",
+        "ＯＷＮＥＲ_ＯＲＧ:ORG_A",
+    ):
+        assert has_internal_alias_prefix(spoof) is True
+    assert has_internal_alias_prefix("正常企业名称") is False
+
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    app = create_app(runtime=rt)
+    w_roles = "ROLE_INGEST_WRITER,ROLE_KG_GOVERNOR,ROLE_ANALYST"
+    md_ok = "第一章 总则\n\n第一条 合规正文。\n".encode()
+    u_ok = await rt.storage.objects.put_object("kb-raw-docs", "raw/r6_p01_ok.md", md_ok)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # 1. DocumentSubmitRequest rejects doc_title, masked_doc_title, doc_no with ASCII & NFKC fullwidth internal prefixes
+        for idx, bad_doc_fields in enumerate(
+            [
+                {"doc_title": "DOC_ID:doc_spoof", "masked_doc_title": "合规制度"},
+                {"doc_title": "ＵＮＩＮＤＥＸＥＤ_ＰＯＬ:ent_1", "masked_doc_title": "合规制度"},
+                {"doc_title": "正常制度", "masked_doc_title": "ＯＷＮＥＲ_ＯＲＧ:ORG_A"},
+                {"doc_title": "正常制度", "masked_doc_title": "合规制度", "doc_no": "CHUNK_ID:chk_99"},
+                {"doc_title": "正常制度", "masked_doc_title": "合规制度", "doc_no": "ＤＯＣ_ＩＤ:doc_99"},
+            ]
+        ):
+            r_bad_doc = await client.post(
+                "/v1/ingestion/documents",
+                headers=_headers("ORG_A", roles=w_roles, idem=f"r6-p01-baddoc-{idx}"),
+                json={
+                    "doc_id": f"doc_r6_p01_bad_{idx}",
+                    "doc_title": "正常制度",
+                    "masked_doc_title": "合规制度",
+                    "doc_category": "POLICY",
+                    "provenance_type": "POLICY_ORIGINAL",
+                    "visibility_tier": "PUBLIC_FULL",
+                    "org_code": "ORG_A",
+                    "acl_roles": ["ROLE_ANALYST"],
+                    "publish_date": "2026-01-01",
+                    "valid_from": "2026-01-01",
+                    "content_uri": u_ok,
+                    "content_sha256": hashlib.sha256(md_ok).hexdigest(),
+                    **bad_doc_fields,
+                },
+            )
+            assert r_bad_doc.status_code == 400
+
+        # 2. BatchEntityInput rejects canonical_name & normalized_aliases internal prefixes (including CHUNK_ID: & NFKC fullwidth)
+        for idx, bad_ent in enumerate(
+            [
+                {
+                    "entity_id": "ent_r6_bad_cname_1",
+                    "entity_type": "Company",
+                    "canonical_name": "ＵＮＩＮＤＥＸＥＤ_ＰＯＬ:ent_1",
+                },
+                {
+                    "entity_id": "ent_r6_bad_cname_2",
+                    "entity_type": "PolicyDoc",
+                    "canonical_name": "ＯＷＮＥＲ_ＯＲＧ:ORG_A",
+                },
+                {
+                    "entity_id": "ent_r6_bad_al_1",
+                    "entity_type": "PolicyDoc",
+                    "canonical_name": "试图探测分块",
+                    "normalized_aliases": ["CHUNK_ID:chk_secret_a"],
+                },
+                {
+                    "entity_id": "ent_r6_bad_al_2",
+                    "entity_type": "PolicyDoc",
+                    "canonical_name": "全角归属伪造",
+                    "normalized_aliases": ["ＯＷＮＥＲ_ＯＲＧ:ORG_A"],
+                },
+                {
+                    "entity_id": "ent_r6_bad_al_3",
+                    "entity_type": "PolicyDoc",
+                    "canonical_name": "全角未索引标记伪造",
+                    "normalized_aliases": ["ＵＮＩＮＤＥＸＥＤ_ＰＯＬ:ent_1|PUBLIC_FULL||"],
+                },
+                {
+                    "entity_id": "ent_r6_bad_al_4",
+                    "entity_type": "Company",
+                    "canonical_name": "企业伪造文档别名",
+                    "normalized_aliases": ["DOC_ID:doc_a_1"],
+                },
+                {
+                    "entity_id": "ent_r6_bad_al_5",
+                    "entity_type": "Person",
+                    "canonical_name": "自然人伪造条款别名",
+                    "normalized_aliases": ["CLAUSE:doc_a_1:第一条"],
+                },
+                {
+                    "entity_id": "ent_r6_bad_al_6",
+                    "entity_type": "PolicyDoc",
+                    "canonical_name": "小写绕过尝试",
+                    "normalized_aliases": ["doc_id:doc_a_1"],
+                },
+                {
+                    "entity_id": "ent_r6_bad_al_7",
+                    "entity_type": "PolicyDoc",
+                    "canonical_name": "全角DOC_ID绕过尝试",
+                    "normalized_aliases": ["ＤＯＣ_ＩＤ:doc_a_1"],
+                },
+            ]
+        ):
+            r_bad_batch = await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_B", roles=w_roles, idem=f"r6-p01-badent-{idx}"),
+                json={
+                    "batch_source": "R6_P01",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [bad_ent],
+                    "facts": [
+                        {
+                            "subj_entity_id": bad_ent["entity_id"],
+                            "obj_entity_id": bad_ent["entity_id"],
+                            "rel_type": "IMPLICIT_ASSOC",
+                            "valid_from": "2026-01-01",
+                        }
+                    ],
+                },
+            )
+            assert r_bad_batch.status_code == 400
+
+        # 3. ReviewDecisionRequest.modified_candidate rejects internal prefixes on subj_name / obj_name (400)
+        async with rt.storage.relational.transaction() as tx:
+            rev = await tx.enqueue_review(
+                doc_id=None,
+                chunk_id=None,
+                candidate_json={
+                    "subj_name": "正常主体公司",
+                    "subj_type": "Company",
+                    "obj_name": "正常客体公司",
+                    "obj_type": "Company",
+                    "rel_type": "GUARANTEES",
+                    "valid_from": "2026-01-01",
+                    "owner_org_codes": ["ORG_A"],
+                },
+                nli_score=0.75,
+                trigger_reason="NLI_GRAY_ZONE",
+            )
+        for idx, bad_mc in enumerate(
+            [
+                {"subj_name": "DOC_ID:doc_secret"},
+                {"obj_name": "ＵＮＩＮＤＥＸＥＤ_ＰＯＬ:ent_x"},
+                {"subj_name": "ＯＷＮＥＲ_ＯＲＧ:ORG_A"},
+            ]
+        ):
+            r_bad_rev = await client.post(
+                "/v1/governance/reviews:decide",
+                headers=_headers("ORG_A", roles=w_roles, idem=f"r6-p01-badrev-{idx}"),
+                json={
+                    "review_id": rev.review_id,
+                    "decision": "MODIFIED",
+                    "modified_candidate": bad_mc,
+                    "operator_id": "gov_a",
+                    "reason": "test_spoof_mc",
+                },
+            )
+            assert r_bad_rev.status_code == 400
+
+        # 4. MOD-1B body `_EXTERNAL_REF_RE` must strip spoofed `(DOC_ID:doc_a_9号)` and skip `《DOC_ID:...》`
+        md_body_inject = (
+            "第一章 引用\n\n"
+            "第一条 参见《外部合规指引》（DOC_ID:doc_a_9号）执行。同时参见《ＤＯＣ_ＩＤ:doc_a_8》（沪规2026第1号）执行。\n"
+        ).encode()
+        u_inject = await rt.storage.objects.put_object(
+            "kb-raw-docs", "raw/r6_p01_inject.md", md_body_inject
+        )
+        r_inj_doc = await client.post(
+            "/v1/ingestion/documents",
+            headers=_headers("ORG_B", roles=w_roles, idem="r6-p01-body-inject"),
+            json={
+                "doc_id": "doc_r6_p01_body_b",
+                "doc_title": "乙外部引用正文测试制度",
+                "masked_doc_title": "外部引用制度",
+                "doc_category": "POLICY",
+                "provenance_type": "POLICY_ORIGINAL",
+                "visibility_tier": "PUBLIC_FULL",
+                "org_code": "ORG_B",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-01-01",
+                "valid_from": "2026-01-01",
+                "content_uri": u_inject,
+                "content_sha256": hashlib.sha256(md_body_inject).hexdigest(),
+            },
+        )
+        assert r_inj_doc.status_code in (200, 202)
+        await rt.sync_once()
+
+        ext_ref_ent = next(
+            e
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+            if e.canonical_name == "外部合规指引"
+        )
+        assert not any(
+            "doc_a_9" in al for al in ext_ref_ent.normalized_aliases
+        ), f"Spoofed DOC_ID leaked into aliases: {ext_ref_ent.normalized_aliases}"
+        assert not any(
+            "doc_a_8" in e.canonical_name
+            or any("doc_a_8" in al for al in e.normalized_aliases)
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+        )
+
+        # 5. MERGE must never copy a legacy internal-prefix canonical_name into target normalized_aliases
+        now_dt = datetime.now(UTC)
+        rt.storage.relational.entities["ent_r6_legacy_src"] = EntityRecord(  # type: ignore[attr-defined]
+            entity_id="ent_r6_legacy_src",
+            entity_type="Company",
+            canonical_name="DOC_ID:legacy_spoof_doc",
+            normalized_aliases=["合法旧简称", "OWNER_ORG:ORG_A"],
+            cert_no_hmac=None,
+            cert_no_cipher=None,
+            cert_no_masked=None,
+            risk_status="正常",
+            entity_status="PROVISIONAL",
+            merged_into_id=None,
+            ver_tli=1,
+            ver_lsn="0/1",
+            ver_seq=1,
+            created_at=now_dt,
+            updated_at=now_dt,
+        )
+        rt.storage.relational.entities["ent_r6_legacy_tgt"] = EntityRecord(  # type: ignore[attr-defined]
+            entity_id="ent_r6_legacy_tgt",
+            entity_type="Company",
+            canonical_name="甲合法目标企业",
+            normalized_aliases=["OWNER_ORG:ORG_A"],
+            cert_no_hmac=None,
+            cert_no_cipher=None,
+            cert_no_masked=None,
+            risk_status="正常",
+            entity_status="PROVISIONAL",
+            merged_into_id=None,
+            ver_tli=1,
+            ver_lsn="0/1",
+            ver_seq=1,
+            created_at=now_dt,
+            updated_at=now_dt,
+        )
+        r_mrg_leg = await client.post(
+            "/v1/governance/entities:merge",
+            headers=_headers("ORG_A", roles=w_roles, idem="r6-p01-leg-mrg"),
+            json={
+                "action_type": "MERGE",
+                "source_entity_id": "ent_r6_legacy_src",
+                "target_entity_id": "ent_r6_legacy_tgt",
+                "operator_id": "gov_a",
+                "reason": "legacy_sanitize",
+            },
+        )
+        assert r_mrg_leg.status_code == 200
+        tgt_after = rt.storage.relational.entities["ent_r6_legacy_tgt"]  # type: ignore[attr-defined]
+        assert "DOC_ID:legacy_spoof_doc" not in tgt_after.normalized_aliases
+        assert "合法旧简称" in tgt_after.normalized_aliases
+
+        # 6. Direct MOD-1A service defense-in-depth (bypassing gateway Pydantic schemas)
+        from kanonrag.core.domain.errors import KanonError
+        from kanonrag.core.domain.models import WriteRequestContext
+
+        direct_ctx = WriteRequestContext(
+            trace_id="trc_r6_direct",
+            endpoint="/v1/ingestion/documents",
+            caller_id="op_b",
+            org_code="ORG_B",
+            access_roles=["ROLE_INGEST_WRITER"],
+            idempotency_key="r6-direct-01",
+            request_sha256="b" * 64,
+            recv_epoch_ms=1000,
+            deadline_epoch_ms=9999999999999,
+            governance_override_token=None,
+        )
+        with pytest.raises(KanonError) as exc_doc:
+            await rt.mod_1a.submit_document(
+                direct_ctx,
+                {
+                    "doc_id": "doc_r6_direct_bad",
+                    "doc_title": "ＯＷＮＥＲ_ＯＲＧ:ORG_A",
+                    "masked_doc_title": "制度",
+                    "doc_category": "POLICY",
+                    "provenance_type": "POLICY_ORIGINAL",
+                    "visibility_tier": "PUBLIC_FULL",
+                    "org_code": "ORG_B",
+                    "acl_roles": ["ROLE_ANALYST"],
+                    "publish_date": "2026-01-01",
+                    "valid_from": "2026-01-01",
+                    "content_uri": u_ok,
+                    "content_sha256": hashlib.sha256(md_ok).hexdigest(),
+                },
+            )
+        assert exc_doc.value.http_status == 400
+
+        direct_ctx2 = WriteRequestContext(
+            trace_id="trc_r6_direct2",
+            endpoint="/v1/ingestion/facts:batch",
+            caller_id="op_b",
+            org_code="ORG_B",
+            access_roles=["ROLE_INGEST_WRITER"],
+            idempotency_key="r6-direct-02",
+            request_sha256="c" * 64,
+            recv_epoch_ms=1000,
+            deadline_epoch_ms=9999999999999,
+            governance_override_token=None,
+        )
+        with pytest.raises(KanonError) as exc_fb:
+            await rt.mod_1a.submit_facts_batch(
+                direct_ctx2,
+                {
+                    "batch_source": "R6_DIRECT",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_r6_direct_bad",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "正常外规",
+                            "normalized_aliases": ["ＣＨＵＮＫ_ＩＤ:chk_1"],
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r6_direct_bad",
+                            "obj_entity_id": "ent_r6_direct_bad",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-01",
+                        }
+                    ],
+                },
+            )
+        assert exc_fb.value.http_status == 400
+
+
+@pytest.mark.asyncio
+async def test_r6_p0_2_prefix_free_cross_org_policy_and_mixed_provisional_ownership_theft_and_batch_tampering() -> None:
+    """R6-P0-2: Block cross-org PolicyDoc/Clause & mixed-PROVISIONAL ownership theft, tombstoning, and facts:batch title/alias/cert tampering."""
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    app = create_app(runtime=rt)
+    w_roles = "ROLE_INGEST_WRITER,ROLE_KG_GOVERNOR,ROLE_ANALYST,ROLE_SECRET_AUDIT"
+
+    md_a = "第一章 总则\n\n第一条 甲公开制度条款。\n".encode()
+    u_a = await rt.storage.objects.put_object("kb-raw-docs", "raw/r6_p02_a.md", md_a)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        assert (
+            await client.post(
+                "/v1/ingestion/documents",
+                headers=_headers("ORG_A", roles=w_roles, idem="r6-p02-doc-a"),
+                json={
+                    "doc_id": "doc_r6_a_pub",
+                    "doc_title": "甲机构公开基准办法",
+                    "masked_doc_title": "公开基准办法",
+                    "doc_category": "POLICY",
+                    "provenance_type": "POLICY_ORIGINAL",
+                    "visibility_tier": "PUBLIC_FULL",
+                    "org_code": "ORG_A",
+                    "acl_roles": ["ROLE_ANALYST"],
+                    "publish_date": "2026-01-01",
+                    "valid_from": "2026-01-01",
+                    "content_uri": u_a,
+                    "content_sha256": hashlib.sha256(md_a).hexdigest(),
+                },
+            )
+        ).status_code in (200, 202)
+        await rt.sync_once()
+        t_a1 = make_entity_id("PolicyDoc", doc_id="doc_r6_a_pub")
+
+        # ORG_A seeds a prefix-free PUBLIC_FULL PolicyDoc stub + mixed PROVISIONAL Company (1 PUBLIC_FULL + 1 STRICT_ISOLATED)
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r6-p02-a-seed"),
+                json={
+                    "batch_source": "R6_P02",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_r6_a_pub_stub",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "甲无前缀公开外规指引",
+                        },
+                        {
+                            "entity_id": "ent_prov_r6_a_mix",
+                            "entity_type": "Company",
+                            "canonical_name": "甲混合可见度未认证商行",
+                        },
+                        {
+                            "entity_id": "ent_r6_a_ver_c",
+                            "entity_type": "Company",
+                            "canonical_name": "甲认证锚点企业有限公司",
+                            "cert_no": "91310000888877776X",
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r6_a_pub_stub",
+                            "obj_entity_id": t_a1,
+                            "rel_type": "SUPPLEMENTS",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        },
+                        {
+                            "subj_entity_id": "ent_prov_r6_a_mix",
+                            "obj_entity_id": "ent_r6_a_ver_c",
+                            "rel_type": "IMPLICIT_ASSOC",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        },
+                        {
+                            "subj_entity_id": "ent_prov_r6_a_mix",
+                            "obj_entity_id": "ent_r6_a_ver_c",
+                            "rel_type": "GUARANTEES",
+                            "external_biz_key": "G-SEC-A1",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_A"],
+                            "effective_acl_roles": ["ROLE_SECRET_AUDIT"],
+                        },
+                    ],
+                },
+            )
+        ).status_code == 200
+
+        # ORG_B seeds its own STRICT_ISOLATED & PUBLIC_FULL entities
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_B", roles=w_roles, idem="r6-p02-b-seed"),
+                json={
+                    "batch_source": "R6_P02",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_b_sec_1",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "乙绝密内部指引",
+                        },
+                        {
+                            "entity_id": "ent_b_pub_1",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "乙公开指引",
+                        },
+                        {
+                            "entity_id": "ent_prov_r6_b_sec",
+                            "entity_type": "Company",
+                            "canonical_name": "乙绝密未认证商行",
+                        },
+                        {
+                            "entity_id": "ent_prov_r6_b_pub",
+                            "entity_type": "Company",
+                            "canonical_name": "乙公开未认证商行",
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_b_sec_1",
+                            "obj_entity_id": "ent_b_pub_1",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_B"],
+                            "effective_acl_roles": ["ROLE_SECRET_AUDIT"],
+                        },
+                        {
+                            "subj_entity_id": "ent_b_pub_1",
+                            "obj_entity_id": t_a1,
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        },
+                        {
+                            "subj_entity_id": "ent_prov_r6_b_sec",
+                            "obj_entity_id": "ent_r6_a_ver_c",
+                            "rel_type": "GUARANTEES",
+                            "external_biz_key": "G-SEC-B1",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_B"],
+                            "effective_acl_roles": ["ROLE_SECRET_AUDIT"],
+                        },
+                        {
+                            "subj_entity_id": "ent_prov_r6_b_pub",
+                            "obj_entity_id": "ent_r6_a_ver_c",
+                            "rel_type": "IMPLICIT_ASSOC",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        },
+                    ],
+                },
+            )
+        ).status_code == 200
+
+        # 1. Cross-org PolicyDoc & mixed-PROVISIONAL MERGE ownership theft / clamping / tombstoning -> all 403!
+        for idx, (m_src, m_tgt) in enumerate(
+            [
+                ("ent_b_sec_1", t_a1),  # clamping ORG_A's PUBLIC_FULL t_a1 with ORG_B STRICT_ISOLATED!
+                (t_a1, "ent_b_pub_1"),  # tombstoning ORG_A's kb_documents PolicyDoc t_a1!
+                ("ent_r6_a_pub_stub", "ent_b_pub_1"),  # tombstoning ORG_A's unindexed PolicyDoc stub!
+                ("ent_b_sec_1", "ent_r6_a_pub_stub"),  # clamping ORG_A's unindexed PolicyDoc stub!
+                ("ent_prov_r6_a_mix", "ent_prov_r6_b_pub"),  # tombstoning ORG_A's mixed PROVISIONAL!
+                ("ent_prov_r6_b_pub", "ent_prov_r6_a_mix"),  # merging into ORG_A's mixed PROVISIONAL!
+                ("ent_prov_r6_b_sec", "ent_prov_r6_a_mix"),  # non-public PROVISIONAL cross-org merge!
+            ]
+        ):
+            r_m = await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_B", roles=w_roles, idem=f"r6-p02-xmrg-{idx}"),
+                json={
+                    "action_type": "MERGE",
+                    "source_entity_id": m_src,
+                    "target_entity_id": m_tgt,
+                    "operator_id": "gov_b",
+                    "reason": "cross_org_hijack",
+                },
+            )
+            assert r_m.status_code == 403, f"Case {idx} ({m_src} -> {m_tgt}) expected 403, got {r_m.status_code}"
+
+        # 2. Cross-org facts:batch `entities[]` title tampering, DOC_ID binding, & PROVISIONAL certification -> all 403!
+        for idx, hijack_ent in enumerate(
+            [
+                {
+                    "entity_id": t_a1,
+                    "entity_type": "PolicyDoc",
+                    "canonical_name": "被乙篡改的甲制度标题",
+                },
+                {
+                    "entity_id": "ent_b_bind_a_doc",
+                    "entity_type": "PolicyDoc",
+                    "canonical_name": "乙盗绑甲公开文档",
+                    "normalized_aliases": ["DOC_ID:doc_r6_a_pub"],
+                },
+                {
+                    "entity_id": "ent_r6_a_pub_stub",
+                    "entity_type": "PolicyDoc",
+                    "canonical_name": "被乙篡改的甲外规存根",
+                },
+                {
+                    "entity_id": "ent_prov_r6_a_mix",
+                    "entity_type": "Company",
+                    "canonical_name": "被乙抢注认证的甲商行",
+                    "cert_no": "91310000111122223X",
+                },
+            ]
+        ):
+            r_fb = await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_B", roles=w_roles, idem=f"r6-p02-xfb-{idx}"),
+                json={
+                    "batch_source": "R6_P02",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [hijack_ent],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_prov_r6_b_pub",
+                            "obj_entity_id": "ent_r6_a_ver_c",
+                            "rel_type": "IMPLICIT_ASSOC",
+                            "valid_from": "2026-01-02",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+            assert r_fb.status_code == 403, f"Batch hijack {idx} expected 403, got {r_fb.status_code}"
+
+        assert rt.storage.relational.entities[t_a1].canonical_name == "甲机构公开基准办法"  # type: ignore[attr-defined]
+        assert rt.storage.relational.entities["ent_prov_r6_a_mix"].cert_no_hmac is None  # type: ignore[attr-defined]
+
+        # 3. Referencing PUBLIC_FULL entity IDs in `facts[]` (without mutating them in `entities[]`) still succeeds (200)!
+        r_ref_ok = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_B", roles=w_roles, idem="r6-p02-ref-ok"),
+            json={
+                "batch_source": "R6_P02",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 90,
+                "entities": [],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_b_pub_1",
+                        "obj_entity_id": "ent_r6_a_pub_stub",
+                        "rel_type": "REFERS_TO",
+                        "valid_from": "2026-01-03",
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                    },
+                    {
+                        "subj_entity_id": "ent_prov_r6_b_pub",
+                        "obj_entity_id": "ent_prov_r6_a_mix",
+                        "rel_type": "IMPLICIT_ASSOC",
+                        "valid_from": "2026-01-03",
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                    },
+                ],
+            },
+        )
+        assert r_ref_ok.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_r6_p1_1_find_entities_internal_prefix_isolation_tx_port_and_sub_org_prefix_squat_guard() -> None:
+    """R6-P1-1: RelationalTxPort.find_policy_entities_by_doc_id, 4x find_entities_by_name_or_alias* prefix isolation, OWNER_ORG stamping, and ext_<org>_<SUB>_ squat guard."""
+    from contextlib import asynccontextmanager
+
+    from kanonrag.core.domain.models import DocumentRecord, EntityRecord
+    from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+        _can_infer_backing_doc_for_aliasless_entity_in_tx,
+    )
+    from kanonrag.storage.ports.interfaces import RelationalTxPort
+    from kanonrag.storage.postgres.repositories import (
+        PostgresRelationalStore,
+        PostgresTxSession,
+    )
+
+    # 1. Protocol contract check on RelationalTxPort
+    assert "find_policy_entities_by_doc_id" in RelationalTxPort.__dict__
+
+    # 2. All 4 find_entities_by_name_or_alias* implementations isolate internal prefixes & legacy rows
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    now_dt = datetime.now(UTC)
+    rt.storage.relational.entities["ent_r6_norm_c"] = EntityRecord(  # type: ignore[attr-defined]
+        entity_id="ent_r6_norm_c",
+        entity_type="PolicyDoc",
+        canonical_name="正常制度名称",
+        normalized_aliases=["DOC_ID:doc_r6_1", "CHUNK_ID:chk_r6_1", "OWNER_ORG:ORG_A", "公开简称R6"],
+        cert_no_hmac=None,
+        cert_no_cipher=None,
+        cert_no_masked=None,
+        risk_status="正常",
+        entity_status="VERIFIED",
+        merged_into_id=None,
+        ver_tli=1,
+        ver_lsn="0/1",
+        ver_seq=1,
+        created_at=now_dt,
+        updated_at=now_dt,
+    )
+    rt.storage.relational.entities["ent_r6_legacy_bad"] = EntityRecord(  # type: ignore[attr-defined]
+        entity_id="ent_r6_legacy_bad",
+        entity_type="PolicyDoc",
+        canonical_name="DOC_ID:legacy_bad_cname",
+        normalized_aliases=["公开简称R6"],
+        cert_no_hmac=None,
+        cert_no_cipher=None,
+        cert_no_masked=None,
+        risk_status="正常",
+        entity_status="VERIFIED",
+        merged_into_id=None,
+        ver_tli=1,
+        ver_lsn="0/1",
+        ver_seq=1,
+        created_at=now_dt,
+        updated_at=now_dt,
+    )
+    for bad_q in (
+        "DOC_ID:doc_r6_1",
+        "CHUNK_ID:chk_r6_1",
+        "OWNER_ORG:ORG_A",
+        "ＯＷＮＥＲ_ＯＲＧ:ORG_A",
+        "DOC_ID:legacy_bad_cname",
+    ):
+        assert await rt.storage.relational.find_entities_by_name_or_alias_ro("PolicyDoc", bad_q) == []
+    ro_hits = await rt.storage.relational.find_entities_by_name_or_alias_ro("PolicyDoc", "公开简称R6")
+    assert [e.entity_id for e in ro_hits] == ["ent_r6_norm_c"]
+
+    async with rt.storage.relational.transaction() as tx:
+        for bad_q in ("DOC_ID:doc_r6_1", "CHUNK_ID:chk_r6_1", "ＵＮＩＮＤＥＸＥＤ_ＰＯＬ:x"):
+            assert await tx.find_entities_by_name_or_alias("PolicyDoc", bad_q) == []
+        tx_hits = await tx.find_entities_by_name_or_alias("PolicyDoc", "公开简称R6")
+        assert [e.entity_id for e in tx_hits] == ["ent_r6_norm_c"]
+        pol_by_did = await tx.find_policy_entities_by_doc_id("doc_r6_1")
+        assert [e.entity_id for e in pol_by_did] == ["ent_r6_norm_c"]
+
+        # `_can_infer_backing_doc_for_aliasless_entity_in_tx` rejects foreign OWNER_ORG:
+        doc_a_rec = DocumentRecord(
+            doc_id="doc_r6_infer_a",
+            doc_title="推演测试",
+            masked_doc_title="制度",
+            doc_no=None,
+            doc_category="POLICY",
+            provenance_type="POLICY_ORIGINAL",
+            visibility_tier="PUBLIC_FULL",
+            org_code="ORG_A",
+            acl_roles=["ROLE_ANALYST"],
+            ocr_confidence=1.0,
+            ingest_status="INDEXED",
+            publish_date=date(2026, 1, 1),
+            valid_from=date(2026, 1, 1),
+            valid_to=None,
+            content_uri="s3://kb-raw-docs/raw/a.md",
+            content_sha256="a" * 64,
+            ingested_at=now_dt,
+            invalidated_at=None,
+        )
+        foreign_owner_ent = EntityRecord(
+            entity_id=make_entity_id("PolicyDoc", doc_id="doc_r6_infer_a"),
+            entity_type="PolicyDoc",
+            canonical_name="推演测试",
+            normalized_aliases=["OWNER_ORG:ORG_B"],
+            cert_no_hmac=None,
+            cert_no_cipher=None,
+            cert_no_masked=None,
+            risk_status="正常",
+            entity_status="PROVISIONAL",
+            merged_into_id=None,
+            ver_tli=1,
+            ver_lsn="0/1",
+            ver_seq=1,
+            created_at=now_dt,
+            updated_at=now_dt,
+        )
+        assert (
+            await _can_infer_backing_doc_for_aliasless_entity_in_tx(
+                tx, foreign_owner_ent, doc_a_rec, []
+            )
+            is False
+        )
+
+    class _PgPrefixConn:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            self.calls += 1
+            return [
+                {
+                    "entity_id": "ent_pg_ok",
+                    "entity_type": "Company",
+                    "canonical_name": "华东实业",
+                    "normalized_aliases": ["OWNER_ORG:ORG_A", "华东简称"],
+                    "cert_no_hmac": None,
+                    "cert_no_cipher": None,
+                    "cert_no_masked": None,
+                    "risk_status": "正常",
+                    "entity_status": "PROVISIONAL",
+                    "merged_into_id": None,
+                    "ver_tli": 1,
+                    "ver_lsn": "0/1",
+                    "ver_seq": 1,
+                    "created_at": now_dt,
+                    "updated_at": now_dt,
+                },
+                {
+                    "entity_id": "ent_pg_bad_legacy",
+                    "entity_type": "Company",
+                    "canonical_name": "OWNER_ORG:LEGACY_BAD",
+                    "normalized_aliases": ["华东简称"],
+                    "cert_no_hmac": None,
+                    "cert_no_cipher": None,
+                    "cert_no_masked": None,
+                    "risk_status": "正常",
+                    "entity_status": "PROVISIONAL",
+                    "merged_into_id": None,
+                    "ver_tli": 1,
+                    "ver_lsn": "0/1",
+                    "ver_seq": 1,
+                    "created_at": now_dt,
+                    "updated_at": now_dt,
+                },
+            ]
+
+    class _PgPrefixPool:
+        def __init__(self, conn: _PgPrefixConn) -> None:
+            self.conn = conn
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield self.conn
+
+    pg_conn = _PgPrefixConn()
+    pg_tx = PostgresTxSession(pg_conn)  # type: ignore[arg-type]
+    pg_store = PostgresRelationalStore(_PgPrefixPool(pg_conn), [])  # type: ignore[arg-type]
+    assert await pg_tx.find_entities_by_name_or_alias("Company", "OWNER_ORG:ORG_A") == []
+    assert await pg_store.find_entities_by_name_or_alias_ro("Company", "ＯＷＮＥＲ_ＯＲＧ:ORG_A") == []
+    assert pg_conn.calls == 0
+    assert [e.entity_id for e in await pg_tx.find_entities_by_name_or_alias("Company", "华东简称")] == [
+        "ent_pg_ok"
+    ]
+    assert [
+        e.entity_id for e in await pg_store.find_entities_by_name_or_alias_ro("Company", "华东简称")
+    ] == ["ent_pg_ok"]
+
+    # 3. Sub-org prefix-squat guard (`ORG_A` squatting `DOC_ID:ext_ORG_A_SUB_...` / `DOC_ID:prov_ORG_A_SUB_...` -> 403)
+    app = create_app(runtime=rt)
+    w_roles = "ROLE_INGEST_WRITER,ROLE_KG_GOVERNOR,ROLE_ANALYST"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for idx, bad_did in enumerate(
+            [
+                "DOC_ID:ext_ORG_A_SUB_靶标制度",
+                "DOC_ID:prov_ORG_A_SUB_靶标制度",
+                "DOC_ID:ext_ORG_A_BRANCH2_制度",
+            ]
+        ):
+            r_squat = await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem=f"r6-p11-squat-{idx}"),
+                json={
+                    "batch_source": "R6_P11",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": f"ent_r6_squat_{idx}",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "试图抢注子机构外规",
+                            "normalized_aliases": [bad_did],
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": f"ent_r6_squat_{idx}",
+                            "obj_entity_id": "ent_r6_norm_c",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+            assert r_squat.status_code == 403
+
+        r_sub_ok = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A_SUB", roles=w_roles, idem="r6-p11-sub-own-ok"),
+            json={
+                "batch_source": "R6_P11",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 90,
+                "entities": [
+                    {
+                        "entity_id": "ent_r6_sub_own",
+                        "entity_type": "PolicyDoc",
+                        "canonical_name": "子机构合法外规",
+                        "normalized_aliases": ["DOC_ID:ext_ORG_A_SUB_靶标制度"],
+                    },
+                    {
+                        "entity_id": "ent_r6_sub_anchor",
+                        "entity_type": "PolicyDoc",
+                        "canonical_name": "子机构公开锚点制度",
+                    },
+                ],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_r6_sub_own",
+                        "obj_entity_id": "ent_r6_sub_anchor",
+                        "rel_type": "REFERS_TO",
+                        "valid_from": "2026-01-01",
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                    }
+                ],
+            },
+        )
+        assert r_sub_ok.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_r6_p1_2_cross_org_split_blocked_on_merged_zero_fact_provisional_and_policy_stubs() -> None:
+    """R6-P1-2: Block cross-org SPLIT on merged 0-fact PROVISIONAL Company/Person & PolicyDoc/Clause stubs while preserving own PUBLIC_FULL stub undo."""
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    app = create_app(runtime=rt)
+    w_roles = "ROLE_INGEST_WRITER,ROLE_KG_GOVERNOR,ROLE_ANALYST"
+
+    md_a = "第一章 总则\n\n第一条 甲公开规定。\n".encode()
+    u_a = await rt.storage.objects.put_object("kb-raw-docs", "raw/r6_p12_a.md", md_a)
+    md_b = "第一章 总则\n\n第一条 乙公开规定。\n".encode()
+    u_b = await rt.storage.objects.put_object("kb-raw-docs", "raw/r6_p12_b.md", md_b)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for org_c, did_c, uri_c, raw_c in (
+            ("ORG_A", "doc_r6_p12_a", u_a, md_a),
+            ("ORG_B", "doc_r6_p12_b", u_b, md_b),
+        ):
+            assert (
+                await client.post(
+                    "/v1/ingestion/documents",
+                    headers=_headers(org_c, roles=w_roles, idem=f"r6-p12-doc-{org_c}"),
+                    json={
+                        "doc_id": did_c,
+                        "doc_title": f"{org_c}公开规定R6",
+                        "masked_doc_title": "公开规定",
+                        "doc_category": "POLICY",
+                        "provenance_type": "POLICY_ORIGINAL",
+                        "visibility_tier": "PUBLIC_FULL",
+                        "org_code": org_c,
+                        "acl_roles": ["ROLE_ANALYST"],
+                        "publish_date": "2026-01-01",
+                        "valid_from": "2026-01-01",
+                        "content_uri": uri_c,
+                        "content_sha256": hashlib.sha256(raw_c).hexdigest(),
+                    },
+                )
+            ).status_code in (200, 202)
+        await rt.sync_once()
+        pol_a_eid = make_entity_id("PolicyDoc", doc_id="doc_r6_p12_a")
+        pol_b_eid = make_entity_id("PolicyDoc", doc_id="doc_r6_p12_b")
+
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r6-p12-seed-a"),
+                json={
+                    "batch_source": "R6_P12",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_prov_r6_zero_c",
+                            "entity_type": "Company",
+                            "canonical_name": "甲零事实未认证企业",
+                        },
+                        {
+                            "entity_id": "ent_r6_ver_c",
+                            "entity_type": "Company",
+                            "canonical_name": "甲已认证目标企业有限公司",
+                            "cert_no": "91310000999988887X",
+                        },
+                        {
+                            "entity_id": "ent_r6_zero_pol_a",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "甲零事实制度存根",
+                        },
+                        {
+                            "entity_id": "ent_r6_pub_stub_a",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "甲有公开事实外规存根",
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r6_pub_stub_a",
+                            "obj_entity_id": pol_a_eid,
+                            "rel_type": "SUPPLEMENTS",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+
+        # 1. ORG_A merges 0-fact PROVISIONAL Company -> VERIFIED Company; ORG_B SPLIT -> 403; ORG_A SPLIT -> 200
+        rm_c = await client.post(
+            "/v1/governance/entities:merge",
+            headers=_headers("ORG_A", roles=w_roles, idem="r6-p12-mrg-c"),
+            json={
+                "action_type": "MERGE",
+                "source_entity_id": "ent_prov_r6_zero_c",
+                "target_entity_id": "ent_r6_ver_c",
+                "operator_id": "gov_a",
+                "reason": "merge_zero_prov_c",
+            },
+        )
+        assert rm_c.status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_B", roles=w_roles, idem="r6-p12-spl-c-orgb"),
+                json={
+                    "action_type": "SPLIT",
+                    "source_entity_id": "ent_prov_r6_zero_c",
+                    "parent_merge_id": rm_c.json()["lineage_id"],
+                    "operator_id": "gov_b",
+                    "reason": "cross_org_split_zero_prov",
+                },
+            )
+        ).status_code == 403
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_A", roles=w_roles, idem="r6-p12-spl-c-orga"),
+                json={
+                    "action_type": "SPLIT",
+                    "source_entity_id": "ent_prov_r6_zero_c",
+                    "parent_merge_id": rm_c.json()["lineage_id"],
+                    "operator_id": "gov_a",
+                    "reason": "own_split_zero_prov",
+                },
+            )
+        ).status_code == 200
+
+        # 2. ORG_A merges 0-fact PolicyDoc stub -> ORG_A's PUBLIC_FULL PolicyDoc; ORG_B SPLIT -> 403; ORG_A SPLIT -> 200
+        rm_p = await client.post(
+            "/v1/governance/entities:merge",
+            headers=_headers("ORG_A", roles=w_roles, idem="r6-p12-mrg-p"),
+            json={
+                "action_type": "MERGE",
+                "source_entity_id": "ent_r6_zero_pol_a",
+                "target_entity_id": pol_a_eid,
+                "operator_id": "gov_a",
+                "reason": "merge_zero_pol_a",
+            },
+        )
+        assert rm_p.status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_B", roles=w_roles, idem="r6-p12-spl-p-orgb"),
+                json={
+                    "action_type": "SPLIT",
+                    "source_entity_id": "ent_r6_zero_pol_a",
+                    "parent_merge_id": rm_p.json()["lineage_id"],
+                    "operator_id": "gov_b",
+                    "reason": "cross_org_split_zero_pol",
+                },
+            )
+        ).status_code == 403
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_A", roles=w_roles, idem="r6-p12-spl-p-orga"),
+                json={
+                    "action_type": "SPLIT",
+                    "source_entity_id": "ent_r6_zero_pol_a",
+                    "parent_merge_id": rm_p.json()["lineage_id"],
+                    "operator_id": "gov_a",
+                    "reason": "own_split_zero_pol",
+                },
+            )
+        ).status_code == 200
+
+        # 3. ORG_A merges 100% PUBLIC_FULL stub -> ORG_B's PUBLIC_FULL PolicyDoc: ORG_C SPLIT -> 403, ORG_A SPLIT -> 200!
+        rm_pub = await client.post(
+            "/v1/governance/entities:merge",
+            headers=_headers("ORG_A", roles=w_roles, idem="r6-p12-mrg-pub-tb"),
+            json={
+                "action_type": "MERGE",
+                "source_entity_id": "ent_r6_pub_stub_a",
+                "target_entity_id": pol_b_eid,
+                "operator_id": "gov_a",
+                "reason": "consolidate_pub_stub",
+            },
+        )
+        assert rm_pub.status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_C", roles=w_roles, idem="r6-p12-spl-pub-orgc"),
+                json={
+                    "action_type": "SPLIT",
+                    "source_entity_id": "ent_r6_pub_stub_a",
+                    "parent_merge_id": rm_pub.json()["lineage_id"],
+                    "operator_id": "gov_c",
+                    "reason": "third_org_split",
+                },
+            )
+        ).status_code == 403
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_A", roles=w_roles, idem="r6-p12-spl-pub-orga"),
+                json={
+                    "action_type": "SPLIT",
+                    "source_entity_id": "ent_r6_pub_stub_a",
+                    "parent_merge_id": rm_pub.json()["lineage_id"],
+                    "operator_id": "gov_a",
+                    "reason": "undo_own_pub_stub_merge",
+                },
+            )
+        ).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_r6_p1_3_s3_s4_evicted_exclusive_facts_cross_org_public_restore_and_bounded_s4_backfill() -> None:
+    """R6-P1-3: Distinguish S-3/S-4 bitemporal exclusive eviction from __gov_masked__ redactions across cross-org PUBLIC_FULL updates and bounded S-4 historical backfills."""
+    from kanonrag.core.codecs.ids import make_fact_id
+
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    app = create_app(runtime=rt)
+    w_roles = "ROLE_INGEST_WRITER,ROLE_KG_GOVERNOR,ROLE_ANALYST"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # Part A: Cross-org PUBLIC_FULL S-3 eviction -> rank=100 restoration across orgs without review deadlock
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r6-p13-a-p1"),
+                json={
+                    "batch_source": "R6_P13",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_r6_p1",
+                            "entity_type": "Person",
+                            "canonical_name": "周原代表",
+                            "cert_no": "31010419800101601X",
+                        },
+                        {
+                            "entity_id": "ent_r6_p2",
+                            "entity_type": "Person",
+                            "canonical_name": "郑新代表",
+                            "cert_no": "31010419820202602X",
+                        },
+                        {
+                            "entity_id": "ent_r6_c1",
+                            "entity_type": "Company",
+                            "canonical_name": "鼎盛航运股份有限公司",
+                            "cert_no": "91310000666655554X",
+                        },
+                        {
+                            "entity_id": "ent_r6_c2",
+                            "entity_type": "Company",
+                            "canonical_name": "宏达制造股份有限公司",
+                            "cert_no": "91310000666655553X",
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r6_p1",
+                            "obj_entity_id": "ent_r6_c1",
+                            "rel_type": "LEGAL_REP_OF",
+                            "valid_from": "2026-01-01",
+                            "authority_rank": 90,
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+
+        # S-3 overwrite with P2 -> C1 at rank=95 (sets P1 -> C1 is_masked=True WITHOUT __gov_masked__)
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r6-p13-a-p2"),
+                json={
+                    "batch_source": "R6_P13",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 95,
+                    "entities": [],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r6_p2",
+                            "obj_entity_id": "ent_r6_c1",
+                            "rel_type": "LEGAL_REP_OF",
+                            "valid_from": "2026-01-01",
+                            "authority_rank": 95,
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+
+        f_p1_c1 = make_fact_id(
+            "ent_r6_p1", "LEGAL_REP_OF", "", "ent_r6_c1", "", "2026-01-01", "TARGET_EXCLUSIVE"
+        )
+        assert rt.storage.relational.facts[f_p1_c1].is_masked is True  # type: ignore[attr-defined]
+        assert "__gov_masked__" not in (rt.storage.relational.facts[f_p1_c1].chunk_evidence_map or {})  # type: ignore[attr-defined]
+
+        # ORG_B restores P1 -> C1 at rank=100 directly (0 suppressed reviews, P1 -> C1 active again!)
+        r_b_restore = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_B", roles=w_roles, idem="r6-p13-b-restore"),
+            json={
+                "batch_source": "R6_P13_B",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_r6_p1",
+                        "obj_entity_id": "ent_r6_c1",
+                        "rel_type": "LEGAL_REP_OF",
+                        "valid_from": "2026-01-01",
+                        "authority_rank": 100,
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                    }
+                ],
+            },
+        )
+        assert r_b_restore.status_code == 200
+        assert r_b_restore.json()["suppressed_to_review_count"] == 0
+        assert r_b_restore.json()["upserted_fact_count"] == 1
+        assert rt.storage.relational.facts[f_p1_c1].is_masked is False  # type: ignore[attr-defined]
+
+        # Also verify low-rank submission -> reviews:decide(APPROVED) across orgs on S-3-evicted PUBLIC_FULL fact (P2 -> C1 was just S-3-evicted by ORG_B's P1 -> C1 at rank=100!)
+        r_a_low_p2 = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", roles=w_roles, idem="r6-p13-a-low-p2"),
+            json={
+                "batch_source": "R6_P13_A",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 80,
+                "entities": [],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_r6_p2",
+                        "obj_entity_id": "ent_r6_c1",
+                        "rel_type": "LEGAL_REP_OF",
+                        "valid_from": "2026-01-01",
+                        "authority_rank": 80,
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                    }
+                ],
+            },
+        )
+        assert r_a_low_p2.status_code == 200
+        assert r_a_low_p2.json()["suppressed_to_review_count"] == 1
+        pending_rev = max(
+            rt.storage.relational.reviews.values(),  # type: ignore[attr-defined]
+            key=lambda rv: rv.review_id,
+        )
+        r_a_approve_p2 = await client.post(
+            "/v1/governance/reviews:decide",
+            headers=_headers("ORG_A", roles=w_roles, idem="r6-p13-a-approve-p2"),
+            json={
+                "review_id": pending_rev.review_id,
+                "decision": "APPROVED",
+                "operator_id": "gov_a",
+                "reason": "approve_s3_evicted_public_fact",
+            },
+        )
+        assert r_a_approve_p2.status_code == 200
+        f_p2_c1 = make_fact_id(
+            "ent_r6_p2", "LEGAL_REP_OF", "", "ent_r6_c1", "", "2026-01-01", "TARGET_EXCLUSIVE"
+        )
+        assert rt.storage.relational.facts[f_p2_c1].is_masked is False  # type: ignore[attr-defined]
+
+        # Part B: Single-org SPEC-003 S-4 bounded historical backfill after S-3 eviction
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r6-p13-s4-step1"),
+                json={
+                    "batch_source": "R6_P13",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r6_p1",
+                            "obj_entity_id": "ent_r6_c2",
+                            "rel_type": "LEGAL_REP_OF",
+                            "valid_from": "2026-01-01",
+                            "authority_rank": 90,
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r6-p13-s4-step2"),
+                json={
+                    "batch_source": "R6_P13",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 95,
+                    "entities": [],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_r6_p2",
+                            "obj_entity_id": "ent_r6_c2",
+                            "rel_type": "LEGAL_REP_OF",
+                            "valid_from": "2026-01-01",
+                            "authority_rank": 95,
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+
+        r_s4_backfill = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", roles=w_roles, idem="r6-p13-s4-step3"),
+            json={
+                "batch_source": "R6_P13",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_r6_p1",
+                        "obj_entity_id": "ent_r6_c2",
+                        "rel_type": "LEGAL_REP_OF",
+                        "valid_from": "2026-01-01",
+                        "valid_to": "2026-03-01",
+                        "authority_rank": 100,
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                    }
+                ],
+            },
+        )
+        assert r_s4_backfill.status_code == 200
+        assert r_s4_backfill.json()["truncated_fact_count"] == 1
+        assert r_s4_backfill.json()["upserted_fact_count"] == 1
+        await rt.sync_once()
+
+        f_p1_c2 = make_fact_id(
+            "ent_r6_p1", "LEGAL_REP_OF", "", "ent_r6_c2", "", "2026-01-01", "TARGET_EXCLUSIVE"
+        )
+        f_p2_c2_right = make_fact_id(
+            "ent_r6_p2", "LEGAL_REP_OF", "", "ent_r6_c2", "", "2026-03-01", "TARGET_EXCLUSIVE"
+        )
+        p1_c2_rec = rt.storage.relational.facts[f_p1_c2]  # type: ignore[attr-defined]
+        p2_c2_rec = rt.storage.relational.facts[f_p2_c2_right]  # type: ignore[attr-defined]
+        assert p1_c2_rec.is_masked is False
+        assert (p1_c2_rec.valid_from, p1_c2_rec.valid_to) == (
+            date(2026, 1, 1),
+            date(2026, 3, 1),
+        )
+        assert p2_c2_rec.is_masked is False
+        assert (p2_c2_rec.valid_from, p2_c2_rec.valid_to) == (date(2026, 3, 1), None)
+
+        snap_feb = await client.post(
+            "/v1/query/snapshot:history",
+            headers=_headers("ORG_B", roles="ROLE_ANALYST"),
+            json={"entity_ids": ["ent_r6_c2"], "as_of_valid_date": "2026-02-01"},
+        )
+        assert [e["subj_entity_id"] for e in snap_feb.json()["verified_facts"]] == ["ent_r6_p1"]
+
+        snap_apr = await client.post(
+            "/v1/query/snapshot:history",
+            headers=_headers("ORG_B", roles="ROLE_ANALYST"),
+            json={"entity_ids": ["ent_r6_c2"], "as_of_valid_date": "2026-04-01"},
+        )
+        assert [e["subj_entity_id"] for e in snap_apr.json()["verified_facts"]] == ["ent_r6_p2"]
+

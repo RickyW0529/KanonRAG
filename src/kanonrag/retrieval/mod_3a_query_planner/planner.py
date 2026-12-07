@@ -10,6 +10,7 @@ from kanonrag.core.codecs.crypto import compute_cert_no_hmac
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     extract_policy_doc_ids,
+    has_internal_alias_prefix,
     has_unindexed_policy_lineage,
 )
 from kanonrag.core.config.settings import KanonSettings
@@ -388,7 +389,7 @@ class Mod3AQueryPlanner:
                 resolved_ent is None
                 and raw_name
                 and norm_n
-                and not norm_n.upper().startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
+                and not has_internal_alias_prefix(norm_n)
             ):
                 search_types = [etype] if etype else [EntityType.COMPANY.value, EntityType.PERSON.value]
                 raw_cands: list[EntityRecord] = []

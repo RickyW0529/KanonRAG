@@ -18,6 +18,7 @@ from kanonrag.core.codecs.ids import (
     extract_policy_doc_ids,
     extract_unindexed_policy_markers,
     has_unindexed_policy_lineage,
+    is_own_ext_or_prov_doc_id,
     jcs_canonicalize,
     make_entity_id,
     make_fact_id,
@@ -589,6 +590,18 @@ async def collect_fact_owner_orgs_in_tx(
     return owners
 
 
+def requires_cross_org_masked_ownership_guard(f: FactRecord) -> bool:
+    """Return True iff `f` is explicitly governance-masked or carries non-public / org-owned ACLs."""
+    ev = f.chunk_evidence_map or {}
+    return (
+        bool(ev.get("__gov_masked__"))
+        or f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
+        or (f.base_visibility_tier not in (None, VisibilityTier.PUBLIC_FULL.value))
+        or bool(f.owner_org_codes)
+        or bool(f.base_owner_org_codes)
+    )
+
+
 async def does_org_own_fact_in_tx(
     tx: RelationalTxPort,
     f: FactRecord,
@@ -699,10 +712,44 @@ async def is_provisional_entity_allowed_for_org_in_tx(
                         break
                 if not owned:
                     return False
-        elif ent.entity_status != EntityStatus.MERGED.value:
+        else:
             stub_owners = extract_entity_owner_orgs(ent.normalized_aliases)
             if stub_owners and caller_org not in stub_owners:
-                return False
+                if ent.entity_status != EntityStatus.MERGED.value:
+                    return False
+                find_latest_mrg_fn = getattr(tx, "find_latest_merge_for_source", None)
+                if callable(find_latest_mrg_fn):
+                    latest_mrg = await find_latest_mrg_fn(ent.entity_id)
+                    mig_fids = (
+                        [
+                            tok.split(":", 1)[1]
+                            for tok in latest_mrg.affected_fact_ids
+                            if tok.startswith(
+                                (
+                                    "SUBJ:",
+                                    "OBJ:",
+                                    "SWAP_SUBJ:",
+                                    "SWAP_OBJ:",
+                                    "SELF_MASKED:",
+                                )
+                            )
+                        ]
+                        if latest_mrg is not None
+                        else []
+                    )
+                    has_pub_mig = False
+                    for mfid in mig_fids:
+                        mf = await tx.get_fact(mfid)
+                        if (
+                            mf is not None
+                            and not mf.is_masked
+                            and mf.effective_visibility_tier
+                            == VisibilityTier.PUBLIC_FULL.value
+                        ):
+                            has_pub_mig = True
+                            break
+                    if not has_pub_mig:
+                        return False
 
     if ent.entity_status == EntityStatus.MERGED.value:
         next_eid = ent.merged_into_id
@@ -755,10 +802,49 @@ async def is_provisional_entity_allowed_for_org_ro(
                         break
                 if not owned:
                     return False
-        elif ent.entity_status != EntityStatus.MERGED.value:
+        else:
             stub_owners = extract_entity_owner_orgs(ent.normalized_aliases)
             if stub_owners and caller_org not in stub_owners:
-                return False
+                if ent.entity_status != EntityStatus.MERGED.value:
+                    return False
+                lineages = getattr(relational, "merge_lineages", None)
+                if isinstance(lineages, dict):
+                    cand_mrgs = [
+                        rec
+                        for rec in lineages.values()
+                        if rec.action_type == "MERGE" and rec.source_entity_id == ent.entity_id
+                    ]
+                    latest_mrg_ro = (
+                        max(cand_mrgs, key=lambda r: r.lineage_id) if cand_mrgs else None
+                    )
+                    mig_fids_ro = (
+                        [
+                            tok.split(":", 1)[1]
+                            for tok in latest_mrg_ro.affected_fact_ids
+                            if tok.startswith(
+                                (
+                                    "SUBJ:",
+                                    "OBJ:",
+                                    "SWAP_SUBJ:",
+                                    "SWAP_OBJ:",
+                                    "SELF_MASKED:",
+                                )
+                            )
+                        ]
+                        if latest_mrg_ro is not None
+                        else []
+                    )
+                    fetched_mfs = (
+                        await relational.get_facts_by_ids(mig_fids_ro, use_primary=use_primary)
+                        if mig_fids_ro
+                        else {}
+                    )
+                    if not any(
+                        not mf.is_masked
+                        and mf.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                        for mf in fetched_mfs.values()
+                    ):
+                        return False
 
     if ent.entity_status == EntityStatus.MERGED.value:
         next_eid = ent.merged_into_id
@@ -861,12 +947,17 @@ async def _can_infer_backing_doc_for_aliasless_entity_in_tx(
     seen.add(ent.entity_id)
 
     doc_org = doc.org_code
+    stub_owners = extract_entity_owner_orgs(ent.normalized_aliases)
+    if stub_owners and (doc_org not in stub_owners or any(o != doc_org for o in stub_owners)):
+        return False
     get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
     for ref_did in extract_policy_doc_ids(ent.normalized_aliases):
-        if ref_did.startswith(("ext_", "prov_")) and not ref_did.startswith(
-            (f"ext_{doc_org}_", f"prov_{doc_org}_")
-        ):
-            return False
+        if ref_did.startswith(("ext_", "prov_")):
+            if stub_owners:
+                if doc_org not in stub_owners:
+                    return False
+            elif not is_own_ext_or_prov_doc_id(ref_did, doc_org):
+                return False
         ref_doc = await get_doc_fn(ref_did)
         if ref_doc is not None and ref_doc.org_code != doc_org:
             return False
@@ -1635,7 +1726,10 @@ async def apply_bitemporal_facts_in_tx(
                 elif existing.is_masked:
                     existing_owners = (
                         await collect_fact_owner_orgs_in_tx(tx, existing)
-                        if cand.submitter_org_code
+                        if (
+                            cand.submitter_org_code
+                            and requires_cross_org_masked_ownership_guard(existing)
+                        )
                         else set()
                     )
                     if (
@@ -2010,7 +2104,11 @@ async def apply_bitemporal_facts_in_tx(
             continue
 
         masked_cross_org_blocked = False
-        if masked_same is not None and cand.submitter_org_code:
+        if (
+            masked_same is not None
+            and cand.submitter_org_code
+            and requires_cross_org_masked_ownership_guard(masked_same)
+        ):
             masked_owners = await collect_fact_owner_orgs_in_tx(tx, masked_same)
             if masked_owners and masked_owners != {cand.submitter_org_code}:
                 masked_cross_org_blocked = True
@@ -2051,9 +2149,17 @@ async def apply_bitemporal_facts_in_tx(
             suppressed_cnt += 1
             continue
 
-        # Closing (`cand.valid_to is not None`) an already-masked `S-0` exclusive fact must keep `is_masked=True`
-        # and preserve its original `invalidated_at` & pre-mask visibility without evicting active peers!
-        if masked_same is not None and cand.valid_to is not None:
+        # Closing (`cand.valid_to is not None`) an explicitly governance-masked or merge-self-masked `S-0`
+        # exclusive fact must keep `is_masked=True` and preserve original `invalidated_at` & pre-mask visibility
+        # without evicting active peers; `S-3`/`S-4`-evicted facts proceed through Phase 2 segmentation!
+        if (
+            masked_same is not None
+            and cand.valid_to is not None
+            and bool(
+                (masked_same.chunk_evidence_map or {}).get("__gov_masked__")
+                or (masked_same.chunk_evidence_map or {}).get("__merge_self_masked__")
+            )
+        ):
             masked_same.is_masked = True
             if masked_same.invalidated_at is None:
                 masked_same.invalidated_at = tx_now

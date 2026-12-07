@@ -13,8 +13,12 @@ from typing import Any
 from kanonrag.adapters.doc_parser.layout_merger import parse_structured_document_bytes
 from kanonrag.core.codecs.crypto import compute_cert_no_hmac, encrypt_cert_no, mask_cert_no
 from kanonrag.core.codecs.ids import (
+    INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_entity_owner_orgs,
     extract_marker_fact_ids,
     extract_policy_doc_ids,
+    has_internal_alias_prefix,
+    is_own_ext_or_prov_doc_id,
     make_entity_id,
     make_entity_owner_org_marker,
     make_fact_id,
@@ -48,6 +52,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     apply_bitemporal_facts_in_tx,
     build_fact_cdc_envelope,
     cap_visibility_by_policy_endpoints,
+    collect_fact_owner_orgs_in_tx,
     compute_policy_entity_visibility_and_mask,
     emit_entity_cdc_with_backing_doc_in_tx,
     extend_entity_facts_with_marker_fids_in_tx,
@@ -114,22 +119,7 @@ async def _ensure_tx_lsn_anchor(tx: Any) -> None:
 async def _find_policy_entities_for_doc_in_tx(
     tx: Any, doc_id: str
 ) -> list[EntityRecord]:
-    find_by_doc_fn = getattr(tx, "find_policy_entities_by_doc_id", None)
-    if callable(find_by_doc_fn):
-        return list(await find_by_doc_fn(doc_id))
-    pol_ents = await tx.find_entities_by_name_or_alias(
-        EntityType.POLICY_DOC.value, f"DOC_ID:{doc_id}"
-    )
-    cls_ents = await tx.find_entities_by_name_or_alias(
-        EntityType.CLAUSE.value, f"DOC_ID:{doc_id}"
-    )
-    seen: set[str] = set()
-    out: list[EntityRecord] = []
-    for ent in (*pol_ents, *cls_ents):
-        if ent.entity_id not in seen:
-            seen.add(ent.entity_id)
-            out.append(ent)
-    return out
+    return list(await tx.find_policy_entities_by_doc_id(doc_id))
 
 
 @dataclass(slots=True)
@@ -186,6 +176,14 @@ class Mod1ATransactionService:
     async def submit_document(
         self, ctx: WriteRequestContext, payload: dict[str, Any]
     ) -> tuple[int, dict[str, Any]]:
+        for doc_fld in ("doc_title", "masked_doc_title", "doc_no"):
+            fld_val = payload.get(doc_fld)
+            if isinstance(fld_val, str) and has_internal_alias_prefix(fld_val):
+                raise KanonError(
+                    code=ErrorCode.INVALID_ARGUMENT,
+                    message=f"{doc_fld} cannot start with a reserved internal alias prefix",
+                    trace_id=ctx.trace_id,
+                )
         valid_from = date.fromisoformat(payload["valid_from"])
         valid_to = date.fromisoformat(payload["valid_to"]) if payload.get("valid_to") else None
         if valid_to is not None and valid_to <= valid_from:
@@ -1374,8 +1372,130 @@ class Mod1ATransactionService:
                 scalar_only_ent_ids: set[str] = set()
 
                 # 1. Resolve & prepare input entities in memory (DO NOT lock/update unordered before step 3! #17)
+                async def _assert_entity_batch_ownership(
+                    chk_ent: EntityRecord,
+                    e_payload: dict[str, Any],
+                    incoming_aliases: list[str],
+                    incoming_cert_hmac: str | None = None,
+                ) -> None:
+                    if chk_ent.entity_type in (
+                        "PolicyDoc",
+                        "Clause",
+                    ) and not await _is_policy_entity_allowed_for_doc(
+                        tx,
+                        chk_ent,
+                        None,
+                        caller_org=ctx.org_code,
+                        for_doc_ownership=True,
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org modification of another org's PolicyDoc/Clause forbidden",
+                            trace_id=ctx.trace_id,
+                        )
+                    if chk_ent.entity_type in (
+                        "Company",
+                        "Person",
+                    ) and not await is_provisional_entity_allowed_for_org_in_tx(
+                        tx, chk_ent, ctx.org_code
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                            message="Cross-org modification of non-public PROVISIONAL entity forbidden",
+                            trace_id=ctx.trace_id,
+                        )
+                    ent_owners = extract_entity_owner_orgs(chk_ent.normalized_aliases)
+                    if ent_owners and (
+                        ctx.org_code not in ent_owners
+                        or any(o != ctx.org_code for o in ent_owners)
+                    ):
+                        is_unc_chk = (
+                            chk_ent.entity_status == EntityStatus.PROVISIONAL.value
+                            or not chk_ent.cert_no_hmac
+                        )
+                        eff_in_cert_hmac = incoming_cert_hmac
+                        if eff_in_cert_hmac is None and e_payload.get("cert_no"):
+                            try:
+                                eff_in_cert_hmac = compute_cert_no_hmac(
+                                    e_payload["cert_no"], self._settings.cert_hmac_key
+                                )
+                            except ValueError:
+                                eff_in_cert_hmac = "__invalid__"
+                        is_mutating = (
+                            e_payload["canonical_name"] != chk_ent.canonical_name
+                            or any(a not in chk_ent.normalized_aliases for a in incoming_aliases)
+                            or (
+                                eff_in_cert_hmac is not None
+                                and eff_in_cert_hmac != chk_ent.cert_no_hmac
+                            )
+                            or e_payload.get("risk_status", "正常") != chk_ent.risk_status
+                        )
+                        if is_unc_chk or is_mutating:
+                            raise KanonError(
+                                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                                message="Cross-org mutation or certification of another org's entity forbidden",
+                                trace_id=ctx.trace_id,
+                            )
+                    elif (
+                        not ent_owners
+                        and chk_ent.entity_type in ("Company", "Person")
+                        and (
+                            chk_ent.entity_status == EntityStatus.PROVISIONAL.value
+                            or not chk_ent.cert_no_hmac
+                        )
+                    ):
+                        chk_facts = await tx.list_facts_for_entity(chk_ent.entity_id)
+                        for cf_chk in chk_facts:
+                            cf_owners = await collect_fact_owner_orgs_in_tx(tx, cf_chk)
+                            if not cf_owners or cf_owners != {ctx.org_code}:
+                                raise KanonError(
+                                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
+                                    message="Cross-org mutation or certification of another org's PROVISIONAL entity forbidden",
+                                    trace_id=ctx.trace_id,
+                                )
+
                 for e_in in raw_entities:
                     etype = e_in["entity_type"]
+                    if has_internal_alias_prefix(e_in.get("canonical_name", "")):
+                        raise KanonError(
+                            code=ErrorCode.INVALID_ARGUMENT,
+                            message="canonical_name cannot start with a reserved internal alias prefix",
+                            trace_id=ctx.trace_id,
+                        )
+                    raw_in_aliases = list(e_in.get("normalized_aliases") or [])
+                    in_aliases: list[str] = []
+                    for al in raw_in_aliases:
+                        if not isinstance(al, str):
+                            continue
+                        if has_internal_alias_prefix(
+                            al, ("CHUNK_ID:", "UNINDEXED_POL:", "OWNER_ORG:")
+                        ):
+                            raise KanonError(
+                                code=ErrorCode.INVALID_ARGUMENT,
+                                message="Reserved internal alias prefixes ('CHUNK_ID:', 'UNINDEXED_POL:', 'OWNER_ORG:') are forbidden in facts:batch",
+                                trace_id=ctx.trace_id,
+                            )
+                        if etype in ("Company", "Person"):
+                            if has_internal_alias_prefix(al):
+                                raise KanonError(
+                                    code=ErrorCode.INVALID_ARGUMENT,
+                                    message=f"Reserved internal alias prefixes are forbidden for {etype} in facts:batch",
+                                    trace_id=ctx.trace_id,
+                                )
+                            in_aliases.append(al)
+                        else:
+                            if has_internal_alias_prefix(al, ("DOC_ID:", "CLAUSE:")):
+                                stripped_al = al.strip()
+                                if not stripped_al.startswith(("DOC_ID:", "CLAUSE:")):
+                                    raise KanonError(
+                                        code=ErrorCode.INVALID_ARGUMENT,
+                                        message="PolicyDoc/Clause DOC_ID:/CLAUSE: aliases must use exact ASCII uppercase prefix",
+                                        trace_id=ctx.trace_id,
+                                    )
+                                in_aliases.append(stripped_al)
+                            else:
+                                in_aliases.append(al)
+
                     cert_plain = e_in.get("cert_no")
                     cert_hmac: str | None = None
                     cert_cipher: bytes | None = None
@@ -1386,42 +1506,16 @@ class Mod1ATransactionService:
                     if raw_eid and raw_eid not in new_entities_by_id:
                         raw_pre_ent = await tx.get_entity(raw_eid)
                         if raw_pre_ent is not None:
-                            if raw_pre_ent.entity_type in ("PolicyDoc", "Clause") and not await _is_policy_entity_allowed_for_doc(
-                                tx, raw_pre_ent, None, caller_org=ctx.org_code
-                            ):
-                                raise KanonError(
-                                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                    message="Cross-org modification of non-public PolicyDoc/Clause forbidden",
-                                    trace_id=ctx.trace_id,
-                                )
-                            if raw_pre_ent.entity_type in ("Company", "Person") and not await is_provisional_entity_allowed_for_org_in_tx(
-                                tx, raw_pre_ent, ctx.org_code
-                            ):
-                                raise KanonError(
-                                    code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                    message="Cross-org modification of non-public PROVISIONAL entity forbidden",
-                                    trace_id=ctx.trace_id,
-                                )
+                            await _assert_entity_batch_ownership(
+                                raw_pre_ent, e_in, in_aliases
+                            )
                         res_raw_eid = await resolve_tx_merge_chain(tx, raw_eid)
                         if res_raw_eid != raw_eid and res_raw_eid not in new_entities_by_id:
                             res_raw_ent = await tx.get_entity(res_raw_eid)
                             if res_raw_ent is not None:
-                                if res_raw_ent.entity_type in ("PolicyDoc", "Clause") and not await _is_policy_entity_allowed_for_doc(
-                                    tx, res_raw_ent, None, caller_org=ctx.org_code
-                                ):
-                                    raise KanonError(
-                                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                        message="Cross-org modification of non-public PolicyDoc/Clause forbidden",
-                                        trace_id=ctx.trace_id,
-                                    )
-                                if res_raw_ent.entity_type in ("Company", "Person") and not await is_provisional_entity_allowed_for_org_in_tx(
-                                    tx, res_raw_ent, ctx.org_code
-                                ):
-                                    raise KanonError(
-                                        code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                        message="Cross-org modification of non-public PROVISIONAL entity forbidden",
-                                        trace_id=ctx.trace_id,
-                                    )
+                                await _assert_entity_batch_ownership(
+                                    res_raw_ent, e_in, in_aliases
+                                )
 
                     try:
                         if cert_plain:
@@ -1462,22 +1556,9 @@ class Mod1ATransactionService:
 
                     existing_ent = prepared_by_id.get(eid) or await tx.get_entity(eid)
                     if existing_ent is not None and eid not in new_entities_by_id:
-                        if existing_ent.entity_type in ("PolicyDoc", "Clause") and not await _is_policy_entity_allowed_for_doc(
-                            tx, existing_ent, None, caller_org=ctx.org_code
-                        ):
-                            raise KanonError(
-                                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                message="Cross-org modification of non-public PolicyDoc/Clause forbidden",
-                                trace_id=ctx.trace_id,
-                            )
-                        if existing_ent.entity_type in ("Company", "Person") and not await is_provisional_entity_allowed_for_org_in_tx(
-                            tx, existing_ent, ctx.org_code
-                        ):
-                            raise KanonError(
-                                code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                message="Cross-org modification of non-public PROVISIONAL entity forbidden",
-                                trace_id=ctx.trace_id,
-                            )
+                        await _assert_entity_batch_ownership(
+                            existing_ent, e_in, in_aliases, cert_hmac
+                        )
                     eff_cert_hmac = cert_hmac or (
                         existing_ent.cert_no_hmac if existing_ent else None
                     )
@@ -1513,17 +1594,6 @@ class Mod1ATransactionService:
                             )
                         )
 
-                    in_aliases = list(e_in.get("normalized_aliases") or [])
-                    if any(
-                        isinstance(al, str)
-                        and al.strip().upper().startswith(("UNINDEXED_POL:", "OWNER_ORG:"))
-                        for al in in_aliases
-                    ):
-                        raise KanonError(
-                            code=ErrorCode.INVALID_ARGUMENT,
-                            message="Reserved internal alias prefixes ('UNINDEXED_POL:', 'OWNER_ORG:') are forbidden in facts:batch",
-                            trace_id=ctx.trace_id,
-                        )
                     raw_merged_aliases = (
                         (existing_ent.normalized_aliases if existing_ent else []) + in_aliases
                     )
@@ -1561,11 +1631,15 @@ class Mod1ATransactionService:
                     )
                     if etype in ("PolicyDoc", "Clause"):
                         if existing_ent is not None and not await _is_policy_entity_allowed_for_doc(
-                            tx, existing_ent, None, caller_org=ctx.org_code
+                            tx,
+                            existing_ent,
+                            None,
+                            caller_org=ctx.org_code,
+                            for_doc_ownership=True,
                         ):
                             raise KanonError(
                                 code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                message="Cross-org modification of non-public PolicyDoc/Clause forbidden",
+                                message="Cross-org modification of another org's PolicyDoc/Clause forbidden",
                                 trace_id=ctx.trace_id,
                             )
                         own_b_vis, _ = await resolve_policy_backing_doc_in_tx(tx, ent_rec)
@@ -1581,21 +1655,18 @@ class Mod1ATransactionService:
                         get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
                         for did in extract_policy_doc_ids(ent_rec.normalized_aliases):
                             d_doc = await get_doc_fn(did)
-                            if d_doc is not None and not (
-                                d_doc.org_code == ctx.org_code
-                                or d_doc.visibility_tier == VisibilityTier.PUBLIC_FULL.value
-                            ):
+                            if d_doc is not None and d_doc.org_code != ctx.org_code:
                                 raise KanonError(
                                     code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                    message="Cross-org alias attachment of non-public PolicyDoc/Clause forbidden",
+                                    message="Cross-org binding or alias attachment to another org's PolicyDoc/Clause forbidden",
                                     trace_id=ctx.trace_id,
                                 )
-                            if did.startswith(("ext_", "prov_")) and not did.startswith(
-                                (f"ext_{ctx.org_code}_", f"prov_{ctx.org_code}_")
+                            if did.startswith(("ext_", "prov_")) and not is_own_ext_or_prov_doc_id(
+                                did, ctx.org_code
                             ):
                                 raise KanonError(
                                     code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                    message="Cross-org external policy prefix forbidden",
+                                    message="Cross-org or sub-org external policy prefix forbidden",
                                     trace_id=ctx.trace_id,
                                 )
                             pre_pol_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=did)
@@ -1627,16 +1698,24 @@ class Mod1ATransactionService:
                                     else await tx.get_entity(res_pol_eid)
                                 )
                                 if not await _is_policy_entity_allowed_for_doc(
-                                    tx, cand_pe, None, caller_org=ctx.org_code
+                                    tx,
+                                    cand_pe,
+                                    None,
+                                    caller_org=ctx.org_code,
+                                    for_doc_ownership=True,
                                 ) or (
                                     res_pol is not None
                                     and not await _is_policy_entity_allowed_for_doc(
-                                        tx, res_pol, None, caller_org=ctx.org_code
+                                        tx,
+                                        res_pol,
+                                        None,
+                                        caller_org=ctx.org_code,
+                                        for_doc_ownership=True,
                                     )
                                 ):
                                     raise KanonError(
                                         code=ErrorCode.INSUFFICIENT_ROLE_PERMISSION,
-                                        message="Cross-org attachment to pre-existing non-public PolicyDoc/Clause forbidden",
+                                        message="Cross-org attachment to pre-existing PolicyDoc/Clause forbidden",
                                         trace_id=ctx.trace_id,
                                     )
                     if existing_ent is None and await tx.get_entity(eid) is None:
@@ -2294,6 +2373,7 @@ class Mod1ATransactionService:
                                 [
                                     f"DOC_ID:{iso_b_key}",
                                     f"CLAUSE:{iso_b_key}:{safe_b_name}",
+                                    make_entity_owner_org_marker(doc.org_code),
                                     *(
                                         a
                                         for a in ent.normalized_aliases
@@ -2307,7 +2387,16 @@ class Mod1ATransactionService:
                             )
                             iso_b_al = [
                                 f"DOC_ID:{iso_b_key}",
-                                *([doc.doc_no] if (is_own_doc_ent and doc.doc_no) else []),
+                                make_entity_owner_org_marker(doc.org_code),
+                                *(
+                                    [doc.doc_no]
+                                    if (
+                                        is_own_doc_ent
+                                        and doc.doc_no
+                                        and not has_internal_alias_prefix(doc.doc_no)
+                                    )
+                                    else []
+                                ),
                             ]
                         iso_b_ent = EntityRecord(
                             entity_id=iso_b_eid,
@@ -2339,7 +2428,18 @@ class Mod1ATransactionService:
                     ):
                         batch_entity_remap[ent.entity_id] = res_be_id
                         merged_tgt_al = list(res_be.normalized_aliases)
-                        for al in (ent.canonical_name, *ent.normalized_aliases):
+                        for al in (
+                            *(
+                                []
+                                if has_internal_alias_prefix(ent.canonical_name)
+                                else [ent.canonical_name]
+                            ),
+                            *ent.normalized_aliases,
+                        ):
+                            if has_internal_alias_prefix(al) and not al.startswith(
+                                INTERNAL_ENTITY_ALIAS_PREFIXES
+                            ):
+                                continue
                             if al and al != res_be.canonical_name and al not in merged_tgt_al:
                                 merged_tgt_al.append(al)
                         res_be.normalized_aliases = normalize_policy_doc_id_aliases(merged_tgt_al)
@@ -2388,7 +2488,7 @@ class Mod1ATransactionService:
                                 *[
                                     a
                                     for a in ent.normalized_aliases
-                                    if not a.startswith(("UNINDEXED_POL:", "OWNER_ORG:"))
+                                    if not has_internal_alias_prefix(a)
                                 ],
                                 make_entity_owner_org_marker(doc.org_code),
                             ],
