@@ -20,9 +20,12 @@ from kanonrag.core.domain.enums import DocCategory, EntityStatus, EntityType, Vi
 from kanonrag.core.domain.models import DocumentRecord, EntityRecord
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     CandidateFactInput,
+    does_org_own_fact_ro,
     expand_marker_specs_for_entity,
     intersect_document_visibility,
     is_marker_spec_allowed_for_org,
+    is_provisional_entity_allowed_for_org_ro,
+    load_policy_entity_facts_with_markers_ro,
 )
 from kanonrag.ingestion.mod_1b_doc_pipeline.chunker import safe_parse_valid_from
 from kanonrag.storage.ports.interfaces import RelationalStorePort
@@ -66,8 +69,8 @@ async def _is_policy_entity_allowed(
         for cand_d in raw_matches:
             if make_entity_id(EntityType.POLICY_DOC.value, doc_id=cand_d.doc_id) == ent.entity_id:
                 if cached_facts is None:
-                    cached_facts = await relational.list_facts_for_entities_ro(
-                        [ent.entity_id], use_primary=True
+                    cached_facts = await load_policy_entity_facts_with_markers_ro(
+                        relational, ent, use_primary=True
                     )
                 cand_org = cand_d.org_code
                 cand_ms = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
@@ -114,8 +117,11 @@ async def _is_policy_entity_allowed(
         all_facts = (
             cached_facts
             if cached_facts is not None
-            else await relational.list_facts_for_entities_ro([ent.entity_id], use_primary=True)
+            else await load_policy_entity_facts_with_markers_ro(
+                relational, ent, use_primary=True
+            )
         )
+        cached_facts = all_facts
         eff_specs = expand_marker_specs_for_entity(
             marker_specs, all_facts, ent.entity_id
         )
@@ -131,12 +137,16 @@ async def _is_policy_entity_allowed(
             return False
 
     if ent.entity_status == EntityStatus.MERGED.value:
-        own_facts = (
-            cached_facts
-            if cached_facts is not None
-            else await relational.list_facts_for_entities_ro([ent.entity_id], use_primary=True)
+        own_facts = await relational.list_facts_for_entities_ro(
+            [ent.entity_id], use_primary=True
         )
-        if own_facts and not all(eff_org in f.owner_org_codes for f in own_facts):
+        if own_facts and not all(
+            [
+                eff_org in f.owner_org_codes
+                or await does_org_own_fact_ro(relational, f, eff_org, use_primary=True)
+                for f in own_facts
+            ]
+        ):
             return False
         next_eid = ent.merged_into_id
         if not next_eid or next_eid == ent.entity_id:
@@ -159,12 +169,20 @@ async def _is_policy_entity_allowed(
         all_facts = (
             cached_facts
             if cached_facts is not None
-            else await relational.list_facts_for_entities_ro([ent.entity_id], use_primary=True)
+            else await load_policy_entity_facts_with_markers_ro(
+                relational, ent, use_primary=True
+            )
         )
         unmasked = [f for f in all_facts if not f.is_masked]
         pool = [f for f in unmasked if f.valid_to is None] or unmasked
         if not pool:
-            if all_facts and all(eff_org in f.owner_org_codes for f in all_facts):
+            if all_facts and all(
+                [
+                    eff_org in f.owner_org_codes
+                    or await does_org_own_fact_ro(relational, f, eff_org, use_primary=True)
+                    for f in all_facts
+                ]
+            ):
                 return True
             return (
                 bool(doc_ids)
@@ -306,6 +324,28 @@ async def disambiguate_document_candidates(
                 canon_ent, _ = await relational.resolve_entity_chain(
                     found.entity_id, use_primary=True
                 )
+                if canon_ent is not None and not await is_provisional_entity_allowed_for_org_ro(
+                    relational, canon_ent, doc.org_code, use_primary=True
+                ):
+                    iso_c_eid = make_entity_id(m_type)
+                    entities_by_id[iso_c_eid] = EntityRecord(
+                        entity_id=iso_c_eid,
+                        entity_type=m_type,
+                        canonical_name=norm_name,
+                        normalized_aliases=[],
+                        cert_no_hmac=None,
+                        cert_no_cipher=None,
+                        cert_no_masked=None,
+                        risk_status="正常",
+                        entity_status=EntityStatus.PROVISIONAL.value,
+                        merged_into_id=None,
+                        ver_tli=1,
+                        ver_lsn="0/1",
+                        ver_seq=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    return iso_c_eid
                 canon_id = canon_ent.entity_id if canon_ent else found.entity_id
                 if canon_ent:
                     entities_by_id.setdefault(canon_id, canon_ent)
@@ -340,7 +380,14 @@ async def disambiguate_document_candidates(
             matches = await relational.find_entities_by_name_or_alias_ro(
                 EntityType.COMPANY.value, norm_name, use_primary=True
             )
-            verified_matches = [m for m in matches if m.entity_status == EntityStatus.VERIFIED.value]
+            verified_matches = [
+                m
+                for m in matches
+                if m.entity_status == EntityStatus.VERIFIED.value
+                and await is_provisional_entity_allowed_for_org_ro(
+                    relational, m, doc.org_code, use_primary=True
+                )
+            ]
             if len(verified_matches) == 1:
                 hit = verified_matches[0]
                 entities_by_id.setdefault(hit.entity_id, hit)
@@ -455,9 +502,16 @@ async def disambiguate_document_candidates(
                 co_orgs.add(counterpart_id)
 
         if co_orgs:
-            p_cands = await relational.find_entities_by_name_or_alias_ro(
+            raw_p_cands = await relational.find_entities_by_name_or_alias_ro(
                 EntityType.PERSON.value, norm_p, use_primary=True
             )
+            p_cands = [
+                p
+                for p in raw_p_cands
+                if await is_provisional_entity_allowed_for_org_ro(
+                    relational, p, doc.org_code, use_primary=True
+                )
+            ]
             if p_cands:
                 matched_ids = await relational.find_active_1_to_2_hop_org_matches(
                     [p.entity_id for p in p_cands],
@@ -533,6 +587,7 @@ async def disambiguate_document_candidates(
                 base_owner_org_codes=[doc.org_code],
                 base_acl_roles=list(doc.acl_roles),
                 source_doc_id=doc.doc_id,
+                submitter_org_code=doc.org_code,
             )
         )
 
@@ -561,6 +616,7 @@ async def disambiguate_document_candidates(
                     base_owner_org_codes=[doc.org_code],
                     base_acl_roles=list(doc.acl_roles),
                     source_doc_id=doc.doc_id,
+                    submitter_org_code=doc.org_code,
                 )
             )
         else:
@@ -775,6 +831,7 @@ async def disambiguate_document_candidates(
                         base_owner_org_codes=ref_orgs,
                         base_acl_roles=ref_roles,
                         source_doc_id=doc.doc_id,
+                        submitter_org_code=doc.org_code,
                     )
                 )
 

@@ -17,6 +17,7 @@ import numpy as np
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     compute_bucket_id,
+    extract_marker_fact_ids,
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     make_entity_id,
@@ -26,6 +27,7 @@ from kanonrag.core.codecs.ids import (
 from kanonrag.core.codecs.lsn import (
     ZERO_LSN_HEX,
     CompositeLSN,
+    compare_lsn_hex,
     encode_lsn_hex,
     int_to_pg_lsn,
     validate_lsn_hex,
@@ -552,6 +554,15 @@ class InMemoryRelationalStore:
     def set_simulated_replica_lsn(self, lsn_hex: str | None) -> None:
         self._simulated_replica_lag_lsn = lsn_hex
 
+    def _record_flush_lsn(self, now_ms: int, lsn_hex: str) -> None:
+        norm_hex = lsn_hex.strip().upper()
+        if compare_lsn_hex(norm_hex, self._flush_lsn_hex) <= 0:
+            return
+        self._flush_lsn_hex = norm_hex
+        self._lsn_history.append((now_ms, norm_hex))
+        if len(self._lsn_history) > 4096:
+            del self._lsn_history[:-2048]
+
     def record_lsn_sample_at(self, ts_ms: int, lsn_hex: str) -> None:
         self._lsn_history.append((int(ts_ms), lsn_hex))
         self._lsn_history.sort(key=lambda x: x[0])
@@ -600,12 +611,8 @@ class InMemoryRelationalStore:
             self.idempotency = tx.idempotency
             self.step_journals = tx.step_journals
             self.committed_outbox.extend(tx.staged_cdc)
-            self._flush_lsn_hex = tx.commit_lsn_hex
             self.last_tx_ops_log = list(tx.tx_ops_log)
-            now_ms = int(time.time() * 1000)
-            self._lsn_history.append((now_ms, self._flush_lsn_hex))
-            if len(self._lsn_history) > 4096:
-                del self._lsn_history[:-2048]
+            self._record_flush_lsn(int(time.time() * 1000), tx.commit_lsn_hex)
 
     async def acquire_idempotency_lease(
         self,
@@ -1089,7 +1096,10 @@ class InMemoryRelationalStore:
                 return True
         return False
 
-    async def get_facts_by_ids(self, fact_ids: list[str]) -> dict[str, FactRecord]:
+    async def get_facts_by_ids(
+        self, fact_ids: list[str], *, use_primary: bool = False
+    ) -> dict[str, FactRecord]:
+        _ = use_primary
         return {fid: copy.deepcopy(self.facts[fid]) for fid in fact_ids if fid in self.facts}
 
     async def query_bitemporal_facts(
@@ -1350,6 +1360,7 @@ class InMemoryRelationalStore:
             all_e_snap = {eid: copy.deepcopy(e) for eid, e in self.entities.items()}
             e_snap = {eid: all_e_snap[eid] for eid in e_ids}
             all_f_snap = [copy.deepcopy(f) for f in self.facts.values()]
+            all_f_by_id = {f.fact_id: f for f in all_f_snap}
             f_snap = {fid: copy.deepcopy(self.facts[fid]) for fid in f_ids}
             d_snap = {did: copy.deepcopy(d) for did, d in self.documents.items()}
         yield "META", snap_lsn, [], {}
@@ -1376,6 +1387,14 @@ class InMemoryRelationalStore:
                         f_by_ent[pf.subj_entity_id].append(pf)
                     if pf.obj_entity_id in need_fact_set and pf.obj_entity_id != pf.subj_entity_id:
                         f_by_ent[pf.obj_entity_id].append(pf)
+                for e in epage:
+                    if e.entity_id not in f_by_ent:
+                        continue
+                    loaded_fids = {f.fact_id for f in f_by_ent[e.entity_id]}
+                    for fid in extract_marker_fact_ids(e.normalized_aliases):
+                        if fid not in loaded_fids and fid in all_f_by_id:
+                            f_by_ent[e.entity_id].append(all_f_by_id[fid])
+                            loaded_fids.add(fid)
             yield "ENTITY", snap_lsn, epage, {"docs_map": edocs, "facts_by_ent": f_by_ent}
         for i in range(0, len(f_ids), step):
             fpage = [f_snap[fid] for fid in f_ids[i : i + step]]
@@ -1408,6 +1427,14 @@ class InMemoryRelationalStore:
                         ep_facts[pf.subj_entity_id].append(pf)
                     if pf.obj_entity_id in need_f_eps and pf.obj_entity_id != pf.subj_entity_id:
                         ep_facts[pf.obj_entity_id].append(pf)
+                for e in ep_map.values():
+                    if e.entity_id not in ep_facts:
+                        continue
+                    loaded_fids = {f.fact_id for f in ep_facts[e.entity_id]}
+                    for fid in extract_marker_fact_ids(e.normalized_aliases):
+                        if fid not in loaded_fids and fid in all_f_by_id:
+                            ep_facts[e.entity_id].append(all_f_by_id[fid])
+                            loaded_fids.add(fid)
             yield "FACT", snap_lsn, fpage, {
                 "ent_map": ep_map,
                 "docs_map": pdocs,

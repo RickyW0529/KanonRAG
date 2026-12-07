@@ -12,6 +12,7 @@ from kanonrag.core.codecs.ids import (
     compute_bucket_id,
     compute_cdc_partition,
     compute_request_sha256,
+    extract_marker_fact_ids,
     jcs_canonicalize,
     make_chunk_id,
     make_community_id,
@@ -24,6 +25,7 @@ from kanonrag.core.codecs.ids import (
 from kanonrag.core.codecs.lsn import (
     ZERO_LSN_HEX,
     CompositeLSN,
+    compare_lsn_hex,
     decode_lsn_hex,
     encode_lsn_hex,
     int_to_pg_lsn,
@@ -34,6 +36,7 @@ from kanonrag.core.codecs.lsn import (
 __all__ = [
     "ZERO_LSN_HEX",
     "CompositeLSN",
+    "compare_lsn_hex",
     "compute_bucket_id",
     "compute_cdc_partition",
     "compute_cert_no_hmac",
@@ -42,6 +45,7 @@ __all__ = [
     "decrypt_cert_no",
     "encode_lsn_hex",
     "encrypt_cert_no",
+    "extract_marker_fact_ids",
     "int_to_pg_lsn",
     "jcs_canonicalize",
     "make_chunk_id",

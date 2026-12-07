@@ -23,6 +23,7 @@ from kanonrag.core.domain.models import (
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     compute_policy_entity_visibility_and_mask,
     derive_entity_visibility,
+    populate_missing_marker_facts_for_entities_ro,
 )
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
 from kanonrag.synchronization.mod_2b_view_sync.vector_consumer import (
@@ -151,6 +152,12 @@ class VectorModelSwitcher:
                         facts_by_ent.setdefault(pf.subj_entity_id, []).append(pf)
                     if pf.obj_entity_id in need_set and pf.obj_entity_id != pf.subj_entity_id:
                         facts_by_ent.setdefault(pf.obj_entity_id, []).append(pf)
+        await populate_missing_marker_facts_for_entities_ro(
+            self._relational,
+            entities,
+            facts_by_ent,
+            use_primary=True,
+        )
 
         resolved_meta: list[tuple[str, list[str], list[str], str]] = []
         e_sems: list[str] = []
@@ -273,6 +280,12 @@ class VectorModelSwitcher:
                     ep_facts_by_ent[pf.subj_entity_id].append(pf)
                 if pf.obj_entity_id in miss_ep_set and pf.obj_entity_id != pf.subj_entity_id:
                     ep_facts_by_ent[pf.obj_entity_id].append(pf)
+        await populate_missing_marker_facts_for_entities_ro(
+            self._relational,
+            ent_map.values(),
+            ep_facts_by_ent,
+            use_primary=True,
+        )
 
         f_sems: list[str] = []
         for f in facts:

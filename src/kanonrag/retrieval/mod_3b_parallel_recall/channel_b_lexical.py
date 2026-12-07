@@ -20,6 +20,9 @@ from kanonrag.core.domain.models import (
     QueryPlan,
     RawRecallBundle,
 )
+from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+    populate_missing_marker_facts_for_entities_ro,
+)
 from kanonrag.ingestion.mod_1b_doc_pipeline.chunker import tokenize_for_tsv
 from kanonrag.retrieval.mod_3d_rerank_guard.masking import sanitize_policy_entity_for_caller
 from kanonrag.storage.ports.interfaces import RelationalStorePort
@@ -150,6 +153,11 @@ class ChannelBLexicalRecall:
                         and pf.obj_entity_id != pf.subj_entity_id
                     ):
                         comm_pol_facts_by_eid[pf.obj_entity_id].append(pf)
+                await populate_missing_marker_facts_for_entities_ro(
+                    self._relational,
+                    [comm_ent_map[eid] for eid in comm_unindexed_pol_eids],
+                    comm_pol_facts_by_eid,
+                )
 
             kw_set = set(terms)
             ent_set = set(seed_eids)
@@ -327,6 +335,11 @@ class ChannelBLexicalRecall:
                                 and pf.obj_entity_id != pf.subj_entity_id
                             ):
                                 comm_pol_facts_by_eid[pf.obj_entity_id].append(pf)
+                        await populate_missing_marker_facts_for_entities_ro(
+                            self._relational,
+                            [new_p_ents[eid] for eid in new_p_unidx],
+                            comm_pol_facts_by_eid,
+                        )
                 for c in l2_comms:
                     pid = c.parent_community_id
                     if not pid or pid not in parent_map:

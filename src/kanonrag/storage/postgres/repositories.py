@@ -17,12 +17,19 @@ import asyncpg
 
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
+    extract_marker_fact_ids,
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     make_entity_id,
     normalize_policy_doc_id_aliases,
 )
-from kanonrag.core.codecs.lsn import ZERO_LSN_HEX, decode_lsn_hex, encode_lsn_hex, int_to_pg_lsn
+from kanonrag.core.codecs.lsn import (
+    ZERO_LSN_HEX,
+    compare_lsn_hex,
+    decode_lsn_hex,
+    encode_lsn_hex,
+    int_to_pg_lsn,
+)
 from kanonrag.core.domain.enums import ALL_ACTIVE_REL_TYPES
 from kanonrag.core.domain.errors import ErrorCode, KanonError
 from kanonrag.core.domain.models import (
@@ -211,6 +218,8 @@ class PostgresTxSession:
         self._lsn_allocated: bool = False
 
     async def prepare_lsn_anchor(self) -> None:
+        if self._cdc_mode == "outbox" and self._lsn_anchored:
+            return
         if self._cdc_mode == "outbox":
             row = await self._conn.fetchrow("SELECT nextval('seq_kb_outbox_scn') AS scn")
             scn = int(row["scn"])
@@ -945,6 +954,8 @@ class PostgresTxSession:
         )
 
     async def update_review_status(self, review_id: int, status: str) -> None:
+        if self._cdc_mode == "outbox" and not self._lsn_anchored:
+            await self.prepare_lsn_anchor()
         await self._conn.execute(
             "UPDATE kb_extract_review_queue SET status = $2 WHERE review_id = $1",
             review_id,
@@ -1041,8 +1052,11 @@ class PostgresRelationalStore:
         self._all_ontology_rels_cache = None
 
     def _record_flush_lsn(self, now_ms: int, lsn_hex: str) -> None:
-        self._last_flush_lsn_hex = lsn_hex
-        self._lsn_history.append((now_ms, lsn_hex))
+        norm_hex = lsn_hex.strip().upper()
+        if compare_lsn_hex(norm_hex, self._last_flush_lsn_hex) <= 0:
+            return
+        self._last_flush_lsn_hex = norm_hex
+        self._lsn_history.append((now_ms, norm_hex))
         if len(self._lsn_history) > 4096:
             del self._lsn_history[:-2048]
 
@@ -1151,6 +1165,8 @@ class PostgresRelationalStore:
                     await session.prepare_lsn_anchor()
                 yield session
                 if session._lsn_allocated:
+                    if not session._lsn_anchored:
+                        await session.prepare_lsn_anchor()
                     self._record_flush_lsn(
                         int(time.time() * 1000), session.allocate_lsn(0xFFFFF)[3]
                     )
@@ -1980,10 +1996,12 @@ class PostgresRelationalStore:
             )
         return val is not None
 
-    async def get_facts_by_ids(self, fact_ids: list[str]) -> dict[str, FactRecord]:
+    async def get_facts_by_ids(
+        self, fact_ids: list[str], *, use_primary: bool = False
+    ) -> dict[str, FactRecord]:
         if not fact_ids:
             return {}
-        async with self._read_pool().acquire() as conn:
+        async with self._read_pool(use_primary=use_primary).acquire() as conn:
             rows = await conn.fetch(
                 "SELECT * FROM kb_canonical_facts WHERE fact_id = ANY($1::varchar[])", fact_ids
             )
@@ -2443,6 +2461,34 @@ class PostgresRelationalStore:
                                 and pf.obj_entity_id != pf.subj_entity_id
                             ):
                                 facts_by_ent[pf.obj_entity_id].append(pf)
+                        missing_m_fids_by_eid: dict[str, list[str]] = {}
+                        missing_m_fids: list[str] = []
+                        seen_m_fids: set[str] = set()
+                        for e in ents_page:
+                            if e.entity_id not in facts_by_ent:
+                                continue
+                            loaded_fids = {f.fact_id for f in facts_by_ent[e.entity_id]}
+                            e_miss = [
+                                fid
+                                for fid in extract_marker_fact_ids(e.normalized_aliases)
+                                if fid not in loaded_fids
+                            ]
+                            if e_miss:
+                                missing_m_fids_by_eid[e.entity_id] = e_miss
+                                for fid in e_miss:
+                                    if fid not in seen_m_fids:
+                                        seen_m_fids.add(fid)
+                                        missing_m_fids.append(fid)
+                        if missing_m_fids:
+                            mf_rows = await conn.fetch(
+                                "SELECT * FROM kb_canonical_facts WHERE fact_id = ANY($1::varchar[])",
+                                missing_m_fids,
+                            )
+                            mf_map = {str(mfr["fact_id"]): _row_to_fact(mfr) for mfr in mf_rows}
+                            for eid_m, fids_m in missing_m_fids_by_eid.items():
+                                for fid in fids_m:
+                                    if fid in mf_map:
+                                        facts_by_ent[eid_m].append(mf_map[fid])
                     yield "ENTITY", snap_hex, ents_page, {
                         "docs_map": ent_docs_map,
                         "facts_by_ent": facts_by_ent,
@@ -2526,6 +2572,34 @@ class PostgresRelationalStore:
                                 and epf.obj_entity_id != epf.subj_entity_id
                             ):
                                 ep_facts_by_ent[epf.obj_entity_id].append(epf)
+                        missing_ep_fids_by_eid: dict[str, list[str]] = {}
+                        missing_ep_fids: list[str] = []
+                        seen_ep_fids: set[str] = set()
+                        for e in ep_map.values():
+                            if e.entity_id not in ep_facts_by_ent:
+                                continue
+                            loaded_fids = {f.fact_id for f in ep_facts_by_ent[e.entity_id]}
+                            e_miss = [
+                                fid
+                                for fid in extract_marker_fact_ids(e.normalized_aliases)
+                                if fid not in loaded_fids
+                            ]
+                            if e_miss:
+                                missing_ep_fids_by_eid[e.entity_id] = e_miss
+                                for fid in e_miss:
+                                    if fid not in seen_ep_fids:
+                                        seen_ep_fids.add(fid)
+                                        missing_ep_fids.append(fid)
+                        if missing_ep_fids:
+                            mep_rows = await conn.fetch(
+                                "SELECT * FROM kb_canonical_facts WHERE fact_id = ANY($1::varchar[])",
+                                missing_ep_fids,
+                            )
+                            mep_map = {str(mfr["fact_id"]): _row_to_fact(mfr) for mfr in mep_rows}
+                            for eid_m, fids_m in missing_ep_fids_by_eid.items():
+                                for fid in fids_m:
+                                    if fid in mep_map:
+                                        ep_facts_by_ent[eid_m].append(mep_map[fid])
                     yield "FACT", snap_hex, facts_page, {
                         "ent_map": ep_map,
                         "docs_map": pol_docs_map,

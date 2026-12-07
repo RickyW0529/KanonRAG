@@ -24,6 +24,7 @@ from kanonrag.core.domain.models import (
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     compute_policy_entity_visibility_and_mask,
     derive_entity_visibility,
+    load_policy_entity_facts_with_markers_ro,
 )
 from kanonrag.storage.ports.interfaces import (
     GraphStorePort,
@@ -307,14 +308,11 @@ class BucketReconciler:
             e: EntityRecord = master_row
             master_lsn = encode_lsn_hex(e.ver_tli, e.ver_lsn, e.ver_seq)
             force = target_lsn_hex == master_lsn
-            query_eids = list(
-                dict.fromkeys([e.entity_id, *extract_unindexed_policy_markers(e.normalized_aliases)])
-            )
-            efacts = await self._relational.list_facts_for_entities_ro(
-                query_eids, use_primary=True
-            )
             masked_title: str | None = None
             if e.entity_type in ("PolicyDoc", "Clause"):
+                efacts = await load_policy_entity_facts_with_markers_ro(
+                    self._relational, e, use_primary=True
+                )
                 cand_dids = extract_policy_doc_ids(e.normalized_aliases)
                 dmap = (
                     await self._relational.get_documents_map(cand_dids, use_primary=True)
@@ -325,6 +323,14 @@ class BucketReconciler:
                     e, dmap, efacts
                 )
             else:
+                query_eids = list(
+                    dict.fromkeys(
+                        [e.entity_id, *extract_unindexed_policy_markers(e.normalized_aliases)]
+                    )
+                )
+                efacts = await self._relational.list_facts_for_entities_ro(
+                    query_eids, use_primary=True
+                )
                 vt, vorgs, vroles = derive_entity_visibility(e, efacts, doc_visibility=None)
             inner_payload = {
                 "entity_id": e.entity_id,

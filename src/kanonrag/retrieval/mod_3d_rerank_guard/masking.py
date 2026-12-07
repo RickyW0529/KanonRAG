@@ -20,7 +20,12 @@ from kanonrag.core.domain.models import (
     ReadRequestContext,
     SecurityFilterPredicate,
 )
-from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import expand_marker_specs_for_entity
+from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+    derive_marker_spec_visibility,
+    derive_strictest_policy_fact_visibility,
+    expand_marker_specs_for_entity,
+    populate_missing_marker_facts_for_entities_ro,
+)
 from kanonrag.storage.ports.interfaces import RelationalStorePort
 
 
@@ -116,12 +121,9 @@ def sanitize_policy_entity_for_caller(
                 marker_specs, related_facts, ent.entity_id
             )
         facts_full_access = True
-        for _, m_tr, m_fids in marker_specs:
+        for ms in marker_specs:
+            _, m_tr, m_fids = ms
             m_full = True
-            if m_tr is not None:
-                if not predicate.allow_graph_or_fact(m_tr[0], m_tr[1], m_tr[2]):
-                    return None
-                m_full = predicate.auth_fact_full_detail(m_tr[0], m_tr[1], m_tr[2])
             if m_fids is not None:
                 if related_facts is None:
                     return None
@@ -131,28 +133,44 @@ def sanitize_policy_entity_for_caller(
                     for f in related_facts
                     if not f.is_masked and f.fact_id in fid_set
                 ]
-                m_pool = [f for f in m_unmasked if f.valid_to is None] or m_unmasked
-                m_vis_facts = [
-                    f
-                    for f in m_pool
-                    if predicate.allow_graph_or_fact(
-                        f.effective_visibility_tier,
-                        f.owner_org_codes,
-                        f.effective_acl_roles,
+                if not m_unmasked:
+                    fb_tier, fb_orgs, fb_roles = derive_marker_spec_visibility(
+                        ms, related_facts
                     )
-                ]
-                if not m_vis_facts:
+                    if not predicate.allow_graph_or_fact(fb_tier, fb_orgs, fb_roles):
+                        return None
+                    m_full = predicate.auth_fact_full_detail(fb_tier, fb_orgs, fb_roles)
+                else:
+                    if m_tr is not None:
+                        if not predicate.allow_graph_or_fact(m_tr[0], m_tr[1], m_tr[2]):
+                            return None
+                        m_full = predicate.auth_fact_full_detail(m_tr[0], m_tr[1], m_tr[2])
+                    m_pool = [f for f in m_unmasked if f.valid_to is None] or m_unmasked
+                    m_vis_facts = [
+                        f
+                        for f in m_pool
+                        if predicate.allow_graph_or_fact(
+                            f.effective_visibility_tier,
+                            f.owner_org_codes,
+                            f.effective_acl_roles,
+                        )
+                    ]
+                    if not m_vis_facts:
+                        return None
+                    m_dyn_full = any(
+                        predicate.auth_fact_full_detail(
+                            f.effective_visibility_tier,
+                            f.owner_org_codes,
+                            f.effective_acl_roles,
+                        )
+                        for f in m_vis_facts
+                    )
+                    m_full = m_full and m_dyn_full
+            elif m_tr is not None:
+                if not predicate.allow_graph_or_fact(m_tr[0], m_tr[1], m_tr[2]):
                     return None
-                m_dyn_full = any(
-                    predicate.auth_fact_full_detail(
-                        f.effective_visibility_tier,
-                        f.owner_org_codes,
-                        f.effective_acl_roles,
-                    )
-                    for f in m_vis_facts
-                )
-                m_full = m_full and m_dyn_full
-            elif m_tr is None:
+                m_full = predicate.auth_fact_full_detail(m_tr[0], m_tr[1], m_tr[2])
+            else:
                 if related_facts is None:
                     return None
                 unmasked_facts = [f for f in related_facts if not f.is_masked]
@@ -180,8 +198,17 @@ def sanitize_policy_entity_for_caller(
             return None
         unmasked_facts = [f for f in related_facts if not f.is_masked]
         if not unmasked_facts:
-            return None
-        if bool(docs) or len(doc_ids) > 1:
+            if not docs or not related_facts:
+                return None
+            fb_tier, fb_orgs, fb_roles = derive_strictest_policy_fact_visibility(
+                related_facts, None
+            )
+            if not predicate.allow_graph_or_fact(fb_tier, fb_orgs, fb_roles):
+                return None
+            facts_full_access = predicate.auth_fact_full_detail(
+                fb_tier, fb_orgs, fb_roles
+            )
+        elif bool(docs) or len(doc_ids) > 1:
             pool = [f for f in unmasked_facts if f.valid_to is None] or unmasked_facts
             if not all(
                 predicate.allow_graph_or_fact(
@@ -294,6 +321,11 @@ class VisibilityMaskingGuard:
                     facts_by_eid[f.subj_entity_id].append(f)
                 if f.obj_entity_id in facts_by_eid and f.obj_entity_id != f.subj_entity_id:
                     facts_by_eid[f.obj_entity_id].append(f)
+            await populate_missing_marker_facts_for_entities_ro(
+                self._relational,
+                [entities_by_id[eid] for eid in unindexed_eids],
+                facts_by_eid,
+            )
 
         out: dict[str, EntityRecord] = {}
         for eid, ent in entities_by_id.items():

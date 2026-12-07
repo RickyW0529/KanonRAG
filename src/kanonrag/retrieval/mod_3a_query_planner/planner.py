@@ -21,6 +21,9 @@ from kanonrag.core.domain.models import (
     ReadRequestContext,
     SubQuerySpec,
 )
+from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+    load_policy_entity_facts_with_markers_ro,
+)
 from kanonrag.ingestion.mod_1b_doc_pipeline.disambiguator import normalize_entity_name
 from kanonrag.retrieval.mod_3a_query_planner.security import build_security_predicate
 from kanonrag.retrieval.mod_3a_query_planner.session_watermarks import (
@@ -298,7 +301,7 @@ class Mod3AQueryPlanner:
                 doc_ids = extract_policy_doc_ids(cand_ent.normalized_aliases)
                 dmap = await self._relational.get_documents_map(doc_ids) if doc_ids else {}
                 rel_facts = (
-                    await self._relational.list_facts_for_entities_ro([cand_ent.entity_id])
+                    await load_policy_entity_facts_with_markers_ro(self._relational, cand_ent)
                     if has_unindexed_policy_lineage(
                         cand_ent.entity_type, cand_ent.normalized_aliases, dmap
                     )

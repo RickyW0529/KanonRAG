@@ -19,6 +19,9 @@ from kanonrag.core.domain.models import (
     RawRecallBundle,
     SecurityFilterPredicate,
 )
+from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
+    load_policy_entity_facts_with_markers_ro,
+)
 from kanonrag.retrieval.mod_3d_rerank_guard.masking import sanitize_policy_entity_for_caller
 from kanonrag.storage.ports.interfaces import GraphStorePort, RelationalStorePort
 
@@ -70,7 +73,7 @@ class ChannelAGraphRecall:
         dmap = await self._relational.get_documents_map(doc_ids) if doc_ids else {}
         rel_facts: list[FactRecord] | None = None
         if has_unindexed_policy_lineage(ent.entity_type, ent.normalized_aliases, dmap):
-            rel_facts = await self._relational.list_facts_for_entities_ro([ent.entity_id])
+            rel_facts = await load_policy_entity_facts_with_markers_ro(self._relational, ent)
         return sanitize_policy_entity_for_caller(
             ent,
             dmap,

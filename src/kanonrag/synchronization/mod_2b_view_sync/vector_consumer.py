@@ -28,6 +28,7 @@ from kanonrag.core.domain.models import (
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     derive_marker_spec_visibility,
     expand_marker_specs_for_entity,
+    populate_missing_marker_facts_for_entities_ro,
 )
 from kanonrag.retrieval.mod_3d_rerank_guard.masking import sanitize_policy_entity_for_caller
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
@@ -352,6 +353,12 @@ class DualVectorConsumer:
                     fact_ep_facts_by_ent[pf.subj_entity_id].append(pf)
                 if pf.obj_entity_id in unidx_set and pf.obj_entity_id != pf.subj_entity_id:
                     fact_ep_facts_by_ent[pf.obj_entity_id].append(pf)
+            await populate_missing_marker_facts_for_entities_ro(
+                self._relational,
+                [fact_ent_map[eid] for eid in unidx_ep_ids if eid in fact_ent_map],
+                fact_ep_facts_by_ent,
+                use_primary=True,
+            )
 
         # Stage 1: Pre-compute micro-batched embeddings for standard upserts while preserving exact event indices
         batch_embed_specs: list[tuple[int, str]] = []  # (flat_idx, semantic_text)

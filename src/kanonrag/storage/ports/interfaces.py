@@ -266,7 +266,9 @@ class RelationalStorePort(Protocol):
     async def has_visible_fact_for_entity(
         self, entity_id: str, predicate: SecurityFilterPredicate
     ) -> bool: ...
-    async def get_facts_by_ids(self, fact_ids: list[str]) -> dict[str, FactRecord]: ...
+    async def get_facts_by_ids(
+        self, fact_ids: list[str], *, use_primary: bool = False
+    ) -> dict[str, FactRecord]: ...
     async def query_bitemporal_facts(
         self,
         seed_entity_ids: list[str],

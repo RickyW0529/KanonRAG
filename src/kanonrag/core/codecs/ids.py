@@ -181,10 +181,22 @@ def make_unindexed_policy_marker(
     roles_s = ",".join(sorted({r for r in roles if r}))
     if migrated_fact_ids is not None:
         fids = sorted({fid for fid in migrated_fact_ids if fid})
-        if fids:
-            fids_s = ",".join(fids)
-            return f"UNINDEXED_POL:{entity_id}|{tier}|{orgs_s}|{roles_s}|{fids_s}"
+        fids_s = ",".join(fids)
+        return f"UNINDEXED_POL:{entity_id}|{tier}|{orgs_s}|{roles_s}|{fids_s}"
     return f"UNINDEXED_POL:{entity_id}|{tier}|{orgs_s}|{roles_s}"
+
+
+def extract_marker_fact_ids(aliases: Iterable[str]) -> list[str]:
+    """Extract unique migrated/tracked `fact_id` tokens across all `UNINDEXED_POL:...` lineage markers."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for _, _, m_fids in parse_unindexed_policy_marker_specs(aliases):
+        if m_fids:
+            for fid in m_fids:
+                if fid and fid not in seen:
+                    seen.add(fid)
+                    out.append(fid)
+    return out
 
 
 def parse_unindexed_policy_marker_specs(

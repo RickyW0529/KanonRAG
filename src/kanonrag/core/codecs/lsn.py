@@ -89,3 +89,14 @@ def decode_lsn_hex(lsn_hex: str) -> CompositeLSN:
     ver_lsn_int = int(lsn_hex[4:20], 16)
     ver_seq = int(lsn_hex[20:25], 16)
     return CompositeLSN(ver_tli=ver_tli, ver_lsn_int=ver_lsn_int, ver_seq=ver_seq)
+
+
+def compare_lsn_hex(a_hex: str, b_hex: str) -> int:
+    """Compare two 25-char hex LSN strings (-1 if a < b, 0 if a == b, 1 if a > b)."""
+    ca = decode_lsn_hex(a_hex.strip().upper())
+    cb = decode_lsn_hex(b_hex.strip().upper())
+    if ca < cb:
+        return -1
+    if ca > cb:
+        return 1
+    return 0

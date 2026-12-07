@@ -5,13 +5,15 @@ from __future__ import annotations
 import copy
 import hashlib
 import time
-from dataclasses import dataclass, field
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import Any
 
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     compute_bucket_id,
+    extract_marker_fact_ids,
     extract_policy_doc_ids,
     extract_unindexed_policy_markers,
     has_unindexed_policy_lineage,
@@ -24,6 +26,8 @@ from kanonrag.core.codecs.ids import (
 from kanonrag.core.domain.enums import (
     VISIBILITY_RANK,
     CdcEventType,
+    EntityStatus,
+    EntityType,
     ExclusivityMode,
     ReviewTriggerReason,
     VisibilityTier,
@@ -37,7 +41,16 @@ from kanonrag.core.domain.models import (
     FactRecord,
     OntologySchemaRule,
 )
-from kanonrag.storage.ports.interfaces import RelationalTxPort
+from kanonrag.storage.ports.interfaces import RelationalStorePort, RelationalTxPort
+
+DEFAULT_STRICT_FALLBACK_ROLES: tuple[str, ...] = (
+    "ROLE_ANALYST",
+    "ROLE_CREDIT_ANALYST",
+    "ROLE_DATA_STEWARD",
+    "ROLE_INGEST_WRITER",
+    "ROLE_KG_GOVERNOR",
+    "ROLE_SECRET_AUDIT",
+)
 
 
 @dataclass(slots=True)
@@ -61,6 +74,7 @@ class CandidateFactInput:
     base_owner_org_codes: list[str] = field(default_factory=list)
     base_acl_roles: list[str] = field(default_factory=list)
     source_doc_id: str | None = None
+    submitter_org_code: str | None = None
 
 
 @dataclass(slots=True)
@@ -95,6 +109,16 @@ def _merge_chunk_evidence_maps(
     merged: dict[str, dict[str, Any]] = (
         copy.deepcopy(existing_map) if existing_map else {}
     )
+    if cand.submitter_org_code:
+        prev_sub = merged.get("__submitter_orgs__")
+        prev_orgs = (
+            [o for o in (prev_sub.get("orgs") or []) if isinstance(o, str) and o]
+            if isinstance(prev_sub, dict)
+            else []
+        )
+        merged["__submitter_orgs__"] = {
+            "orgs": sorted(set(prev_orgs) | {cand.submitter_org_code})
+        }
     if cand.verbatim_quote is None and cand.table_cell_ref is None:
         return merged
 
@@ -202,6 +226,17 @@ def _derive_fact_pool_union_visibility(
     return best_tier, orgs, roles
 
 
+def _extract_fact_fallback_orgs(f: FactRecord) -> set[str]:
+    orgs = {o for o in (*f.owner_org_codes, *f.base_owner_org_codes) if o}
+    if not orgs and f.chunk_evidence_map:
+        sub = f.chunk_evidence_map.get("__submitter_orgs__")
+        if isinstance(sub, dict):
+            orgs.update(
+                o for o in (sub.get("orgs") or []) if isinstance(o, str) and o
+            )
+    return orgs
+
+
 def derive_marker_spec_visibility(
     marker_spec: tuple[str, tuple[str, list[str], list[str]] | None, list[str] | None],
     related_facts: list[FactRecord],
@@ -215,16 +250,44 @@ def derive_marker_spec_visibility(
         if m_unmasked:
             dyn_vis = _derive_fact_pool_union_visibility(m_unmasked)
             return intersect_visibility_triplets(m_tr, dyn_vis) if m_tr is not None else dyn_vis
+        m_clue_self = [
+            f
+            for f in m_related
+            if f.is_masked
+            and bool((f.chunk_evidence_map or {}).get("__merge_self_masked__"))
+            and f.effective_visibility_tier == VisibilityTier.CROSS_ORG_CLUE.value
+        ]
+        if (
+            m_tr is not None
+            and m_tr[0] == VisibilityTier.CROSS_ORG_CLUE.value
+            and m_clue_self
+        ):
+            dyn_clue = _derive_fact_pool_union_visibility(
+                [replace(f, is_masked=False) for f in m_clue_self]
+            )
+            return intersect_visibility_triplets(m_tr, dyn_clue)
         fb_orgs = sorted(
-            {o for f in m_related for o in f.owner_org_codes if o}
+            {o for f in m_related for o in _extract_fact_fallback_orgs(f)}
             | ({o for o in m_tr[1] if o} if m_tr is not None else set())
         )
         fb_roles = sorted(
-            {r for f in m_related for r in f.effective_acl_roles if r}
+            {r for f in m_related for r in (*f.effective_acl_roles, *f.base_acl_roles) if r}
             | ({r for r in m_tr[2] if r} if m_tr is not None else set())
         )
+        if fb_orgs and not fb_roles:
+            fb_roles = sorted(
+                {r for f in related_facts for r in (*f.effective_acl_roles, *f.base_acl_roles) if r}
+                | set(DEFAULT_STRICT_FALLBACK_ROLES)
+            )
         dyn_empty = (VisibilityTier.STRICT_ISOLATED.value, fb_orgs, fb_roles)
-        return intersect_visibility_triplets(m_tr, dyn_empty) if m_tr is not None else dyn_empty
+        if m_tr is not None:
+            eff_mtr = (
+                (m_tr[0], m_tr[1], fb_roles)
+                if m_tr[0] != VisibilityTier.PUBLIC_FULL.value and not m_tr[2] and fb_roles
+                else m_tr
+            )
+            return intersect_visibility_triplets(eff_mtr, dyn_empty)
+        return dyn_empty
     if m_tr is not None:
         return m_tr[0], list(m_tr[1]), list(m_tr[2])
     return derive_strictest_policy_fact_visibility(related_facts, marker_specs=None)
@@ -252,7 +315,11 @@ def is_marker_spec_allowed_for_org(
         if m_tr is not None and m_tr[1] and eff_org not in m_tr[1]:
             return False
         if m_all:
-            return all(eff_org in f.owner_org_codes for f in m_all)
+            mtr_orgs = {o for o in m_tr[1] if o} if m_tr is not None else set()
+            return all(
+                eff_org in (_extract_fact_fallback_orgs(f) | mtr_orgs)
+                for f in m_all
+            )
         return bool(m_tr is not None and eff_org in m_tr[1])
     m_tier, m_orgs, _ = derive_marker_spec_visibility(marker_spec, unmasked)
     return m_tier == VisibilityTier.PUBLIC_FULL.value or (
@@ -333,7 +400,20 @@ def derive_strictest_policy_fact_visibility(
                 unmasked = [f for f in related_facts if not f.is_masked]
                 pool = [f for f in unmasked if f.valid_to is None] or unmasked
                 if not pool:
-                    triplets.append((VisibilityTier.STRICT_ISOLATED.value, [], []))
+                    fb_orgs = sorted(
+                        {o for f in related_facts for o in _extract_fact_fallback_orgs(f)}
+                    )
+                    fb_roles = sorted(
+                        {
+                            r
+                            for f in related_facts
+                            for r in (*f.effective_acl_roles, *f.base_acl_roles)
+                            if r
+                        }
+                    )
+                    if fb_orgs and not fb_roles:
+                        fb_roles = sorted(DEFAULT_STRICT_FALLBACK_ROLES)
+                    triplets.append((VisibilityTier.STRICT_ISOLATED.value, fb_orgs, fb_roles))
                 else:
                     for f in pool:
                         triplets.append(
@@ -348,6 +428,19 @@ def derive_strictest_policy_fact_visibility(
     else:
         unmasked = [f for f in related_facts if not f.is_masked]
         pool = [f for f in unmasked if f.valid_to is None] or unmasked
+        if not pool and related_facts:
+            fb_orgs = sorted({o for f in related_facts for o in _extract_fact_fallback_orgs(f)})
+            fb_roles = sorted(
+                {
+                    r
+                    for f in related_facts
+                    for r in (*f.effective_acl_roles, *f.base_acl_roles)
+                    if r
+                }
+            )
+            if fb_orgs and not fb_roles:
+                fb_roles = sorted(DEFAULT_STRICT_FALLBACK_ROLES)
+            triplets.append((VisibilityTier.STRICT_ISOLATED.value, fb_orgs, fb_roles))
         for f in pool:
             triplets.append(
                 (
@@ -362,6 +455,294 @@ def derive_strictest_policy_fact_visibility(
     for nxt in triplets[1:]:
         cur = intersect_visibility_triplets(cur, nxt)
     return cur
+
+
+async def extend_entity_facts_with_marker_fids_in_tx(
+    tx: RelationalTxPort,
+    ent: EntityRecord,
+    base_facts: list[FactRecord],
+) -> list[FactRecord]:
+    """Include cross-entity `UNINDEXED_POL:` `m_fids` (e.g. `SELF_MASKED` facts) by primary key in `tx`."""
+    by_fid: dict[str, FactRecord] = {f.fact_id: f for f in base_facts}
+    for meid in extract_unindexed_policy_markers(ent.normalized_aliases):
+        if meid != ent.entity_id:
+            for mf in await tx.list_facts_for_entity(meid):
+                by_fid.setdefault(mf.fact_id, mf)
+    for fid in extract_marker_fact_ids(ent.normalized_aliases):
+        if fid not in by_fid:
+            mf = await tx.get_fact(fid)
+            if mf is not None:
+                by_fid[fid] = mf
+    return list(by_fid.values())
+
+
+async def load_policy_entity_facts_with_markers_ro(
+    relational: RelationalStorePort,
+    ent: EntityRecord,
+    *,
+    use_primary: bool = False,
+) -> list[FactRecord]:
+    """Load an entity's facts plus any cross-entity `m_fids` referenced in `UNINDEXED_POL:` markers."""
+    query_eids = list(
+        dict.fromkeys([ent.entity_id, *extract_unindexed_policy_markers(ent.normalized_aliases)])
+    )
+    loaded = await relational.list_facts_for_entities_ro(query_eids, use_primary=use_primary)
+    by_fid: dict[str, FactRecord] = {f.fact_id: f for f in loaded}
+    missing_fids = [
+        fid for fid in extract_marker_fact_ids(ent.normalized_aliases) if fid not in by_fid
+    ]
+    if missing_fids:
+        extra = await relational.get_facts_by_ids(missing_fids, use_primary=use_primary)
+        for fid in missing_fids:
+            if fid in extra:
+                by_fid[fid] = extra[fid]
+    return list(by_fid.values())
+
+
+async def populate_missing_marker_facts_for_entities_ro(
+    relational: RelationalStorePort,
+    entities: Iterable[EntityRecord],
+    facts_by_ent: dict[str, list[FactRecord]],
+    *,
+    use_primary: bool = False,
+) -> None:
+    """Batch-fetch any cross-entity `m_fids` missing from `facts_by_ent[e.entity_id]` via `get_facts_by_ids`."""
+    missing_by_eid: dict[str, list[str]] = {}
+    all_missing: list[str] = []
+    seen_missing: set[str] = set()
+    for ent in entities:
+        if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+            continue
+        m_fids = extract_marker_fact_ids(ent.normalized_aliases)
+        if not m_fids and ent.entity_id not in facts_by_ent:
+            continue
+        cur_list = facts_by_ent.setdefault(ent.entity_id, [])
+        loaded_set = {f.fact_id for f in cur_list}
+        ent_miss = [fid for fid in m_fids if fid not in loaded_set]
+        if ent_miss:
+            missing_by_eid[ent.entity_id] = ent_miss
+            for fid in ent_miss:
+                if fid not in seen_missing:
+                    seen_missing.add(fid)
+                    all_missing.append(fid)
+    if not all_missing:
+        return
+    fetched = await relational.get_facts_by_ids(all_missing, use_primary=use_primary)
+    for eid, fids in missing_by_eid.items():
+        target_list = facts_by_ent.setdefault(eid, [])
+        have = {f.fact_id for f in target_list}
+        for fid in fids:
+            if fid in fetched and fid not in have:
+                target_list.append(fetched[fid])
+                have.add(fid)
+
+
+async def does_org_own_fact_in_tx(
+    tx: RelationalTxPort,
+    f: FactRecord,
+    caller_org: str | None,
+) -> bool:
+    """Return True if `caller_org` is an explicit owner, base owner, backing chunk/doc owner, or sole submitter of `f`."""
+    if not caller_org:
+        return False
+    live_owners = {o for o in f.owner_org_codes if o}
+    if live_owners:
+        return caller_org in live_owners
+    explicit_orgs: set[str] = {o for o in f.base_owner_org_codes if o}
+    get_doc_fn = getattr(tx, "get_document_ro", tx.get_document)
+    if f.source_chunk_ids:
+        cmap = await tx.get_chunks_by_ids(f.source_chunk_ids)
+        for chk in cmap.values():
+            if chk.org_code:
+                explicit_orgs.add(chk.org_code)
+            cdoc = await get_doc_fn(chk.doc_id)
+            if cdoc is not None and cdoc.org_code:
+                explicit_orgs.add(cdoc.org_code)
+    for dk in ("subj_doc_id", "obj_doc_id"):
+        dv = (f.rel_props or {}).get(dk)
+        if isinstance(dv, str) and dv:
+            pdoc = await get_doc_fn(dv)
+            if pdoc is not None and pdoc.org_code:
+                explicit_orgs.add(pdoc.org_code)
+    if f.chunk_evidence_map:
+        for sk, sv in f.chunk_evidence_map.items():
+            if (
+                not sk.startswith("__") or sk.startswith("__acl__:") or sk == "__structured__"
+            ) and isinstance(sv, dict):
+                explicit_orgs.update(
+                    o for o in (sv.get("owner_org_codes") or []) if isinstance(o, str) and o
+                )
+    if caller_org in explicit_orgs:
+        return True
+    if explicit_orgs:
+        return False
+    if f.chunk_evidence_map:
+        sub = f.chunk_evidence_map.get("__submitter_orgs__")
+        if isinstance(sub, dict):
+            sub_orgs = {o for o in (sub.get("orgs") or []) if isinstance(o, str) and o}
+            if caller_org in sub_orgs:
+                return True
+    return False
+
+
+async def does_org_own_fact_ro(
+    relational: RelationalStorePort,
+    f: FactRecord,
+    caller_org: str | None,
+    *,
+    use_primary: bool = True,
+) -> bool:
+    """Read-only `RelationalStorePort` counterpart to `does_org_own_fact_in_tx`."""
+    if not caller_org:
+        return False
+    live_owners = {o for o in f.owner_org_codes if o}
+    if live_owners:
+        return caller_org in live_owners
+    explicit_orgs: set[str] = {o for o in f.base_owner_org_codes if o}
+    doc_ids_to_load: list[str] = []
+    if f.source_chunk_ids:
+        cmap = await relational.get_chunks_map(f.source_chunk_ids)
+        for chk in cmap.values():
+            if chk.org_code:
+                explicit_orgs.add(chk.org_code)
+            if chk.doc_id:
+                doc_ids_to_load.append(chk.doc_id)
+    for dk in ("subj_doc_id", "obj_doc_id"):
+        dv = (f.rel_props or {}).get(dk)
+        if isinstance(dv, str) and dv:
+            doc_ids_to_load.append(dv)
+    if doc_ids_to_load:
+        dmap = await relational.get_documents_map(
+            list(dict.fromkeys(doc_ids_to_load)), use_primary=use_primary
+        )
+        for d in dmap.values():
+            if d.org_code:
+                explicit_orgs.add(d.org_code)
+    if f.chunk_evidence_map:
+        for sk, sv in f.chunk_evidence_map.items():
+            if (
+                not sk.startswith("__") or sk.startswith("__acl__:") or sk == "__structured__"
+            ) and isinstance(sv, dict):
+                explicit_orgs.update(
+                    o for o in (sv.get("owner_org_codes") or []) if isinstance(o, str) and o
+                )
+    if caller_org in explicit_orgs:
+        return True
+    if explicit_orgs:
+        return False
+    if f.chunk_evidence_map:
+        sub = f.chunk_evidence_map.get("__submitter_orgs__")
+        if isinstance(sub, dict):
+            sub_orgs = {o for o in (sub.get("orgs") or []) if isinstance(o, str) and o}
+            if caller_org in sub_orgs:
+                return True
+    return False
+
+
+async def is_provisional_entity_allowed_for_org_in_tx(
+    tx: RelationalTxPort,
+    ent: EntityRecord | None,
+    caller_org: str | None,
+    *,
+    _visited: set[str] | None = None,
+) -> bool:
+    """Prevent cross-org hijack/upgrade/merge/split of another org's non-public uncertified/`PROVISIONAL` `Company`/`Person`."""
+    if ent is None or caller_org is None:
+        return True
+    if ent.entity_type not in (EntityType.COMPANY.value, EntityType.PERSON.value):
+        return True
+    seen = set(_visited or ())
+    if ent.entity_id in seen:
+        return False
+    seen.add(ent.entity_id)
+
+    is_uncert = ent.entity_status == EntityStatus.PROVISIONAL.value or not ent.cert_no_hmac
+    if is_uncert:
+        efacts = await tx.list_facts_for_entity(ent.entity_id)
+        if efacts:
+            unmasked = [f for f in efacts if not f.is_masked]
+            if not any(
+                f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                for f in unmasked
+            ):
+                check_pool = unmasked if unmasked else efacts
+                owned = False
+                for f in check_pool:
+                    if await does_org_own_fact_in_tx(tx, f, caller_org):
+                        owned = True
+                        break
+                if not owned:
+                    return False
+
+    if ent.entity_status == EntityStatus.MERGED.value:
+        next_eid = ent.merged_into_id
+        if not next_eid or next_eid == ent.entity_id:
+            return False
+        next_ent = await tx.get_entity(next_eid)
+        if next_ent is None:
+            return False
+        return await is_provisional_entity_allowed_for_org_in_tx(
+            tx, next_ent, caller_org, _visited=seen
+        )
+    return True
+
+
+async def is_provisional_entity_allowed_for_org_ro(
+    relational: RelationalStorePort,
+    ent: EntityRecord | None,
+    caller_org: str | None,
+    *,
+    use_primary: bool = True,
+    _visited: set[str] | None = None,
+) -> bool:
+    """Read-only `RelationalStorePort` counterpart to `is_provisional_entity_allowed_for_org_in_tx`."""
+    if ent is None or caller_org is None:
+        return True
+    if ent.entity_type not in (EntityType.COMPANY.value, EntityType.PERSON.value):
+        return True
+    seen = set(_visited or ())
+    if ent.entity_id in seen:
+        return False
+    seen.add(ent.entity_id)
+
+    is_uncert = ent.entity_status == EntityStatus.PROVISIONAL.value or not ent.cert_no_hmac
+    if is_uncert:
+        efacts = await relational.list_facts_for_entities_ro(
+            [ent.entity_id], use_primary=use_primary
+        )
+        if efacts:
+            unmasked = [f for f in efacts if not f.is_masked]
+            if not any(
+                f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
+                for f in unmasked
+            ):
+                check_pool = unmasked if unmasked else efacts
+                owned = False
+                for f in check_pool:
+                    if await does_org_own_fact_ro(
+                        relational, f, caller_org, use_primary=use_primary
+                    ):
+                        owned = True
+                        break
+                if not owned:
+                    return False
+
+    if ent.entity_status == EntityStatus.MERGED.value:
+        next_eid = ent.merged_into_id
+        if not next_eid or next_eid == ent.entity_id:
+            return False
+        next_map = await relational.get_entities_by_ids([next_eid], use_primary=use_primary)
+        next_ent = next_map.get(next_eid)
+        if next_ent is None:
+            return False
+        return await is_provisional_entity_allowed_for_org_ro(
+            relational,
+            next_ent,
+            caller_org,
+            use_primary=use_primary,
+            _visited=seen,
+        )
+    return True
 
 
 def compute_policy_entity_visibility_and_mask(
@@ -460,6 +841,7 @@ async def _can_infer_backing_doc_for_aliasless_entity_in_tx(
     )
     marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
     if marker_specs:
+        own_facts = await extend_entity_facts_with_marker_fids_in_tx(tx, ent, own_facts)
         eff_specs = expand_marker_specs_for_entity(marker_specs, own_facts, ent.entity_id)
         if any(not is_marker_spec_allowed_for_org(ms, own_facts, doc_org) for ms in eff_specs):
             return False
@@ -594,12 +976,7 @@ async def resolve_policy_backing_doc_in_tx(
             if related_facts is not None
             else await tx.list_facts_for_entity(ent.entity_id)
         )
-        by_fid = {f.fact_id: f for f in base_facts}
-        for meid in marker_eids:
-            if meid != ent.entity_id:
-                for mf in await tx.list_facts_for_entity(meid):
-                    by_fid.setdefault(mf.fact_id, mf)
-        efacts = list(by_fid.values())
+        efacts = await extend_entity_facts_with_marker_fids_in_tx(tx, ent, base_facts)
 
     return compute_policy_entity_visibility_and_mask(ent, docs_map, efacts)
 
@@ -821,7 +1198,7 @@ async def emit_entity_cdc_with_backing_doc_in_tx(
     fallback_non_policy_doc_vis: tuple[str, list[str], list[str]] | None = None,
 ) -> CdcEventEnvelope:
     """Resolve an entity's own `kb_documents` backing row (if `PolicyDoc`/`Clause`), upsert & emit `ENTITY_UPSERT`."""
-    eff_facts = related_facts
+    eff_facts = list(related_facts)
     if (
         not eff_facts
         and entity.entity_type in ("PolicyDoc", "Clause")
@@ -831,6 +1208,10 @@ async def emit_entity_cdc_with_backing_doc_in_tx(
         )
     ):
         eff_facts = await tx.list_facts_for_entity(entity.entity_id)
+    if entity.entity_type in ("PolicyDoc", "Clause") and extract_unindexed_policy_markers(
+        entity.normalized_aliases
+    ):
+        eff_facts = await extend_entity_facts_with_marker_fids_in_tx(tx, entity, eff_facts)
     own_doc_vis, own_masked_title = await resolve_policy_backing_doc_in_tx(
         tx, entity, related_facts=eff_facts if eff_facts else None
     )
@@ -1052,6 +1433,21 @@ async def apply_bitemporal_facts_in_tx(
                 cand.valid_from,
             )
             if existing is None:
+                existing = next(
+                    (
+                        ef
+                        for ef in await tx.list_facts_for_entity(subj_id)
+                        if ef.is_masked
+                        and ef.subj_entity_id == subj_id
+                        and ef.obj_entity_id == obj_id
+                        and ef.rel_type == cand.rel_type
+                        and ef.rel_sub_type == cand.rel_sub_type
+                        and ef.external_biz_key == cand.external_biz_key
+                        and ef.valid_from == cand.valid_from
+                    ),
+                    None,
+                )
+            if existing is None:
                 is_struct = _has_chunkless_baseline_support(cand)
                 keep_base = is_struct or not cand.source_chunk_ids
                 eff_tier, eff_orgs, eff_roles = aggregate_fact_visibility(
@@ -1108,8 +1504,10 @@ async def apply_bitemporal_facts_in_tx(
             else:
                 if cand.authority_rank < existing.authority_rank:
                     # Low-rank doc extraction merely adding supporting chunks without mutating props/valid_to
+                    # (forbidden on masked facts so pre-mask history & mask state can never be leaked/altered!)
                     only_chunks = (
-                        cand.source_channel != "STRUCTURED_SYNC"
+                        not existing.is_masked
+                        and cand.source_channel != "STRUCTURED_SYNC"
                         and bool(cand.source_chunk_ids)
                         and (not cand.rel_props or cand.rel_props == existing.rel_props)
                         and (cand.valid_to is None or cand.valid_to == existing.valid_to)
@@ -1189,6 +1587,78 @@ async def apply_bitemporal_facts_in_tx(
                             trigger_reason=ReviewTriggerReason.AUTHORITY_RANK_SUPPRESSED.value,
                         )
                         suppressed_cnt += 1
+                elif existing.is_masked and cand.valid_to is not None:
+                    # Closing an already-masked fact must keep `is_masked=True`, preserve original `invalidated_at`,
+                    # and preserve pre-mask visibility/evidence so `[t0, t_mask)` is not retro-leaked and `[t_mask, t_close)` is not resurrected!
+                    existing.is_masked = True
+                    if existing.invalidated_at is None:
+                        existing.invalidated_at = tx_now
+                    existing.valid_to = cand.valid_to
+                    existing.authority_rank = max(existing.authority_rank, cand.authority_rank)
+                    env = build_fact_cdc_envelope(
+                        tx,
+                        op_counter,
+                        existing,
+                        subj_ent.canonical_name,
+                        obj_ent.canonical_name,
+                        scalar_only_change=False,
+                    )
+                    await tx.upsert_fact(existing)
+                    await tx.emit_cdc_event(env)
+                    _mark_impacted(subj_id, obj_id)
+                    upserted_cnt += 1
+                elif existing.is_masked:
+                    # Open-ended reactivation with `r_new >= r_masked`: start a clean lifecycle at `tx_now`
+                    # without rewriting `[t0, t_mask)` history or carrying over masked pre-mask evidence!
+                    is_struct_re = _has_chunkless_baseline_support(cand)
+                    keep_base_re = is_struct_re or not cand.source_chunk_ids
+                    eff_tier_re, eff_orgs_re, eff_roles_re = aggregate_fact_visibility(
+                        source_channel=cand.source_channel,
+                        base_tier=cand.base_visibility_tier,
+                        base_orgs=cand.base_owner_org_codes,
+                        base_roles=cand.base_acl_roles,
+                        active_chunks=active_chunks,
+                        has_structured_support=is_struct_re,
+                    )
+                    eff_tier_re, eff_orgs_re, eff_roles_re = await cap_visibility_by_policy_endpoints(
+                        tx, subj_ent, obj_ent, (eff_tier_re, eff_orgs_re, eff_roles_re)
+                    )
+                    existing.rel_props = copy.deepcopy(cand.rel_props)
+                    existing.source_channel = cand.source_channel
+                    existing.has_structured_support = is_struct_re
+                    existing.authority_rank = cand.authority_rank
+                    existing.confidence = cand.confidence
+                    existing.valid_to = None
+                    existing.is_masked = False
+                    existing.ingested_at = tx_now
+                    existing.invalidated_at = None
+                    existing.source_chunk_ids = sorted(set(cand.source_chunk_ids))
+                    existing.chunk_evidence_map = _merge_chunk_evidence_maps(None, cand)
+                    existing.verbatim_quote = cand.verbatim_quote
+                    existing.table_cell_ref = copy.deepcopy(cand.table_cell_ref)
+                    existing.report_publish_date = cand.report_publish_date
+                    existing.effective_visibility_tier = eff_tier_re
+                    existing.owner_org_codes = eff_orgs_re
+                    existing.effective_acl_roles = eff_roles_re
+                    existing.base_visibility_tier = (
+                        cand.base_visibility_tier if keep_base_re else None
+                    )
+                    existing.base_owner_org_codes = (
+                        list(cand.base_owner_org_codes) if keep_base_re else []
+                    )
+                    existing.base_acl_roles = list(cand.base_acl_roles) if keep_base_re else []
+                    env = build_fact_cdc_envelope(
+                        tx,
+                        op_counter,
+                        existing,
+                        subj_ent.canonical_name,
+                        obj_ent.canonical_name,
+                        scalar_only_change=False,
+                    )
+                    await tx.upsert_fact(existing)
+                    await tx.emit_cdc_event(env)
+                    _mark_impacted(subj_id, obj_id)
+                    upserted_cnt += 1
                 else:
                     was_active_preexisting = (
                         existing.ingested_at < tx_now
@@ -1258,9 +1728,6 @@ async def apply_bitemporal_facts_in_tx(
                         truncated_cnt += 1
                         if was_active_preexisting:
                             actual_closed_preexisting += 1
-                    elif cand.valid_to is None and existing.is_masked:
-                        existing.is_masked = False
-                        existing.invalidated_at = None
                     elif cand.valid_to is None:
                         existing.invalidated_at = None
 
@@ -1338,8 +1805,40 @@ async def apply_bitemporal_facts_in_tx(
             ),
             None,
         )
+        masked_same: FactRecord | None = None
+        masked_same_rows: list[FactRecord] = []
         if merged_same is not None:
             n_fid = merged_same.fact_id
+        else:
+            pk_same = await tx.get_fact(n_fid)
+            if pk_same is not None and pk_same.is_masked:
+                masked_same_rows.append(pk_same)
+            scope_all = await tx.list_facts_for_entity(obj_id)
+            if excl_mode == ExclusivityMode.SYMMETRIC_EXCLUSIVE.value and subj_id != obj_id:
+                seen_sf = {sf.fact_id for sf in scope_all}
+                for sf in await tx.list_facts_for_entity(subj_id):
+                    if sf.fact_id not in seen_sf:
+                        scope_all.append(sf)
+            seen_mf = {mf.fact_id for mf in masked_same_rows}
+            for e in scope_all:
+                if (
+                    e.fact_id not in seen_mf
+                    and e.is_masked
+                    and e.subj_entity_id == subj_id
+                    and e.obj_entity_id == obj_id
+                    and e.rel_type == cand.rel_type
+                    and e.rel_sub_type == cand.rel_sub_type
+                    and e.external_biz_key == cand.external_biz_key
+                    and e.valid_from == n_from
+                ):
+                    masked_same_rows.append(e)
+                    seen_mf.add(e.fact_id)
+            if masked_same_rows:
+                masked_same = max(
+                    masked_same_rows,
+                    key=lambda m: (m.authority_rank, m.fact_id == n_fid, m.fact_id),
+                )
+                n_fid = masked_same.fact_id
 
         # Historical backfill auto-capping condition (SPEC-003 §4 Step 2.2)
         auto_capped = False
@@ -1359,10 +1858,10 @@ async def apply_bitemporal_facts_in_tx(
 
         # Co-evidencing check for `S-0` same-tuple low-rank document extraction (#6):
         # when the ONLY overlapping exclusive edge is the exact same `(subj, obj, rel, valid_from)` fact
-        # and the candidate merely attaches supporting chunks without mutating `rel_props` / `valid_to`,
-        # merge chunk evidence & visibility while preserving `authority_rank` and `STRUCTURED_SYNC` channel!
+        # (and no masked higher-rank fact guards `n_fid`), merge chunk evidence & visibility!
         if (
-            len(overlaps) == 1
+            masked_same is None
+            and len(overlaps) == 1
             and overlaps[0].fact_id == n_fid
             and cand.authority_rank < overlaps[0].authority_rank
             and cand.source_channel != "STRUCTURED_SYNC"
@@ -1430,8 +1929,10 @@ async def apply_bitemporal_facts_in_tx(
             upserted_cnt += 1
             continue
 
-        # Phase 1: Cross-all-overlaps authority rank check (`S-1`)
-        if any(cand.authority_rank < e.authority_rank for e in overlaps):
+        # Phase 1: Cross-all-overlaps & masked `S-0` authority rank check (`S-1`)
+        if any(cand.authority_rank < e.authority_rank for e in overlaps) or (
+            masked_same is not None and cand.authority_rank < masked_same.authority_rank
+        ):
             await tx.enqueue_review(
                 doc_id=cand.source_doc_id,
                 chunk_id=cand.source_chunk_ids[0] if cand.source_chunk_ids else None,
@@ -1455,6 +1956,28 @@ async def apply_bitemporal_facts_in_tx(
                 trigger_reason=ReviewTriggerReason.AUTHORITY_RANK_SUPPRESSED.value,
             )
             suppressed_cnt += 1
+            continue
+
+        # Closing (`cand.valid_to is not None`) an already-masked `S-0` exclusive fact must keep `is_masked=True`
+        # and preserve its original `invalidated_at` & pre-mask visibility without evicting active peers!
+        if masked_same is not None and cand.valid_to is not None:
+            masked_same.is_masked = True
+            if masked_same.invalidated_at is None:
+                masked_same.invalidated_at = tx_now
+            masked_same.valid_to = cand.valid_to
+            masked_same.authority_rank = max(masked_same.authority_rank, cand.authority_rank)
+            env_mc = build_fact_cdc_envelope(
+                tx,
+                op_counter,
+                masked_same,
+                subj_ent.canonical_name,
+                obj_ent.canonical_name,
+                scalar_only_change=False,
+            )
+            await tx.upsert_fact(masked_same)
+            await tx.emit_cdc_event(env_mc)
+            _mark_impacted(subj_id, obj_id)
+            upserted_cnt += 1
             continue
 
         # Phase 2: Evict/segment non-matching overlapping records (`S-2` .. `S-5`), then upsert `N` (`S-0`)
@@ -1556,8 +2079,14 @@ async def apply_bitemporal_facts_in_tx(
                 await tx.upsert_fact(right_clone)
                 await tx.emit_cdc_event(env_r)
 
-        # Upsert `N` (covers fresh insert and `S-0` same-PK / post-merge same-tuple re-entry)
-        prev_same = merged_same or await tx.get_fact(n_fid)
+        # Upsert `N` (covers fresh insert and `S-0` same-PK / post-merge same-tuple re-entry;
+        # if `prev_same` was masked, start a clean lifecycle at `tx_now` without carrying over pre-mask history!)
+        raw_prev_same = merged_same or masked_same or await tx.get_fact(n_fid)
+        prev_same = (
+            None
+            if (raw_prev_same is not None and raw_prev_same.is_masked)
+            else raw_prev_same
+        )
         merged_cids = sorted(
             set(cand.source_chunk_ids)
             | (set(prev_same.source_chunk_ids) if prev_same else set())
