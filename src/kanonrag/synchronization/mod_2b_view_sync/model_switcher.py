@@ -24,6 +24,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     compute_policy_entity_visibility_and_mask,
     derive_entity_visibility,
     populate_missing_marker_facts_for_entities_ro,
+    resolve_primary_owner_orgs_for_entity,
 )
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
 from kanonrag.synchronization.mod_2b_view_sync.vector_consumer import (
@@ -168,8 +169,10 @@ class VectorModelSwitcher:
                 )
             else:
                 masked_title = None
+                ef_list = facts_by_ent.get(e.entity_id, [])
+                e_owners, _ = resolve_primary_owner_orgs_for_entity(e, docs_map, ef_list)
                 vt, vorgs, vroles = derive_entity_visibility(
-                    e, facts_by_ent.get(e.entity_id, []), doc_visibility=None
+                    e, ef_list, doc_visibility=None, owner_orgs=e_owners
                 )
             safe_cname, safe_aliases = desensitize_entity_for_semantic_index(
                 entity_id=e.entity_id,

@@ -241,6 +241,9 @@ class RelationalStorePort(Protocol):
     async def find_entities_by_name_or_alias_ro(
         self, entity_type: str, norm_name: str, *, use_primary: bool = False
     ) -> list[EntityRecord]: ...
+    async def find_policy_entities_by_doc_id_ro(
+        self, doc_id: str, *, use_primary: bool = False
+    ) -> list[EntityRecord]: ...
     async def list_chunks_by_doc_ro(
         self, doc_id: str, active_only: bool = True, *, use_primary: bool = False
     ) -> list[ChunkRecord]: ...

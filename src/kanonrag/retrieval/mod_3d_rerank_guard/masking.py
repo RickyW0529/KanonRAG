@@ -8,6 +8,7 @@ from typing import Any
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     extract_entity_owner_orgs,
+    extract_marker_fact_ids,
     extract_policy_doc_ids,
     has_internal_alias_prefix,
     has_unindexed_policy_lineage,
@@ -27,7 +28,9 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     derive_marker_spec_visibility,
     derive_strictest_policy_fact_visibility,
     expand_marker_specs_for_entity,
+    filter_facts_for_entity_owners,
     populate_missing_marker_facts_for_entities_ro,
+    resolve_primary_owner_orgs_for_entity,
 )
 from kanonrag.storage.ports.interfaces import RelationalStorePort
 
@@ -117,32 +120,41 @@ def sanitize_policy_entity_for_caller(
         return replace(ent, canonical_name=safe_name, normalized_aliases=safe_aliases)
 
     # Entity carries unindexed or mixed policy lineage: check markers + visible facts (fail closed!)
+    primary_owners, _ = resolve_primary_owner_orgs_for_entity(ent, dmap, related_facts)
+    claimed_fids = set(extract_marker_fact_ids(ent.normalized_aliases))
+    own_related_facts = (
+        filter_facts_for_entity_owners(
+            related_facts, primary_owners, claimed_marker_fids=claimed_fids
+        )
+        if related_facts is not None
+        else None
+    )
     marker_specs = parse_unindexed_policy_marker_specs(ent.normalized_aliases)
     if marker_specs:
-        if related_facts is not None:
+        if own_related_facts is not None:
             marker_specs = expand_marker_specs_for_entity(
                 marker_specs,
-                related_facts,
+                own_related_facts,
                 ent.entity_id,
-                owner_orgs=extract_entity_owner_orgs(ent.normalized_aliases),
+                owner_orgs=primary_owners,
             )
         facts_full_access = True
         for ms in marker_specs:
             _, m_tr, m_fids = ms
             m_full = True
             if m_fids is not None:
-                if related_facts is None:
+                if own_related_facts is None:
                     return None
                 fid_set = set(m_fids)
                 m_unmasked = [
                     f
-                    for f in related_facts
+                    for f in own_related_facts
                     if not f.is_masked and f.fact_id in fid_set
                 ]
                 if not m_unmasked:
                     doc_fb_roles = [r for d in docs for r in d.acl_roles if r]
                     fb_tier, fb_orgs, fb_roles = derive_marker_spec_visibility(
-                        ms, related_facts, fallback_roles=doc_fb_roles
+                        ms, own_related_facts, fallback_roles=doc_fb_roles
                     )
                     if not predicate.allow_graph_or_fact(fb_tier, fb_orgs, fb_roles):
                         return None
@@ -178,9 +190,9 @@ def sanitize_policy_entity_for_caller(
                     return None
                 m_full = predicate.auth_fact_full_detail(m_tr[0], m_tr[1], m_tr[2])
             else:
-                if related_facts is None:
+                if own_related_facts is None:
                     return None
-                unmasked_facts = [f for f in related_facts if not f.is_masked]
+                unmasked_facts = [f for f in own_related_facts if not f.is_masked]
                 pool = [f for f in unmasked_facts if f.valid_to is None] or unmasked_facts
                 if not pool or not all(
                     predicate.allow_graph_or_fact(
@@ -201,15 +213,18 @@ def sanitize_policy_entity_for_caller(
                 )
             facts_full_access = facts_full_access and m_full
     else:
-        if related_facts is None:
+        if own_related_facts is None:
             return None
-        unmasked_facts = [f for f in related_facts if not f.is_masked]
+        unmasked_facts = [f for f in own_related_facts if not f.is_masked]
         if not unmasked_facts:
-            if not docs or not related_facts:
+            if not docs or (not own_related_facts and not (related_facts and primary_owners)):
                 return None
             doc_fb_roles = [r for d in docs for r in d.acl_roles if r]
             fb_tier, fb_orgs, fb_roles = derive_strictest_policy_fact_visibility(
-                related_facts, None, fallback_roles=doc_fb_roles
+                related_facts or [],
+                None,
+                owner_orgs=primary_owners,
+                fallback_roles=doc_fb_roles,
             )
             if not predicate.allow_graph_or_fact(fb_tier, fb_orgs, fb_roles):
                 return None

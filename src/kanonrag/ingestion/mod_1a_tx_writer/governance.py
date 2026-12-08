@@ -21,6 +21,7 @@ from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     compute_bucket_id,
     extract_entity_owner_orgs,
+    extract_marker_fact_ids,
     extract_policy_doc_ids,
     has_internal_alias_prefix,
     has_unindexed_policy_lineage,
@@ -28,6 +29,7 @@ from kanonrag.core.codecs.ids import (
     jcs_canonicalize,
     make_entity_id,
     make_entity_owner_org_marker,
+    make_fact_id,
     make_unindexed_policy_marker,
     parse_unindexed_policy_marker_specs,
     parse_unindexed_policy_markers,
@@ -72,12 +74,14 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     emit_entity_cdc_with_backing_doc_in_tx,
     expand_marker_specs_for_entity,
     extend_entity_facts_with_marker_fids_in_tx,
+    filter_facts_for_entity_owners,
     intervals_overlap,
     is_marker_spec_allowed_for_org,
     is_policy_entity_fact_dependent_in_tx,
     is_provisional_entity_allowed_for_org_in_tx,
     requires_cross_org_masked_ownership_guard,
     resolve_policy_backing_doc_in_tx,
+    resolve_primary_owner_orgs_for_entity,
     resolve_tx_merge_chain,
 )
 from kanonrag.storage.ports.interfaces import RelationalTxPort
@@ -621,10 +625,45 @@ async def execute_supersede_in_tx(
 
     old_doc_pol_eids: set[str] = set()
     for pe in await tx.find_policy_entities_by_doc_id(old_doc_id):
-        old_doc_pol_eids.add(await resolve_tx_merge_chain(tx, pe.entity_id))
+        if pe.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
+            continue
+        res_pe_id = await resolve_tx_merge_chain(tx, pe.entity_id)
+        res_pe = pe if res_pe_id == pe.entity_id else await tx.get_entity(res_pe_id)
+        if res_pe is None or res_pe.entity_type == pe.entity_type:
+            old_doc_pol_eids.add(res_pe_id)
     raw_old_doc_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=old_doc.doc_id)
-    if await tx.get_entity(raw_old_doc_eid) is not None:
-        old_doc_pol_eids.add(await resolve_tx_merge_chain(tx, raw_old_doc_eid))
+    raw_old_ent_chk = await tx.get_entity(raw_old_doc_eid)
+    if (
+        raw_old_ent_chk is not None
+        and raw_old_ent_chk.entity_type == EntityType.POLICY_DOC.value
+    ):
+        res_old_chk = await resolve_tx_merge_chain(tx, raw_old_doc_eid)
+        res_old_e = (
+            raw_old_ent_chk
+            if res_old_chk == raw_old_doc_eid
+            else await tx.get_entity(res_old_chk)
+        )
+        if (
+            (res_old_e is None or res_old_e.entity_type == EntityType.POLICY_DOC.value)
+            and await _is_policy_entity_allowed_for_doc(
+                tx,
+                raw_old_ent_chk,
+                old_doc,
+                caller_org=old_doc.org_code,
+                for_doc_ownership=True,
+            )
+            and (
+                res_old_e is None
+                or await _is_policy_entity_allowed_for_doc(
+                    tx,
+                    res_old_e,
+                    old_doc,
+                    caller_org=old_doc.org_code,
+                    for_doc_ownership=True,
+                )
+            )
+        ):
+            old_doc_pol_eids.add(res_old_chk)
 
     old_ent_id: str | None = None
     new_ent_id: str | None = None
@@ -638,13 +677,93 @@ async def execute_supersede_in_tx(
             (old_doc, raw_old_doc_eid, True),
             (new_doc, raw_new_doc_eid, False),
         ):
+            matched_pair: tuple[EntityRecord, EntityRecord, str] | None = None
+            pol_cands = await tx.find_policy_entities_by_doc_id(doc_obj.doc_id)
+            pol_cands.sort(key=lambda e: e.entity_id != raw_eid)
+            for pe_cand in pol_cands:
+                if pe_cand.entity_type != EntityType.POLICY_DOC.value:
+                    continue
+                res_cand_id = await resolve_tx_merge_chain(tx, pe_cand.entity_id)
+                res_cand = (
+                    pe_cand
+                    if res_cand_id == pe_cand.entity_id
+                    else await tx.get_entity(res_cand_id)
+                )
+                if (
+                    res_cand is not None
+                    and res_cand.entity_type == EntityType.POLICY_DOC.value
+                    and await _is_policy_entity_allowed_for_doc(
+                        tx,
+                        pe_cand,
+                        doc_obj,
+                        caller_org=doc_obj.org_code,
+                        for_doc_ownership=True,
+                    )
+                    and await _is_policy_entity_allowed_for_doc(
+                        tx,
+                        res_cand,
+                        doc_obj,
+                        caller_org=doc_obj.org_code,
+                        for_doc_ownership=True,
+                    )
+                ):
+                    matched_pair = (pe_cand, res_cand, res_cand_id)
+                    break
+
             existing_ent = await tx.get_entity(raw_eid)
-            if existing_ent is None:
-                aliases = [f"DOC_ID:{doc_obj.doc_id}"]
+            if matched_pair is None and existing_ent is not None:
+                res_eid_raw = await resolve_tx_merge_chain(tx, raw_eid)
+                res_ent_raw = (
+                    existing_ent
+                    if res_eid_raw == raw_eid
+                    else await tx.get_entity(res_eid_raw)
+                )
+                if (
+                    existing_ent.entity_type == EntityType.POLICY_DOC.value
+                    and res_ent_raw is not None
+                    and res_ent_raw.entity_type == EntityType.POLICY_DOC.value
+                    and await _is_policy_entity_allowed_for_doc(
+                        tx,
+                        existing_ent,
+                        doc_obj,
+                        caller_org=doc_obj.org_code,
+                        for_doc_ownership=True,
+                    )
+                    and await _is_policy_entity_allowed_for_doc(
+                        tx,
+                        res_ent_raw,
+                        doc_obj,
+                        caller_org=doc_obj.org_code,
+                        for_doc_ownership=True,
+                    )
+                ):
+                    matched_pair = (existing_ent, res_ent_raw, res_eid_raw)
+
+            if matched_pair is None:
+                if existing_ent is None and raw_eid not in pending_new_ents:
+                    mint_eid = raw_eid
+                    aliases = [f"DOC_ID:{doc_obj.doc_id}"]
+                else:
+                    while True:
+                        iso_sup_key = (
+                            f"ext_{doc_obj.org_code}_{doc_obj.doc_id}_{uuid7_hex()[:8]}"
+                        )
+                        mint_eid = make_entity_id(
+                            EntityType.POLICY_DOC.value, doc_id=iso_sup_key
+                        )
+                        if (
+                            mint_eid not in pending_new_ents
+                            and await tx.get_entity(mint_eid) is None
+                        ):
+                            break
+                    aliases = [
+                        f"DOC_ID:{doc_obj.doc_id}",
+                        make_entity_owner_org_marker(doc_obj.org_code),
+                    ]
                 if doc_obj.doc_no and not has_internal_alias_prefix(doc_obj.doc_no):
                     aliases.append(doc_obj.doc_no)
                 ent = EntityRecord(
-                    entity_id=raw_eid,
+                    entity_id=mint_eid,
                     entity_type=EntityType.POLICY_DOC.value,
                     canonical_name=doc_obj.doc_title,
                     normalized_aliases=aliases,
@@ -660,30 +779,24 @@ async def execute_supersede_in_tx(
                     created_at=tx_now,
                     updated_at=tx_now,
                 )
-                pending_new_ents[raw_eid] = ent
-                created_doc_ents.append((raw_eid, doc_obj))
-                resolved_pair.append(raw_eid)
+                pending_new_ents[mint_eid] = ent
+                created_doc_ents.append((mint_eid, doc_obj))
+                resolved_pair.append(mint_eid)
             else:
-                res_eid = await resolve_tx_merge_chain(tx, raw_eid)
-                res_ent = (
-                    existing_ent if res_eid == raw_eid else await tx.get_entity(res_eid)
-                )
+                raw_m_ent, res_ent, res_eid = matched_pair
                 if caller_org is not None:
                     allowed = await _is_policy_entity_allowed_for_doc(
                         tx,
-                        existing_ent,
+                        raw_m_ent,
                         doc_obj if is_old else None,
                         caller_org=caller_org,
                         for_doc_ownership=is_old,
-                    ) and (
-                        res_ent is None
-                        or await _is_policy_entity_allowed_for_doc(
-                            tx,
-                            res_ent,
-                            doc_obj if is_old else None,
-                            caller_org=caller_org,
-                            for_doc_ownership=is_old,
-                        )
+                    ) and await _is_policy_entity_allowed_for_doc(
+                        tx,
+                        res_ent,
+                        doc_obj if is_old else None,
+                        caller_org=caller_org,
+                        for_doc_ownership=is_old,
                     )
                     if not allowed:
                         raise KanonError(
@@ -692,7 +805,7 @@ async def execute_supersede_in_tx(
                         )
                 if await _is_policy_entity_allowed_for_doc(
                     tx,
-                    res_ent or existing_ent,
+                    res_ent,
                     doc_obj,
                     caller_org=doc_obj.org_code,
                     for_doc_ownership=True,
@@ -1139,10 +1252,16 @@ async def _inspect_policy_merge_ownership_in_tx(
     )
 
     all_efacts = await extend_entity_facts_with_marker_fids_in_tx(tx, ent_probe, efacts)
+    primary_owners_insp, _ = resolve_primary_owner_orgs_for_entity(
+        ent_probe, dmap, all_efacts
+    )
     marker_specs = parse_unindexed_policy_marker_specs(ent_probe.normalized_aliases)
     eff_specs = (
         expand_marker_specs_for_entity(
-            marker_specs, all_efacts, ent_probe.entity_id, owner_orgs=stub_owners
+            marker_specs,
+            all_efacts,
+            ent_probe.entity_id,
+            owner_orgs=primary_owners_insp,
         )
         if marker_specs
         else []
@@ -1808,7 +1927,32 @@ async def execute_entity_merge_or_split_in_tx(
                         await tx.upsert_fact(ft)
                         await tx.emit_cdc_event(env_ft)
 
-            # Normal endpoint migration (persist structural endpoint change before capping)
+            # Normal endpoint migration (persist structural endpoint change before capping;
+            # record pre-merge support snapshot so SPLIT never kidnaps post-merge active support!)
+            ev_snap = copy.deepcopy(f.chunk_evidence_map or {})
+            if "__pre_merge_snapshot__" not in ev_snap:
+                sub_raw = ev_snap.get("__submitter_orgs__")
+                sub_orgs_snap = (
+                    [o for o in (sub_raw.get("orgs") or []) if isinstance(o, str) and o]
+                    if isinstance(sub_raw, dict)
+                    else []
+                )
+                ev_snap["__pre_merge_snapshot__"] = {
+                    "source_chunk_ids": list(f.source_chunk_ids),
+                    "has_structured_support": bool(
+                        f.has_structured_support or f.source_channel == "STRUCTURED_SYNC"
+                    ),
+                    "source_channel": f.source_channel,
+                    "base_visibility_tier": f.base_visibility_tier,
+                    "base_owner_org_codes": list(f.base_owner_org_codes),
+                    "base_acl_roles": list(f.base_acl_roles),
+                    "authority_rank": f.authority_rank,
+                    "verbatim_quote": f.verbatim_quote,
+                    "table_cell_ref": copy.deepcopy(f.table_cell_ref),
+                    "acl_keys": [k for k in ev_snap if k.startswith("__acl__:")],
+                    "submitter_orgs": sub_orgs_snap,
+                }
+            f.chunk_evidence_map = ev_snap
             if f.subj_entity_id == src.entity_id:
                 if (
                     f.exclusivity_mode == ExclusivityMode.SYMMETRIC_EXCLUSIVE.value
@@ -1870,6 +2014,13 @@ async def execute_entity_merge_or_split_in_tx(
                 )
             )
         )
+        s_owners_mrg = extract_entity_owner_orgs(src.normalized_aliases)
+        s_trusted_by_owner_org = (
+            caller_org is not None
+            and bool(s_owners_mrg)
+            and set(s_owners_mrg) == {caller_org}
+        )
+        needs_owner_org_propagation = False
         cand_names: list[str] = []
         if not t_has_foreign_target_owner:
             if not has_internal_alias_prefix(src.canonical_name):
@@ -1908,8 +2059,17 @@ async def execute_entity_merge_or_split_in_tx(
                         and al_did.startswith(("ext_", "prov_"))
                         and not is_own_ext_or_prov_doc_id(al_did, caller_org)
                     ):
-                        continue
+                        if not s_trusted_by_owner_org:
+                            continue
+                        needs_owner_org_propagation = True
                 cand_names.append(raw_al)
+            if (
+                needs_owner_org_propagation
+                and caller_org is not None
+                and not t_has_own_owner_org
+                and not t_has_indexed_doc
+            ):
+                cand_names.append(make_entity_owner_org_marker(caller_org))
 
         s_fact_ids = {sf.fact_id for sf in s_facts}
         if tgt.entity_type in ("PolicyDoc", "Clause") and not t_has_foreign_target_owner:
@@ -2411,6 +2571,7 @@ async def execute_entity_merge_or_split_in_tx(
         ]
         reverted_cnt = 0
         reverted_ep_items: list[tuple[FactRecord, tuple[str, str]]] = []
+        retained_tgt_post_items: list[FactRecord] = []
         unmasked_items: list[FactRecord] = []
 
         for tok in endpoint_tokens:
@@ -2419,6 +2580,108 @@ async def execute_entity_merge_or_split_in_tx(
             if f is None:
                 continue
             old_ep = (f.subj_entity_id, f.obj_entity_id)
+            ev_cur = copy.deepcopy(f.chunk_evidence_map or {})
+            pre_snap = ev_cur.pop("__pre_merge_snapshot__", None)
+            f.chunk_evidence_map = ev_cur
+
+            retained_tgt_f: FactRecord | None = None
+            if isinstance(pre_snap, dict) and not f.is_masked:
+                pre_cids = set(pre_snap.get("source_chunk_ids") or [])
+                post_cids = [cid for cid in f.source_chunk_ids if cid not in pre_cids]
+                pre_acl_keys = set(pre_snap.get("acl_keys") or [])
+                post_acl_keys = [
+                    k for k in ev_cur if k.startswith("__acl__:") and k not in pre_acl_keys
+                ]
+                pre_has_st = bool(pre_snap.get("has_structured_support"))
+                cur_has_st = bool(
+                    f.has_structured_support or f.source_channel == "STRUCTURED_SYNC"
+                )
+                sub_cur = ev_cur.get("__submitter_orgs__")
+                cur_sub_orgs = (
+                    {o for o in (sub_cur.get("orgs") or []) if isinstance(o, str) and o}
+                    if isinstance(sub_cur, dict)
+                    else set()
+                )
+                pre_sub_orgs = set(pre_snap.get("submitter_orgs") or [])
+                post_sub_orgs = sorted(cur_sub_orgs - pre_sub_orgs)
+                added_post_st = (
+                    (cur_has_st and not pre_has_st)
+                    or bool(post_acl_keys)
+                    or (cur_has_st and bool(post_sub_orgs))
+                )
+                if post_cids or added_post_st:
+                    tgt_canon_fid = make_fact_id(
+                        old_ep[0],
+                        f.rel_type,
+                        f.rel_sub_type,
+                        old_ep[1],
+                        f.external_biz_key,
+                        f.valid_from,
+                        f.exclusivity_mode,
+                    )
+                    existing_tc = await tx.get_fact(tgt_canon_fid)
+                    if existing_tc is None or existing_tc.is_masked:
+                        post_ev: dict[str, dict[str, Any]] = {}
+                        for cid in post_cids:
+                            if cid in ev_cur:
+                                post_ev[cid] = copy.deepcopy(ev_cur[cid])
+                        for ak in post_acl_keys:
+                            post_ev[ak] = copy.deepcopy(ev_cur[ak])
+                        if post_sub_orgs:
+                            post_ev["__submitter_orgs__"] = {"orgs": post_sub_orgs}
+                        retained_tgt_f = copy.deepcopy(f)
+                        retained_tgt_f.fact_id = tgt_canon_fid
+                        retained_tgt_f.subj_entity_id, retained_tgt_f.obj_entity_id = (
+                            old_ep[0],
+                            old_ep[1],
+                        )
+                        retained_tgt_f.source_chunk_ids = post_cids
+                        retained_tgt_f.has_structured_support = bool(added_post_st)
+                        retained_tgt_f.source_channel = (
+                            "STRUCTURED_SYNC" if added_post_st else "DOC_EXTRACT"
+                        )
+                        if not added_post_st:
+                            retained_tgt_f.base_visibility_tier = None
+                            retained_tgt_f.base_owner_org_codes = []
+                            retained_tgt_f.base_acl_roles = []
+                        retained_tgt_f.chunk_evidence_map = post_ev
+                        if post_cids and post_cids[0] in post_ev:
+                            retained_tgt_f.verbatim_quote = post_ev[post_cids[0]].get(
+                                "verbatim_quote"
+                            )
+                            retained_tgt_f.table_cell_ref = copy.deepcopy(
+                                post_ev[post_cids[0]].get("table_cell_ref")
+                            )
+
+                        # Restore `f` onto `src` with only pre-merge support
+                        restored_ev: dict[str, dict[str, Any]] = {}
+                        for cid in pre_cids:
+                            if cid in ev_cur:
+                                restored_ev[cid] = copy.deepcopy(ev_cur[cid])
+                        for ak in pre_acl_keys:
+                            if ak in ev_cur:
+                                restored_ev[ak] = copy.deepcopy(ev_cur[ak])
+                        if pre_sub_orgs:
+                            restored_ev["__submitter_orgs__"] = {
+                                "orgs": sorted(pre_sub_orgs)
+                            }
+                        f.source_chunk_ids = list(pre_snap.get("source_chunk_ids") or [])
+                        f.has_structured_support = pre_has_st
+                        f.source_channel = str(
+                            pre_snap.get("source_channel") or f.source_channel
+                        )
+                        f.base_visibility_tier = pre_snap.get("base_visibility_tier")
+                        f.base_owner_org_codes = list(
+                            pre_snap.get("base_owner_org_codes") or []
+                        )
+                        f.base_acl_roles = list(pre_snap.get("base_acl_roles") or [])
+                        f.authority_rank = int(
+                            pre_snap.get("authority_rank", f.authority_rank)
+                        )
+                        f.verbatim_quote = pre_snap.get("verbatim_quote")
+                        f.table_cell_ref = copy.deepcopy(pre_snap.get("table_cell_ref"))
+                        f.chunk_evidence_map = restored_ev
+
             if prefix == "SUBJ":
                 f.subj_entity_id = src.entity_id
             elif prefix == "OBJ":
@@ -2436,6 +2699,31 @@ async def execute_entity_merge_or_split_in_tx(
                 if s_cand > o_cand:
                     s_cand, o_cand = o_cand, s_cand
                 f.subj_entity_id, f.obj_entity_id = s_cand, o_cand
+
+            if retained_tgt_f is not None:
+                shares_excl_scope = (
+                    f.exclusivity_mode == ExclusivityMode.TARGET_EXCLUSIVE.value
+                    and f.obj_entity_id == retained_tgt_f.obj_entity_id
+                ) or (
+                    f.exclusivity_mode == ExclusivityMode.SYMMETRIC_EXCLUSIVE.value
+                    and bool(
+                        {f.subj_entity_id, f.obj_entity_id}
+                        & {retained_tgt_f.subj_entity_id, retained_tgt_f.obj_entity_id}
+                    )
+                )
+                if shares_excl_scope and intervals_overlap(
+                    f.valid_from, f.valid_to, retained_tgt_f.valid_from, retained_tgt_f.valid_to
+                ):
+                    if retained_tgt_f.authority_rank >= f.authority_rank:
+                        f.is_masked = True
+                        if f.invalidated_at is None:
+                            f.invalidated_at = tx_now
+                    else:
+                        retained_tgt_f.is_masked = True
+                        retained_tgt_f.invalidated_at = tx_now
+                await tx.upsert_fact(retained_tgt_f)
+                retained_tgt_post_items.append(retained_tgt_f)
+
             await tx.upsert_fact(f)
             reverted_ep_items.append((f, old_ep))
 
@@ -2479,6 +2767,7 @@ async def execute_entity_merge_or_split_in_tx(
         # Phase B (Visibility Recompute & CDC): All structural state is now persisted in `tx`.
         phase_b_fids = (
             {f.fact_id for f, _ in reverted_ep_items}
+            | {rf.fact_id for rf in retained_tgt_post_items}
             | {tok.split(":", 1)[1] for tok in tgt_cap_tokens}
             | {f.fact_id for f in unmasked_items}
         )
@@ -2511,6 +2800,20 @@ async def execute_entity_merge_or_split_in_tx(
             await tx.emit_cdc_event(env_f)
             handled_split_fids.add(cur_f.fact_id)
             reverted_cnt += 1
+
+        for rf_post in retained_tgt_post_items:
+            cur_rf = await tx.get_fact(rf_post.fact_id) or rf_post
+            await _recompute_and_cap_fact_visibility_in_tx(tx, cur_rf, locked)
+            env_rf = build_fact_cdc_envelope(
+                tx,
+                op_counter,
+                cur_rf,
+                locked[cur_rf.subj_entity_id].canonical_name,
+                locked[cur_rf.obj_entity_id].canonical_name,
+            )
+            await tx.upsert_fact(cur_rf)
+            await tx.emit_cdc_event(env_rf)
+            handled_split_fids.add(cur_rf.fact_id)
 
         for tok in tgt_cap_tokens:
             _, fid = tok.split(":", 1)
@@ -2607,7 +2910,7 @@ async def _is_policy_entity_allowed_for_doc(
     _visited: set[str] | None = None,
 ) -> bool:
     if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
-        return True
+        return False
     seen = set(_visited or ())
     if ent.entity_id in seen:
         return False
@@ -2672,14 +2975,25 @@ async def _is_policy_entity_allowed_for_doc(
         all_efacts = await extend_entity_facts_with_marker_fids_in_tx(
             tx, ent_probe, await tx.list_facts_for_entity(ent_probe.entity_id)
         )
+        primary_owners_m, _ = resolve_primary_owner_orgs_for_entity(
+            ent_probe, dmap, all_efacts
+        )
+        claimed_m = set(extract_marker_fact_ids(ent_probe.normalized_aliases))
+        eval_efacts_m = (
+            all_efacts
+            if for_doc_ownership
+            else filter_facts_for_entity_owners(
+                all_efacts, primary_owners_m, claimed_marker_fids=claimed_m
+            )
+        )
         eff_specs = expand_marker_specs_for_entity(
-            marker_specs, all_efacts, ent_probe.entity_id, owner_orgs=stub_owners
+            marker_specs, eval_efacts_m, ent_probe.entity_id, owner_orgs=primary_owners_m
         )
         for ms in eff_specs:
-            if not is_marker_spec_allowed_for_org(ms, all_efacts, eff_org):
+            if not is_marker_spec_allowed_for_org(ms, eval_efacts_m, eff_org):
                 return False
             if for_doc_ownership:
-                ms_tier, ms_orgs, _ = derive_marker_spec_visibility(ms, all_efacts)
+                ms_tier, ms_orgs, _ = derive_marker_spec_visibility(ms, eval_efacts_m)
                 ms_is_pub = ms_tier == VisibilityTier.PUBLIC_FULL.value and (
                     ms[1] is None or ms[1][0] == VisibilityTier.PUBLIC_FULL.value
                 )
@@ -2813,17 +3127,21 @@ async def _is_policy_entity_allowed_for_doc(
                     ]
                 )
             )
-        efacts = [f for f in all_efacts if not f.is_masked]
+        primary_owners_u, _ = resolve_primary_owner_orgs_for_entity(
+            ent_probe, dmap, all_efacts
+        )
+        own_efacts_u = filter_facts_for_entity_owners(all_efacts, primary_owners_u)
+        efacts = [f for f in own_efacts_u if not f.is_masked]
         pool = [f for f in efacts if f.valid_to is None] or efacts
         if not pool:
             if (
-                all_efacts
+                own_efacts_u
                 and bool(eff_org)
                 and all(
                     [
                         eff_org in f.owner_org_codes
                         or await does_org_own_fact_in_tx(tx, f, eff_org)
-                        for f in all_efacts
+                        for f in own_efacts_u
                     ]
                 )
             ):

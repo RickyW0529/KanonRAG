@@ -10,6 +10,7 @@ from kanonrag.core.codecs.crypto import compute_cert_no_hmac, encrypt_cert_no, m
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
     extract_entity_owner_orgs,
+    extract_marker_fact_ids,
     extract_policy_doc_ids,
     has_internal_alias_prefix,
     has_unindexed_policy_lineage,
@@ -28,10 +29,12 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     derive_marker_spec_visibility,
     does_org_own_fact_ro,
     expand_marker_specs_for_entity,
+    filter_facts_for_entity_owners,
     intersect_document_visibility,
     is_marker_spec_allowed_for_org,
     is_provisional_entity_allowed_for_org_ro,
     load_policy_entity_facts_with_markers_ro,
+    resolve_primary_owner_orgs_for_entity,
 )
 from kanonrag.ingestion.mod_1b_doc_pipeline.chunker import safe_parse_valid_from
 from kanonrag.storage.ports.interfaces import RelationalStorePort
@@ -58,7 +61,7 @@ async def _is_policy_entity_allowed(
     _visited: set[str] | None = None,
 ) -> bool:
     if ent.entity_type not in (EntityType.POLICY_DOC.value, EntityType.CLAUSE.value):
-        return True
+        return False
     seen = set(_visited or ())
     if ent.entity_id in seen:
         return False
@@ -163,14 +166,23 @@ async def _is_policy_entity_allowed(
             )
         )
         cached_facts = all_facts
+        primary_owners_m, _ = resolve_primary_owner_orgs_for_entity(ent, dmap, all_facts)
+        claimed_m = set(extract_marker_fact_ids(ent.normalized_aliases))
+        eval_facts_m = (
+            all_facts
+            if for_doc_ownership
+            else filter_facts_for_entity_owners(
+                all_facts, primary_owners_m, claimed_marker_fids=claimed_m
+            )
+        )
         eff_specs = expand_marker_specs_for_entity(
-            marker_specs, all_facts, ent.entity_id, owner_orgs=stub_owners
+            marker_specs, eval_facts_m, ent.entity_id, owner_orgs=primary_owners_m
         )
         for ms in eff_specs:
-            if not is_marker_spec_allowed_for_org(ms, all_facts, eff_org):
+            if not is_marker_spec_allowed_for_org(ms, eval_facts_m, eff_org):
                 return False
             if for_doc_ownership:
-                ms_tier, ms_orgs, _ = derive_marker_spec_visibility(ms, all_facts)
+                ms_tier, ms_orgs, _ = derive_marker_spec_visibility(ms, eval_facts_m)
                 ms_is_pub = ms_tier == VisibilityTier.PUBLIC_FULL.value and (
                     ms[1] is None or ms[1][0] == VisibilityTier.PUBLIC_FULL.value
                 )
@@ -329,14 +341,16 @@ async def _is_policy_entity_allowed(
                     for f in all_facts
                 ]
             )
-        unmasked = [f for f in all_facts if not f.is_masked]
+        primary_owners_u, _ = resolve_primary_owner_orgs_for_entity(ent, dmap, all_facts)
+        own_facts_u = filter_facts_for_entity_owners(all_facts, primary_owners_u)
+        unmasked = [f for f in own_facts_u if not f.is_masked]
         pool = [f for f in unmasked if f.valid_to is None] or unmasked
         if not pool:
-            if all_facts and all(
+            if own_facts_u and all(
                 [
                     eff_org in f.owner_org_codes
                     or await does_org_own_fact_ro(relational, f, eff_org, use_primary=True)
-                    for f in all_facts
+                    for f in own_facts_u
                 ]
             ):
                 return True
@@ -401,17 +415,67 @@ async def disambiguate_document_candidates(
                     )
                 )
                 if disallowed_de:
-                    iso_key = f"ext_{doc.org_code}_{doc.doc_id}_{uuid7_hex()[:8]}"
-                    if de.entity_type == EntityType.CLAUSE.value:
-                        iso_eid = make_entity_id(
-                            EntityType.CLAUSE.value,
-                            doc_id=iso_key,
-                            section_path=de.canonical_name,
+                    cls_spath = (
+                        next(
+                            (
+                                a.split(":", 2)[2]
+                                for a in de.normalized_aliases
+                                if a.startswith(f"CLAUSE:{doc.doc_id}:")
+                                and len(a.split(":", 2)) == 3
+                            ),
+                            (
+                                de.canonical_name[len(doc.doc_title) :].strip()
+                                if (
+                                    doc.doc_title
+                                    and de.canonical_name.startswith(doc.doc_title)
+                                )
+                                else de.canonical_name
+                            ),
                         )
+                        or de.canonical_name
+                    )
+                    find_pol_ro = getattr(
+                        relational, "find_policy_entities_by_doc_id_ro", None
+                    )
+                    reused_iso: EntityRecord | None = None
+                    if callable(find_pol_ro):
+                        for cand_ep in await find_pol_ro(doc.doc_id, use_primary=True):
+                            if (
+                                cand_ep.entity_id == de.entity_id
+                                or cand_ep.entity_type != de.entity_type
+                            ):
+                                continue
+                            if de.entity_type == EntityType.CLAUSE.value and not (
+                                f"CLAUSE:{doc.doc_id}:{cls_spath}"
+                                in cand_ep.normalized_aliases
+                                or any(
+                                    a.startswith("CHUNK_ID:")
+                                    and a in cand_ep.normalized_aliases
+                                    for a in de.normalized_aliases
+                                )
+                                or cand_ep.canonical_name == de.canonical_name
+                            ):
+                                continue
+                            canon_ep, _ = await relational.resolve_entity_chain(
+                                cand_ep.entity_id, use_primary=True
+                            )
+                            if (
+                                canon_ep is not None
+                                and canon_ep.entity_type == de.entity_type
+                                and await _is_policy_entity_allowed(
+                                    relational, cand_ep, doc, for_doc_ownership=True
+                                )
+                                and await _is_policy_entity_allowed(
+                                    relational, canon_ep, doc, for_doc_ownership=True
+                                )
+                            ):
+                                reused_iso = canon_ep
+                                break
+                    if de.entity_type == EntityType.CLAUSE.value:
                         iso_al = normalize_policy_doc_id_aliases(
                             [
-                                f"DOC_ID:{iso_key}",
-                                f"CLAUSE:{iso_key}:{de.canonical_name}",
+                                f"DOC_ID:{doc.doc_id}",
+                                f"CLAUSE:{doc.doc_id}:{cls_spath}",
                                 make_entity_owner_org_marker(doc.org_code),
                                 *(
                                     a
@@ -421,11 +485,8 @@ async def disambiguate_document_candidates(
                             ]
                         )
                     else:
-                        iso_eid = make_entity_id(
-                            EntityType.POLICY_DOC.value, doc_id=iso_key
-                        )
                         iso_al = [
-                            f"DOC_ID:{iso_key}",
+                            f"DOC_ID:{doc.doc_id}",
                             make_entity_owner_org_marker(doc.org_code),
                             *(
                                 [doc.doc_no]
@@ -433,23 +494,63 @@ async def disambiguate_document_candidates(
                                 else []
                             ),
                         ]
-                    iso_de = EntityRecord(
-                        entity_id=iso_eid,
-                        entity_type=de.entity_type,
-                        canonical_name=de.canonical_name,
-                        normalized_aliases=iso_al,
-                        cert_no_hmac=None,
-                        cert_no_cipher=None,
-                        cert_no_masked=None,
-                        risk_status="正常",
-                        entity_status=EntityStatus.PROVISIONAL.value,
-                        merged_into_id=None,
-                        ver_tli=1,
-                        ver_lsn="0/1",
-                        ver_seq=1,
-                        created_at=now,
-                        updated_at=now,
-                    )
+                    if reused_iso is not None:
+                        iso_eid = reused_iso.entity_id
+                        merged_iso_al = list(reused_iso.normalized_aliases)
+                        for al_item in iso_al:
+                            if al_item not in merged_iso_al:
+                                merged_iso_al.append(al_item)
+                        iso_de = EntityRecord(
+                            entity_id=iso_eid,
+                            entity_type=de.entity_type,
+                            canonical_name=de.canonical_name,
+                            normalized_aliases=normalize_policy_doc_id_aliases(merged_iso_al),
+                            cert_no_hmac=None,
+                            cert_no_cipher=None,
+                            cert_no_masked=None,
+                            risk_status=reused_iso.risk_status,
+                            entity_status=reused_iso.entity_status,
+                            merged_into_id=None,
+                            ver_tli=reused_iso.ver_tli,
+                            ver_lsn=reused_iso.ver_lsn,
+                            ver_seq=reused_iso.ver_seq,
+                            created_at=reused_iso.created_at,
+                            updated_at=now,
+                        )
+                    else:
+                        while True:
+                            iso_key = f"ext_{doc.org_code}_{doc.doc_id}_{uuid7_hex()[:8]}"
+                            if de.entity_type == EntityType.CLAUSE.value:
+                                iso_eid = make_entity_id(
+                                    EntityType.CLAUSE.value,
+                                    doc_id=iso_key,
+                                    section_path=cls_spath,
+                                )
+                            else:
+                                iso_eid = make_entity_id(
+                                    EntityType.POLICY_DOC.value, doc_id=iso_key
+                                )
+                            if iso_eid not in entities_by_id and not await relational.get_entities_by_ids(
+                                [iso_eid], use_primary=True
+                            ):
+                                break
+                        iso_de = EntityRecord(
+                            entity_id=iso_eid,
+                            entity_type=de.entity_type,
+                            canonical_name=de.canonical_name,
+                            normalized_aliases=iso_al,
+                            cert_no_hmac=None,
+                            cert_no_cipher=None,
+                            cert_no_masked=None,
+                            risk_status="正常",
+                            entity_status=EntityStatus.VERIFIED.value,
+                            merged_into_id=None,
+                            ver_tli=1,
+                            ver_lsn="0/1",
+                            ver_seq=1,
+                            created_at=now,
+                            updated_at=now,
+                        )
                     doc_ent_remap[de.entity_id] = iso_eid
                     entities_by_id[iso_eid] = iso_de
                     effective_doc_entities.append(iso_de)
@@ -877,10 +978,14 @@ async def disambiguate_document_candidates(
                 tgt_aliases = [f"DOC_ID:{tgt_doc.doc_id}"]
                 if tgt_doc.doc_no and not has_internal_alias_prefix(tgt_doc.doc_no):
                     tgt_aliases.append(tgt_doc.doc_no)
+                matched_tc_spath: str | None = None
+                matched_tc_cid: str | None = None
                 if clause_tag:
                     for tc in tgt_chunks:
                         if tc.chunk_type == "CLAUSE_BODY" and tc.section_path.endswith(clause_tag):
                             hit_cids.append(tc.chunk_id)
+                            matched_tc_spath = tc.section_path
+                            matched_tc_cid = tc.chunk_id
                             tgt_eid = make_entity_id(
                                 EntityType.CLAUSE.value,
                                 doc_id=tgt_doc.doc_id,
@@ -890,6 +995,7 @@ async def disambiguate_document_candidates(
                             tgt_cname = f"{tgt_doc.doc_title} {tc.section_path}"
                             tgt_aliases = [
                                 f"DOC_ID:{tgt_doc.doc_id}",
+                                f"CLAUSE:{tgt_doc.doc_id}:{tc.section_path}",
                                 f"CHUNK_ID:{tc.chunk_id}",
                             ]
                             break
@@ -904,36 +1010,175 @@ async def disambiguate_document_candidates(
                 raw_te = await relational.get_entities_by_ids([tgt_eid], use_primary=True)
                 raw_te_ent = raw_te.get(tgt_eid)
                 canon_te, _ = await relational.resolve_entity_chain(tgt_eid, use_primary=True)
-                te_disallowed = (
-                    raw_te_ent is not None
-                    and not await _is_policy_entity_allowed(relational, raw_te_ent, doc)
-                ) or (
-                    canon_te is not None
-                    and not await _is_policy_entity_allowed(relational, canon_te, doc)
+                det_is_tgt_doc_ent = raw_te_ent is None or (
+                    raw_te_ent.entity_type == tgt_etype
+                    and await _is_policy_entity_allowed(
+                        relational, raw_te_ent, tgt_doc, for_doc_ownership=True
+                    )
                 )
-                if te_disallowed:
-                    ref_key = f"{doc.org_code}_{ext_doc_no or ext_title}_{uuid7_hex()[:8]}"
-                    prov_doc_token = f"prov_{ref_key}"
-                    if tgt_etype == EntityType.CLAUSE.value:
-                        spath_iso = str(clause_tag or ext_title)
-                        tgt_eid = make_entity_id(
-                            EntityType.CLAUSE.value,
-                            doc_id=prov_doc_token,
-                            section_path=spath_iso,
-                        )
-                        aliases = [
-                            f"DOC_ID:{prov_doc_token}",
-                            f"CLAUSE:{prov_doc_token}:{spath_iso}",
-                            make_entity_owner_org_marker(doc.org_code),
-                        ]
-                        iso_cname = f"{ext_title} {spath_iso}".strip()
+                resolved_backed_ent: EntityRecord | None = None
+                te_disallowed = False
+                if not det_is_tgt_doc_ent:
+                    find_pol_ro_ref = getattr(
+                        relational, "find_policy_entities_by_doc_id_ro", None
+                    )
+                    found_tgt_doc_pols: list[tuple[EntityRecord, EntityRecord]] = []
+                    if callable(find_pol_ro_ref):
+                        for cand_pe in await find_pol_ro_ref(
+                            tgt_doc.doc_id, use_primary=True
+                        ):
+                            if cand_pe.entity_type != tgt_etype:
+                                continue
+                            if (
+                                tgt_etype == EntityType.CLAUSE.value
+                                and matched_tc_spath is not None
+                                and not (
+                                    f"CLAUSE:{tgt_doc.doc_id}:{matched_tc_spath}"
+                                    in cand_pe.normalized_aliases
+                                    or (
+                                        matched_tc_cid is not None
+                                        and f"CHUNK_ID:{matched_tc_cid}"
+                                        in cand_pe.normalized_aliases
+                                    )
+                                    or cand_pe.canonical_name == tgt_cname
+                                )
+                            ):
+                                continue
+                            if not await _is_policy_entity_allowed(
+                                relational, cand_pe, tgt_doc, for_doc_ownership=True
+                            ):
+                                continue
+                            canon_pe, _ = await relational.resolve_entity_chain(
+                                cand_pe.entity_id, use_primary=True
+                            )
+                            if canon_pe is not None and canon_pe.entity_type == tgt_etype:
+                                found_tgt_doc_pols.append((cand_pe, canon_pe))
+                    if found_tgt_doc_pols:
+                        for raw_pe, canon_pe in found_tgt_doc_pols:
+                            if await _is_policy_entity_allowed(
+                                relational, raw_pe, doc
+                            ) and await _is_policy_entity_allowed(
+                                relational, canon_pe, doc
+                            ):
+                                resolved_backed_ent = canon_pe
+                                break
+                        if resolved_backed_ent is None:
+                            te_disallowed = True
                     else:
-                        tgt_eid = make_entity_id(EntityType.POLICY_DOC.value, doc_id=prov_doc_token)
-                        aliases = [
-                            f"DOC_ID:{prov_doc_token}",
-                            make_entity_owner_org_marker(doc.org_code),
-                        ]
-                        iso_cname = ext_title
+                        in_batch_backed = next(
+                            (
+                                eb
+                                for eb in entities_by_id.values()
+                                if eb.entity_type == tgt_etype
+                                and f"DOC_ID:{tgt_doc.doc_id}" in eb.normalized_aliases
+                                and (
+                                    tgt_etype != EntityType.CLAUSE.value
+                                    or matched_tc_spath is None
+                                    or f"CLAUSE:{tgt_doc.doc_id}:{matched_tc_spath}"
+                                    in eb.normalized_aliases
+                                    or eb.canonical_name == tgt_cname
+                                )
+                            ),
+                            None,
+                        )
+                        if in_batch_backed is not None:
+                            resolved_backed_ent = in_batch_backed
+                        else:
+                            while True:
+                                iso_t_key = (
+                                    f"ext_{tgt_doc.org_code}_{tgt_doc.doc_id}_{uuid7_hex()[:8]}"
+                                )
+                                iso_t_eid = (
+                                    make_entity_id(
+                                        EntityType.CLAUSE.value,
+                                        doc_id=iso_t_key,
+                                        section_path=matched_tc_spath or tgt_cname,
+                                    )
+                                    if tgt_etype == EntityType.CLAUSE.value
+                                    else make_entity_id(
+                                        EntityType.POLICY_DOC.value, doc_id=iso_t_key
+                                    )
+                                )
+                                if (
+                                    iso_t_eid not in entities_by_id
+                                    and not await relational.get_entities_by_ids(
+                                        [iso_t_eid], use_primary=True
+                                    )
+                                ):
+                                    break
+                            iso_t_aliases = normalize_policy_doc_id_aliases(
+                                [
+                                    *tgt_aliases,
+                                    make_entity_owner_org_marker(tgt_doc.org_code),
+                                ]
+                            )
+                            resolved_backed_ent = EntityRecord(
+                                entity_id=iso_t_eid,
+                                entity_type=tgt_etype,
+                                canonical_name=tgt_cname,
+                                normalized_aliases=iso_t_aliases,
+                                cert_no_hmac=None,
+                                cert_no_cipher=None,
+                                cert_no_masked=None,
+                                risk_status="正常",
+                                entity_status=EntityStatus.VERIFIED.value,
+                                merged_into_id=None,
+                                ver_tli=1,
+                                ver_lsn="0/1",
+                                ver_seq=1,
+                                created_at=now,
+                                updated_at=now,
+                            )
+                else:
+                    te_disallowed = (
+                        raw_te_ent is not None
+                        and (
+                            raw_te_ent.entity_type != tgt_etype
+                            or not await _is_policy_entity_allowed(relational, raw_te_ent, doc)
+                        )
+                    ) or (
+                        canon_te is not None
+                        and (
+                            canon_te.entity_type != tgt_etype
+                            or not await _is_policy_entity_allowed(relational, canon_te, doc)
+                        )
+                    )
+                    if not te_disallowed and canon_te is not None:
+                        resolved_backed_ent = canon_te
+
+                if te_disallowed:
+                    while True:
+                        ref_key = f"{doc.org_code}_{ext_doc_no or ext_title}_{uuid7_hex()[:8]}"
+                        prov_doc_token = f"prov_{ref_key}"
+                        if tgt_etype == EntityType.CLAUSE.value:
+                            spath_iso = str(clause_tag or ext_title)
+                            tgt_eid = make_entity_id(
+                                EntityType.CLAUSE.value,
+                                doc_id=prov_doc_token,
+                                section_path=spath_iso,
+                            )
+                            aliases = [
+                                f"DOC_ID:{prov_doc_token}",
+                                f"CLAUSE:{prov_doc_token}:{spath_iso}",
+                                make_entity_owner_org_marker(doc.org_code),
+                            ]
+                            iso_cname = f"{ext_title} {spath_iso}".strip()
+                        else:
+                            tgt_eid = make_entity_id(
+                                EntityType.POLICY_DOC.value, doc_id=prov_doc_token
+                            )
+                            aliases = [
+                                f"DOC_ID:{prov_doc_token}",
+                                make_entity_owner_org_marker(doc.org_code),
+                            ]
+                            iso_cname = ext_title
+                        if (
+                            tgt_eid not in entities_by_id
+                            and not await relational.get_entities_by_ids(
+                                [tgt_eid], use_primary=True
+                            )
+                        ):
+                            break
                     if ext_doc_no:
                         aliases.append(ext_doc_no)
                     entities_by_id.setdefault(
@@ -961,9 +1206,9 @@ async def disambiguate_document_candidates(
                     ref_tier = doc.visibility_tier
                     ref_orgs = [doc.org_code]
                     ref_roles = list(doc.acl_roles)
-                elif canon_te is not None:
-                    tgt_eid = canon_te.entity_id
-                    entities_by_id.setdefault(tgt_eid, canon_te)
+                elif resolved_backed_ent is not None:
+                    tgt_eid = resolved_backed_ent.entity_id
+                    entities_by_id.setdefault(tgt_eid, resolved_backed_ent)
                     target_doc_id_val = tgt_doc.doc_id
                 else:
                     entities_by_id.setdefault(

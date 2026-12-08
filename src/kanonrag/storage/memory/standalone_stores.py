@@ -997,6 +997,21 @@ class InMemoryRelationalStore:
                 out.append(copy.deepcopy(e))
         return out
 
+    async def find_policy_entities_by_doc_id_ro(
+        self, doc_id: str, *, use_primary: bool = False
+    ) -> list[EntityRecord]:
+        _ = use_primary
+        if not doc_id:
+            return []
+        pol_eid = make_entity_id("PolicyDoc", doc_id=doc_id)
+        return [
+            copy.deepcopy(e)
+            for e in self.entities.values()
+            if e.entity_type in ("PolicyDoc", "Clause")
+            and e.entity_status != "MERGED"
+            and (e.entity_id == pol_eid or doc_id in extract_policy_doc_ids(e.normalized_aliases))
+        ]
+
     async def list_chunks_by_doc_ro(
         self, doc_id: str, active_only: bool = True, *, use_primary: bool = False
     ) -> list[ChunkRecord]:

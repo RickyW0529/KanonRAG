@@ -55,6 +55,29 @@ def is_own_ext_or_prov_doc_id(doc_id: str, org_code: str | None) -> bool:
     return False
 
 
+def extract_ext_or_prov_doc_owner_org(doc_id: str) -> str | None:
+    """Extract the primary owner `org_code` from an `ext_<ORG>_...` or `prov_<ORG>_...` `doc_id`, or None."""
+    if not isinstance(doc_id, str):
+        return None
+    for pfx in ("ext_", "prov_"):
+        if doc_id.startswith(pfx):
+            body = doc_id[len(pfx) :]
+            parts = body.split("_")
+            if len(parts) < 2 or not _UPPER_ALNUM_RE.fullmatch(parts[0]):
+                return None
+            for k in range(1, len(parts)):
+                seg = parts[k - 1]
+                if k > 1 and not (
+                    _UPPER_ALNUM_RE.fullmatch(seg) or _PURE_DIGITS_RE.fullmatch(seg)
+                ):
+                    break
+                cand_org = "_".join(parts[:k])
+                if is_own_ext_or_prov_doc_id(doc_id, cand_org):
+                    return cand_org
+            return None
+    return None
+
+
 def parse_and_validate_s3_uri(
     uri: str,
     allowed_buckets: tuple[str, ...] = ("kb-raw-docs",),

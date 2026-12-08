@@ -1904,6 +1904,50 @@ class PostgresRelationalStore:
                 out.append(ent)
         return out
 
+    async def find_policy_entities_by_doc_id_ro(
+        self, doc_id: str, *, use_primary: bool = False
+    ) -> list[EntityRecord]:
+        if not doc_id:
+            return []
+        pol_eid = make_entity_id("PolicyDoc", doc_id=doc_id)
+        doc_alias = f"DOC_ID:{doc_id}"
+        esc = doc_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        async with self._read_pool(use_primary).acquire() as conn:
+            rows_gin = await conn.fetch(
+                """
+                SELECT * FROM kb_entities
+                WHERE entity_type IN ('PolicyDoc', 'Clause')
+                  AND entity_status <> 'MERGED'
+                  AND (entity_id = $1 OR normalized_aliases @> ARRAY[$2]::text[])
+                """,
+                pol_eid,
+                doc_alias,
+            )
+            rows_cls = await conn.fetch(
+                """
+                SELECT * FROM kb_entities
+                WHERE entity_type = 'Clause'
+                  AND entity_status <> 'MERGED'
+                  AND NOT (normalized_aliases @> ARRAY[$1]::text[])
+                  AND EXISTS (
+                      SELECT 1 FROM unnest(normalized_aliases) AS al
+                      WHERE al LIKE $2 ESCAPE '\\'
+                  )
+                """,
+                doc_alias,
+                f"CLAUSE:{esc}:%",
+            )
+        out: list[EntityRecord] = []
+        seen: set[str] = set()
+        for r in (*rows_gin, *rows_cls):
+            e = _row_to_entity(r)
+            if e.entity_id not in seen and (
+                e.entity_id == pol_eid or doc_id in extract_policy_doc_ids(e.normalized_aliases)
+            ):
+                seen.add(e.entity_id)
+                out.append(e)
+        return out
+
     async def list_chunks_by_doc_ro(
         self, doc_id: str, active_only: bool = True, *, use_primary: bool = False
     ) -> list[ChunkRecord]:

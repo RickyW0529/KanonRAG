@@ -25,6 +25,7 @@ from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     compute_policy_entity_visibility_and_mask,
     derive_entity_visibility,
     load_policy_entity_facts_with_markers_ro,
+    resolve_primary_owner_orgs_for_entity,
 )
 from kanonrag.storage.ports.interfaces import (
     GraphStorePort,
@@ -331,7 +332,10 @@ class BucketReconciler:
                 efacts = await self._relational.list_facts_for_entities_ro(
                     query_eids, use_primary=True
                 )
-                vt, vorgs, vroles = derive_entity_visibility(e, efacts, doc_visibility=None)
+                e_owners_rec, _ = resolve_primary_owner_orgs_for_entity(e, None, efacts)
+                vt, vorgs, vroles = derive_entity_visibility(
+                    e, efacts, doc_visibility=None, owner_orgs=e_owners_rec
+                )
             inner_payload = {
                 "entity_id": e.entity_id,
                 "entity_type": e.entity_type,

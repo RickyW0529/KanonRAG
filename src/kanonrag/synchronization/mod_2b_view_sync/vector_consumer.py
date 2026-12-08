@@ -8,7 +8,6 @@ from typing import Any
 from kanonrag.adapters.model_spi.client import ModelSPIClient
 from kanonrag.core.codecs.ids import (
     INTERNAL_ENTITY_ALIAS_PREFIXES,
-    extract_entity_owner_orgs,
     extract_policy_doc_ids,
     has_unindexed_policy_lineage,
     jcs_canonicalize,
@@ -29,7 +28,9 @@ from kanonrag.core.domain.models import (
 from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import (
     derive_marker_spec_visibility,
     expand_marker_specs_for_entity,
+    filter_facts_for_entity_owners,
     populate_missing_marker_facts_for_entities_ro,
+    resolve_primary_owner_orgs_for_entity,
 )
 from kanonrag.retrieval.mod_3d_rerank_guard.masking import sanitize_policy_entity_for_caller
 from kanonrag.storage.ports.interfaces import EventBusPort, RelationalStorePort
@@ -87,14 +88,26 @@ def desensitize_fact_for_semantic_index(
         if marker_specs:
             if facts_by_ent is not None and ent.entity_id in facts_by_ent:
                 efacts = facts_by_ent[ent.entity_id]
+                ent_owners_vc, _ = resolve_primary_owner_orgs_for_entity(
+                    ent, docs_map, efacts
+                )
+                claimed_vc = {
+                    fid
+                    for _, _, mfids in marker_specs
+                    if mfids is not None
+                    for fid in mfids
+                }
+                own_efacts_vc = filter_facts_for_entity_owners(
+                    efacts, ent_owners_vc, claimed_marker_fids=claimed_vc
+                )
                 eff_specs = expand_marker_specs_for_entity(
                     marker_specs,
-                    efacts,
+                    own_efacts_vc,
                     ent.entity_id,
-                    owner_orgs=extract_entity_owner_orgs(ent.normalized_aliases),
+                    owner_orgs=ent_owners_vc,
                 )
                 for ms in eff_specs:
-                    m_tier, _, _ = derive_marker_spec_visibility(ms, efacts)
+                    m_tier, _, _ = derive_marker_spec_visibility(ms, own_efacts_vc)
                     if m_tier != VisibilityTier.PUBLIC_FULL.value:
                         return default_mask
                 san_m = sanitize_policy_entity_for_caller(
