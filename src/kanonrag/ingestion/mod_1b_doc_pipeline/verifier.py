@@ -15,6 +15,59 @@ from kanonrag.storage.ports.interfaces import RelationalStorePort
 
 _WS_RE = re.compile(r"[\s\u3000]+")
 
+_BIZ_ENTITY_REL_TYPES = frozenset(
+    {"LEGAL_REP_OF", "KINSHIP_WITH", "HOLDS_SHARE", "GUARANTEES", "IMPLICIT_ASSOC"}
+)
+
+_GENERIC_ROLE_PLACEHOLDERS = frozenset(
+    {
+        "集团客户",
+        "集团客户成员企业",
+        "成员企业",
+        "授信申请人",
+        "申请人",
+        "借款人",
+        "担保人",
+        "被担保方",
+        "被担保人",
+        "保证人",
+        "经办行",
+        "主办行",
+        "授信行",
+        "隐性关联方",
+        "关联方",
+        "关联企业",
+        "下游关联企业",
+        "上游关联企业",
+        "下游供应链或物流关联方",
+        "高端装备制造核心企业",
+        "核心企业",
+        "员工持股平台",
+        "持股平台",
+        "本行",
+        "本公司",
+        "本集团",
+        "该公司",
+    }
+)
+
+_HARD_COMMERCIAL_NEGATION_RE = re.compile(
+    r"(?:董事会|股东会|投委会|风控会|审议)(?:[^，,；;。]{0,10})?否决"
+    r"|(?:正式|已遭|遭到|予以)否决"
+    r"|未获(?:通过|批准)"
+    r"|未签署(?:任何)?(?:正式)?(?:担保|保证|抵押|质押|股权|收购|借款)?(?:合同|协议)"
+    r"|不承担(?:任何)?(?:担保|保证|连带|偿还)?责任"
+    r"|无约束力(?:的)?(?:保密协议|意向书|框架协议|备忘录)"
+    r"|(?:纯属|仅系|市场)传闻"
+    r"|尚未(?:持有|签署|达成|形成|生效)"
+)
+_NEG_LEGAL_REP_RE = re.compile(r"不担任[^，,；;。]{0,18}法定代表人")
+_NEG_HOLDS_SHARE_RE = re.compile(r"(?:未持有|不持有|尚未持有)[^，,；;。]{0,18}(?:股份|股权)")
+_TERMINATED_GUARANTEE_RE = re.compile(
+    r"(?:担保|保证责任|抵押|质押|主债务)[^；;。]{0,32}(?:依法解除|保证责任解除|已解除|均已解除)"
+    r"|不存在(?:任何)?存续(?:的)?(?:担保|保证)(?:义务|责任)"
+)
+
 
 def norm_quote(text: str) -> str:
     """NFKC normalize, fold all whitespace to empty string, and unify brackets (SPEC-004 §3.5.1)."""
@@ -29,19 +82,66 @@ def filter_by_ontology_whitelist(
 ) -> list[dict[str, Any]]:
     passed: list[dict[str, Any]] = []
     for item in extractions:
-        rule = ontology_rules.get(str(item.get("rel_type", "")))
+        rel_t = str(item.get("rel_type", ""))
+        rule = ontology_rules.get(rel_t)
         if rule is None:
             continue
         if item.get("subj_type") not in rule.allowed_subj_types:
             continue
         if item.get("obj_type") not in rule.allowed_obj_types:
             continue
-        if has_internal_alias_prefix(str(item.get("subj_name") or "")) or has_internal_alias_prefix(
-            str(item.get("obj_name") or "")
-        ):
+        raw_s = str(item.get("subj_name") or "")
+        raw_o = str(item.get("obj_name") or "")
+        if has_internal_alias_prefix(raw_s) or has_internal_alias_prefix(raw_o):
             continue
+        if rel_t in _BIZ_ENTITY_REL_TYPES:
+            ns = norm_quote(raw_s)
+            no = norm_quote(raw_o)
+            if not ns or not no or ns == no:
+                continue
+            if ns in _GENERIC_ROLE_PLACEHOLDERS or no in _GENERIC_ROLE_PLACEHOLDERS:
+                continue
         passed.append(item)
     return passed
+
+
+def has_commercial_polarity_conflict(item: dict[str, Any], chunk: ChunkRecord) -> bool:
+    """Detect explicit commercial veto/non-execution/revocation in the grounding sentence for active claims."""
+    rel_t = str(item.get("rel_type") or "")
+    if rel_t not in _BIZ_ENTITY_REL_TYPES:
+        return False
+    if item.get("evidence_type") != "TEXT_QUOTE":
+        return False
+    # Historical records carrying an explicit end date (`valid_to`) are valid archived facts, not false active claims
+    if item.get("valid_to") is not None:
+        return False
+
+    nq = norm_quote(str(item.get("verbatim_quote") or ""))
+    obj_norm = norm_quote(str(item.get("obj_name") or ""))
+    if not nq:
+        return False
+
+    matched_clauses: list[str] = []
+    for sent in re.split(r"[。！？!?\n]+", chunk.raw_text):
+        ns = norm_quote(sent)
+        if not ns:
+            continue
+        if nq in ns or ns in nq:
+            subclauses = [norm_quote(sc) for sc in re.split(r"[；;]+", sent) if norm_quote(sc)]
+            if len(subclauses) > 1 and obj_norm:
+                rel_subs = [sc for sc in subclauses if obj_norm in sc or nq in sc]
+                matched_clauses.extend(rel_subs or [ns])
+            else:
+                matched_clauses.append(ns)
+
+    target_text = "；".join(matched_clauses) if matched_clauses else nq
+    if _HARD_COMMERCIAL_NEGATION_RE.search(target_text):
+        return True
+    if rel_t == "LEGAL_REP_OF" and _NEG_LEGAL_REP_RE.search(target_text):
+        return True
+    if rel_t == "HOLDS_SHARE" and _NEG_HOLDS_SHARE_RE.search(target_text):
+        return True
+    return bool(rel_t == "GUARANTEES" and _TERMINATED_GUARANTEE_RE.search(target_text))
 
 
 def verify_exact_evidence_in_chunk(item: dict[str, Any], chunk: ChunkRecord) -> bool:
@@ -168,6 +268,8 @@ async def verify_and_score_candidates(
 
     for pair_id, item, chk in exact_passed:
         score = score_map[pair_id]
+        if has_commercial_polarity_conflict(item, chk):
+            score = min(score, 0.10)
         if score >= settings.ingest_nli_pass_threshold:
             enriched = dict(item)
             enriched["chunk_id"] = chk.chunk_id

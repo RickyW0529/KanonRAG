@@ -32,6 +32,7 @@ from kanonrag.retrieval.mod_3a_query_planner.session_watermarks import (
     resolve_session_coreference,
 )
 from kanonrag.retrieval.mod_3d_rerank_guard.masking import sanitize_policy_entity_for_caller
+from kanonrag.storage.memory.standalone_stores import derive_company_stems
 from kanonrag.storage.ports.interfaces import RelationalStorePort, StateCachePort
 
 _CERT_IN_QUERY_RE = re.compile(
@@ -41,10 +42,20 @@ _DOC_NO_RE = re.compile(r"[\u4e00-\u9fffA-Za-z]{1,12}[〔\[（(]20\d{2}[〕\]）
 _HIST_DATE_RE = re.compile(
     r"(?:截至|在|于)?\s*(20\d{2})\s*[-年/]\s*(\d{1,2})\s*(?:[-月/]\s*(\d{1,2})\s*日?)?"
 )
-_COMPANY_MENTION_RE = re.compile(
-    r"[\u4e00-\u9fffA-Za-z0-9]{2,20}(?:集团有限公司|集团|股份有限公司|有限公司|有限责任公司|贸易|银行|科技|制造|实业)"
+_COMPANY_SUFFIX_PAT = (
+    r"(?:集团有限公司|集团|股份有限公司|有限责任公司|有限公司|合伙企业(?:[（(]有限合伙[)）])?"
+    r"|供应链|物流|装备|新材料|半导体|储能|贸易|银行|科技|制造|实业)"
 )
-_STOP_PREFIX_RE = re.compile(r"^(?:请问|查询|核查|分析|目前|当前|关于|以及|或者|与|和|对)+")
+_COMPANY_MENTION_RE = re.compile(
+    rf"[\u4e00-\u9fffA-Za-z0-9]{{2,32}}{_COMPANY_SUFFIX_PAT}"
+)
+_COMPANY_SUFFIX_END_RE = re.compile(rf"{_COMPANY_SUFFIX_PAT}$")
+_CLAUSE_CONNECTOR_SPLIT_RE = re.compile(
+    r"(?:是否存在|是否有|是否|通过|向违约企业|向违约方|向关联方|为关联方|关联的|控制的|旗下的|[，,。；;：:！？!?、\s])+"
+)
+_STOP_PREFIX_RE = re.compile(
+    r"^(?:请问|查询|核查|分析|排查|目前|当前|关于|针对|以及|或者|违约企业|违约方|关联方|与|和|及|跟|同|对|向|为|由|被|给)+"
+)
 
 _REL_KEYWORD_MAP: tuple[tuple[tuple[str, ...], str], ...] = (
     (("法定代表人", "法人代表", "法人"), RelationType.LEGAL_REP_OF.value),
@@ -80,19 +91,66 @@ def _extract_rel_hints(text: str) -> list[str]:
     return hints
 
 
-def _extract_company_mentions(text: str) -> list[dict[str, str | None]]:
+def _split_conjoined_companies(span: str) -> list[str]:
+    """Split 'A集团与B贸易' only when left segment already ends in a corporate suffix (protects '中和科技')."""
+    out: list[str] = []
+    cur_start = 0
+    for m in re.finditer(r"[与和及跟同]", span):
+        left = span[cur_start : m.start()].strip()
+        right = span[m.end() :].strip()
+        if len(left) >= 3 and len(right) >= 3 and _COMPANY_SUFFIX_END_RE.search(left):
+            out.append(left)
+            cur_start = m.end()
+    tail = span[cur_start:].strip()
+    if len(tail) >= 3:
+        out.append(tail)
+    return out
+
+
+def _extract_company_mentions(
+    text: str, known_company_set: frozenset[str] | set[str] | None = None
+) -> list[dict[str, str | None]]:
     found: list[dict[str, str | None]] = []
     seen: set[str] = set()
-    for raw in _COMPANY_MENTION_RE.findall(text):
-        cleaned = _STOP_PREFIX_RE.sub("", raw).strip()
-        # Split on conjunctions if captured inside a single span (e.g., "A集团与B贸易")
-        parts = [p.strip() for p in re.split(r"[与和及跟同]", cleaned) if len(p.strip()) >= 3]
-        for p in parts:
-            if any(bad in p for bad in ("制度", "办法", "细则", "规定", "报告")):
+
+    # 1. Exact O(L^2) maximal-span lookup against registered company names, aliases & stems
+    if known_company_set:
+        n = len(text)
+        max_w = min(44, n)
+        raw_spans: list[tuple[int, int, str]] = []
+        for i in range(n):
+            for w in range(min(max_w, n - i), 1, -1):
+                sub = text[i : i + w]
+                if sub in known_company_set:
+                    if not any(bad in sub for bad in ("制度", "办法", "细则", "规定", "报告")):
+                        raw_spans.append((i, i + w, sub))
+                    break
+        kept_spans: list[tuple[int, int, str]] = []
+        for s_i, e_i, sub in sorted(raw_spans, key=lambda x: (-(x[1] - x[0]), x[0])):
+            if any(ks <= s_i and e_i <= ke for ks, ke, _ in kept_spans):
                 continue
-            if p not in seen:
-                seen.add(p)
-                found.append({"name": p, "type_hint": EntityType.COMPANY.value})
+            kept_spans.append((s_i, e_i, sub))
+        for _, _, sub in sorted(kept_spans, key=lambda x: x[0]):
+            if sub not in seen:
+                seen.add(sub)
+                found.append({"name": sub, "type_hint": EntityType.COMPANY.value})
+
+    # 2. Structural clause-split + regex fallback for unseen/unregistered company mentions
+    for seg in _CLAUSE_CONNECTOR_SPLIT_RE.split(text):
+        if not seg:
+            continue
+        for raw in _COMPANY_MENTION_RE.findall(seg):
+            cleaned = _STOP_PREFIX_RE.sub("", raw).strip()
+            for p in _split_conjoined_companies(cleaned):
+                p_clean = _STOP_PREFIX_RE.sub("", p).strip()
+                if len(p_clean) < 3:
+                    continue
+                if any(bad in p_clean for bad in ("制度", "办法", "细则", "规定", "报告")):
+                    continue
+                if p_clean in seen or any(p_clean in ex or ex in p_clean for ex in seen):
+                    continue
+                seen.add(p_clean)
+                found.append({"name": p_clean, "type_hint": EntityType.COMPANY.value})
     return found
 
 
@@ -123,6 +181,21 @@ class Mod3AQueryPlanner:
         self._relational = relational
         self._cache = cache
 
+    async def _load_known_company_set(self) -> frozenset[str] | set[str]:
+        fast_fn = getattr(self._relational, "get_company_lookup_set", None)
+        if callable(fast_fn):
+            return fast_fn()
+        dict_fn = getattr(self._relational, "list_company_dictionary_terms", None)
+        if callable(dict_fn):
+            terms = await dict_fn(limit=5000)
+            out: set[str] = set()
+            for t in terms:
+                out.add(t)
+                for stem in derive_company_stems(t):
+                    out.add(stem)
+            return out
+        return frozenset()
+
     async def build_evidence_query_plan(
         self, ctx: ReadRequestContext, payload: dict[str, Any]
     ) -> QueryPlan:
@@ -133,7 +206,8 @@ class Mod3AQueryPlanner:
         )
 
         raw_query: str = payload["query"].strip()
-        initial_mentions = _extract_company_mentions(raw_query)
+        known_co_set = await self._load_known_company_set()
+        initial_mentions = _extract_company_mentions(raw_query, known_co_set)
         parsed_dates = _parse_query_dates(raw_query)
         explicit_as_of = (
             date.fromisoformat(payload["as_of_valid_date"])
@@ -151,7 +225,7 @@ class Mod3AQueryPlanner:
             settings=self._settings,
         )
 
-        mentions = _extract_company_mentions(rewritten) or initial_mentions
+        mentions = _extract_company_mentions(rewritten, known_co_set) or initial_mentions
         cert_hmacs = [
             compute_cert_no_hmac(m.group(1), self._settings.cert_hmac_key)
             for m in _CERT_IN_QUERY_RE.finditer(rewritten)
@@ -250,6 +324,7 @@ class Mod3AQueryPlanner:
             ctx, payload.get("min_watermark_lsn"), self._relational, self._cache
         )
         q_text = payload["query"].strip()
+        known_co_set = await self._load_known_company_set()
         inc_comm = bool(payload.get("include_topic_communities", True))
         is_inductive = inc_comm and any(cue in q_text for cue in _GLOBAL_SUMMARY_CUES)
         mode = (
@@ -263,7 +338,7 @@ class Mod3AQueryPlanner:
             query_mode=mode,
             rewritten_query=q_text,
             extracted_doc_nos=_DOC_NO_RE.findall(q_text),
-            extracted_entity_mentions=_extract_company_mentions(q_text),
+            extracted_entity_mentions=_extract_company_mentions(q_text, known_co_set),
             doc_categories=payload.get("doc_categories"),
             filter_org_codes=payload.get("filter_org_codes"),
             doc_ids=payload.get("doc_ids"),

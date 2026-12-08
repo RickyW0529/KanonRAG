@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import heapq
 import json
+import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -83,26 +85,190 @@ def _trgm_similarity(a: str, b: str) -> float:
     return len(ta & tb) / union if union else 0.0
 
 
+_CORP_STRICT_SUFFIX_RE = re.compile(
+    r"(?:控股集团有限公司|集团有限公司|控股有限公司|股份有限公司|有限责任公司|有限公司|合伙企业[（(]有限合伙[)）])$"
+)
+_CORP_SINGLE_QUALIFIER_RE = re.compile(
+    r"(?:管理|科技|技术|网络|信息|精密|智能|产业|股权|创业|资产|资本|金融|供应链|物流|装备|制造|新材料|新能源|半导体|电子|机械|实业|商贸|贸易|投资|控股|集团)$"
+)
+
+
+def derive_company_stems(name: str) -> list[str]:
+    """Derive unambiguous corporate-suffix-stripped stems (>= 4 chars) layer-by-layer."""
+    n = name.strip()
+    if len(n) < 5:
+        return []
+    stems: list[str] = []
+    cur = _CORP_STRICT_SUFFIX_RE.sub("", n).strip()
+    if len(cur) >= 4 and cur != n:
+        stems.append(cur)
+    for _ in range(2):
+        nxt = _CORP_SINGLE_QUALIFIER_RE.sub("", cur).strip()
+        if len(nxt) < 4 or nxt == cur:
+            break
+        if nxt not in stems and nxt != n:
+            stems.append(nxt)
+        cur = nxt
+    return stems
+
+
+class _TrackedDict(dict):  # type: ignore[type-arg]
+    """dict subclass tracking structural mutations so derived indexes auto-invalidate."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.ver: int = 1
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _TrackedDict:
+        dup = _TrackedDict()
+        memo[id(self)] = dup
+        for k, v in self.items():
+            super(_TrackedDict, dup).__setitem__(copy.deepcopy(k, memo), copy.deepcopy(v, memo))
+        dup.ver = self.ver
+        return dup
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(key, value)
+        self.ver += 1
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        self.ver += 1
+
+    def pop(self, *args: Any) -> Any:
+        before = len(self)
+        res = super().pop(*args)
+        if len(self) != before:
+            self.ver += 1
+        return res
+
+    def popitem(self) -> tuple[Any, Any]:
+        res = super().popitem()
+        self.ver += 1
+        return res
+
+    def clear(self) -> None:
+        if len(self) > 0:
+            super().clear()
+            self.ver += 1
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        super().update(*args, **kwargs)
+        self.ver += 1
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        if key not in self:
+            self.ver += 1
+        return super().setdefault(key, default)
+
+
 class _StandaloneTx:
-    """ACID transactional workspace with constraint checking on commit."""
+    """ACID transactional workspace with COW tables, secondary indexes, and constraint checking on commit."""
 
     def __init__(self, store: InMemoryRelationalStore, tx_lsn_int: int) -> None:
         self._store = store
         self._tli = 1
         self._lsn_str = int_to_pg_lsn(tx_lsn_int)
-        self.entities: dict[str, EntityRecord] = copy.deepcopy(store.entities)
-        self.facts: dict[str, FactRecord] = copy.deepcopy(store.facts)
-        self.lineages: dict[int, MergeLineageRecord] = copy.deepcopy(store.lineages)
-        self.documents: dict[str, DocumentRecord] = copy.deepcopy(store.documents)
-        self.chunks: dict[str, ChunkRecord] = copy.deepcopy(store.chunks)
-        self.reviews: dict[int, ReviewQueueRecord] = copy.deepcopy(store.reviews)
-        self.idempotency: dict[tuple[date, str], IdempotencyRecord] = copy.deepcopy(store.idempotency)
-        self.step_journals: dict[tuple[str, str, str], StepJournalRecord] = copy.deepcopy(
+        self.entities: dict[str, EntityRecord] = _TrackedDict(store.entities)
+        self.facts: dict[str, FactRecord] = _TrackedDict(store.facts)
+        self.lineages: dict[int, MergeLineageRecord] = _TrackedDict(store.lineages)
+        self.documents: dict[str, DocumentRecord] = _TrackedDict(store.documents)
+        self.chunks: dict[str, ChunkRecord] = _TrackedDict(store.chunks)
+        self.reviews: dict[int, ReviewQueueRecord] = _TrackedDict(store.reviews)
+        self.idempotency: dict[tuple[date, str], IdempotencyRecord] = _TrackedDict(store.idempotency)
+        self.step_journals: dict[tuple[str, str, str], StepJournalRecord] = _TrackedDict(
             store.step_journals
         )
         self.staged_cdc: list[CdcEventEnvelope] = []
         self.tx_ops_log: list[str] = []
         self._max_seq = 0
+        self._ent_idx_ver = -1
+        self._by_cert: dict[tuple[str, str], set[str]] = {}
+        self._by_name: dict[tuple[str, str], set[str]] = {}
+        self._fact_idx_ver = -1
+        self._fact_by_ent: dict[str, set[str]] = {}
+        self._fact_by_chunk: dict[str, set[str]] = {}
+        self._fact_by_non_excl: dict[tuple[str, str, str, str, str, date], set[str]] = {}
+
+    def _index_entity_row(self, e: EntityRecord) -> None:
+        if e.cert_no_hmac:
+            self._by_cert.setdefault((e.entity_type, e.cert_no_hmac), set()).add(e.entity_id)
+        if e.entity_status != "MERGED" and not has_internal_alias_prefix(e.canonical_name):
+            self._by_name.setdefault((e.entity_type, e.canonical_name), set()).add(e.entity_id)
+            for al in e.normalized_aliases:
+                if not has_internal_alias_prefix(al):
+                    self._by_name.setdefault((e.entity_type, al), set()).add(e.entity_id)
+
+    def _unindex_entity_row(self, e: EntityRecord) -> None:
+        if e.cert_no_hmac:
+            s = self._by_cert.get((e.entity_type, e.cert_no_hmac))
+            if s:
+                s.discard(e.entity_id)
+        s_cn = self._by_name.get((e.entity_type, e.canonical_name))
+        if s_cn:
+            s_cn.discard(e.entity_id)
+        for al in e.normalized_aliases:
+            s_al = self._by_name.get((e.entity_type, al))
+            if s_al:
+                s_al.discard(e.entity_id)
+
+    def _ensure_tx_ent_idx(self) -> None:
+        cur_ver = getattr(self.entities, "ver", -1)
+        if self._ent_idx_ver == cur_ver and cur_ver != -1:
+            return
+        self._by_cert.clear()
+        self._by_name.clear()
+        for e in self.entities.values():
+            self._index_entity_row(e)
+        self._ent_idx_ver = cur_ver
+
+    def _index_fact_row(self, f: FactRecord) -> None:
+        self._fact_by_ent.setdefault(f.subj_entity_id, set()).add(f.fact_id)
+        self._fact_by_ent.setdefault(f.obj_entity_id, set()).add(f.fact_id)
+        for cid in f.source_chunk_ids:
+            self._fact_by_chunk.setdefault(cid, set()).add(f.fact_id)
+        if not f.is_masked:
+            sig = (
+                f.subj_entity_id,
+                f.obj_entity_id,
+                f.rel_type,
+                f.rel_sub_type,
+                f.external_biz_key,
+                f.valid_from,
+            )
+            self._fact_by_non_excl.setdefault(sig, set()).add(f.fact_id)
+
+    def _unindex_fact_row(self, f: FactRecord) -> None:
+        for eid in (f.subj_entity_id, f.obj_entity_id):
+            s = self._fact_by_ent.get(eid)
+            if s:
+                s.discard(f.fact_id)
+        for cid in f.source_chunk_ids:
+            sc = self._fact_by_chunk.get(cid)
+            if sc:
+                sc.discard(f.fact_id)
+        sig = (
+            f.subj_entity_id,
+            f.obj_entity_id,
+            f.rel_type,
+            f.rel_sub_type,
+            f.external_biz_key,
+            f.valid_from,
+        )
+        sn = self._fact_by_non_excl.get(sig)
+        if sn:
+            sn.discard(f.fact_id)
+
+    def _ensure_tx_fact_idx(self) -> None:
+        cur_ver = getattr(self.facts, "ver", -1)
+        if self._fact_idx_ver == cur_ver and cur_ver != -1:
+            return
+        self._fact_by_ent.clear()
+        self._fact_by_chunk.clear()
+        self._fact_by_non_excl.clear()
+        for f in self.facts.values():
+            self._index_fact_row(f)
+        self._fact_idx_ver = cur_ver
 
     def allocate_lsn(self, tx_op_seq: int) -> tuple[int, str, int, str]:
         if tx_op_seq > self._max_seq and tx_op_seq < 0xFFFFF:
@@ -114,32 +280,37 @@ class _StandaloneTx:
         return encode_lsn_hex(self._tli, self._lsn_str, max(self._max_seq, 1))
 
     def validate_physical_constraints(self) -> None:
-        # 1. Entity merge pointer constraint & active cert_no_hmac uniqueness
-        active_certs: set[tuple[str, str]] = set()
-        for ent in self.entities.values():
-            if ent.entity_status == "MERGED":
-                if not ent.merged_into_id or ent.merged_into_id == ent.entity_id:
-                    raise KanonError(
-                        code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
-                        message=f"chk_ent_merge_ptr violated for {ent.entity_id}",
-                    )
-            else:
-                if ent.merged_into_id is not None:
-                    raise KanonError(
-                        code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
-                        message=f"Non-MERGED entity {ent.entity_id} cannot carry merged_into_id",
-                    )
-                if ent.cert_no_hmac:
-                    key = (ent.entity_type, ent.cert_no_hmac)
-                    if key in active_certs:
+        # 1. Entity merge pointer constraint & active cert_no_hmac uniqueness (skip when untouched)
+        if getattr(self.entities, "ver", 2) > 1:
+            active_certs: set[tuple[str, str]] = set()
+            for ent in self.entities.values():
+                if ent.entity_status == "MERGED":
+                    if not ent.merged_into_id or ent.merged_into_id == ent.entity_id:
                         raise KanonError(
                             code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
-                            message=f"Duplicate active cert_no_hmac for {ent.entity_type}",
+                            message=f"chk_ent_merge_ptr violated for {ent.entity_id}",
                         )
-                    active_certs.add(key)
+                else:
+                    if ent.merged_into_id is not None:
+                        raise KanonError(
+                            code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                            message=f"Non-MERGED entity {ent.entity_id} cannot carry merged_into_id",
+                        )
+                    if ent.cert_no_hmac:
+                        key = (ent.entity_type, ent.cert_no_hmac)
+                        if key in active_certs:
+                            raise KanonError(
+                                code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                                message=f"Duplicate active cert_no_hmac for {ent.entity_type}",
+                            )
+                        active_certs.add(key)
 
-        # 2. Canonical fact constraints (date range, symmetric ordering, TARGET & SYMMETRIC exclusivity)
-        unmasked_facts = [f for f in self.facts.values() if not f.is_masked]
+        # 2. Canonical fact constraints (skip when facts untouched in this transaction)
+        if getattr(self.facts, "ver", 2) <= 1:
+            return
+
+        target_groups: dict[tuple[str, str], list[FactRecord]] = {}
+        sym_ep_groups: dict[tuple[str, str, str], list[FactRecord]] = {}
         for f in self.facts.values():
             if f.valid_to is not None and f.valid_to <= f.valid_from:
                 raise KanonError(
@@ -151,43 +322,38 @@ class _StandaloneTx:
                     code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
                     message=f"SYMMETRIC_EXCLUSIVE requires subj_entity_id < obj_entity_id ({f.fact_id})",
                 )
-
-        # Check TARGET_EXCLUSIVE overlaps
-        target_groups: dict[tuple[str, str], list[FactRecord]] = {}
-        sym_groups: dict[tuple[str, str], list[FactRecord]] = {}
-        for f in unmasked_facts:
-            if f.exclusivity_mode == "TARGET_EXCLUSIVE":
-                target_groups.setdefault((f.obj_entity_id, f.rel_type), []).append(f)
-            elif f.exclusivity_mode == "SYMMETRIC_EXCLUSIVE":
-                sym_groups.setdefault((f.rel_type, f.rel_sub_type), []).append(f)
+            if not f.is_masked:
+                if f.exclusivity_mode == "TARGET_EXCLUSIVE":
+                    target_groups.setdefault((f.obj_entity_id, f.rel_type), []).append(f)
+                elif f.exclusivity_mode == "SYMMETRIC_EXCLUSIVE":
+                    sym_ep_groups.setdefault((f.rel_type, f.rel_sub_type, f.subj_entity_id), []).append(f)
+                    if f.obj_entity_id != f.subj_entity_id:
+                        sym_ep_groups.setdefault((f.rel_type, f.rel_sub_type, f.obj_entity_id), []).append(f)
 
         for grp in target_groups.values():
-            grp.sort(key=lambda x: x.valid_from)
-            for i in range(len(grp) - 1):
-                if _dates_overlap(
-                    grp[i].valid_from, grp[i].valid_to, grp[i + 1].valid_from, grp[i + 1].valid_to
-                ):
-                    raise KanonError(
-                        code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
-                        message="TARGET_EXCLUSIVE temporal overlap violation",
-                        details={"conflicting_fact_ids": [grp[i].fact_id, grp[i + 1].fact_id]},
-                    )
+            if len(grp) > 1:
+                grp.sort(key=lambda x: x.valid_from)
+                for i in range(len(grp) - 1):
+                    if _dates_overlap(
+                        grp[i].valid_from, grp[i].valid_to, grp[i + 1].valid_from, grp[i + 1].valid_to
+                    ):
+                        raise KanonError(
+                            code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
+                            message="TARGET_EXCLUSIVE temporal overlap violation",
+                            details={"conflicting_fact_ids": [grp[i].fact_id, grp[i + 1].fact_id]},
+                        )
 
-        for grp in sym_groups.values():
-            for i in range(len(grp)):
-                for j in range(i + 1, len(grp)):
-                    fi, fj = grp[i], grp[j]
-                    shared = {fi.subj_entity_id, fi.obj_entity_id} & {
-                        fj.subj_entity_id,
-                        fj.obj_entity_id,
-                    }
-                    if shared and _dates_overlap(
-                        fi.valid_from, fi.valid_to, fj.valid_from, fj.valid_to
+        for grp in sym_ep_groups.values():
+            if len(grp) > 1:
+                grp.sort(key=lambda x: x.valid_from)
+                for i in range(len(grp) - 1):
+                    if _dates_overlap(
+                        grp[i].valid_from, grp[i].valid_to, grp[i + 1].valid_from, grp[i + 1].valid_to
                     ):
                         raise KanonError(
                             code=ErrorCode.DOMAIN_CONSTRAINT_VIOLATION,
                             message="SYMMETRIC_EXCLUSIVE temporal overlap violation",
-                            details={"conflicting_fact_ids": [fi.fact_id, fj.fact_id]},
+                            details={"conflicting_fact_ids": [grp[i].fact_id, grp[i + 1].fact_id]},
                         )
 
     async def lock_entities_ascending(self, entity_ids: list[str]) -> dict[str, EntityRecord]:
@@ -204,11 +370,13 @@ class _StandaloneTx:
         return copy.deepcopy(ent) if ent is not None else None
 
     async def find_entity_by_cert_hmac(self, entity_type: str, cert_no_hmac: str) -> EntityRecord | None:
-        matches = [
-            e
-            for e in self.entities.values()
-            if e.entity_type == entity_type and e.cert_no_hmac == cert_no_hmac
-        ]
+        if getattr(self.entities, "ver", -1) == 1:
+            return await self._store.find_entity_by_cert_hmac_ro(entity_type, cert_no_hmac)
+        self._ensure_tx_ent_idx()
+        eids = self._by_cert.get((entity_type, cert_no_hmac))
+        if not eids:
+            return None
+        matches = [self.entities[eid] for eid in eids if eid in self.entities]
         if not matches:
             return None
         matches.sort(key=lambda e: e.entity_status != "MERGED", reverse=True)
@@ -219,20 +387,17 @@ class _StandaloneTx:
     ) -> list[EntityRecord]:
         if not norm_name or has_internal_alias_prefix(norm_name):
             return []
-        out: list[EntityRecord] = []
-        for e in self.entities.values():
-            if (
-                e.entity_type != entity_type
-                or e.entity_status == "MERGED"
-                or has_internal_alias_prefix(e.canonical_name)
-            ):
-                continue
-            public_aliases = [
-                al for al in e.normalized_aliases if not has_internal_alias_prefix(al)
-            ]
-            if e.canonical_name == norm_name or norm_name in public_aliases:
-                out.append(copy.deepcopy(e))
-        return out
+        if getattr(self.entities, "ver", -1) == 1:
+            return await self._store.find_entities_by_name_or_alias_ro(entity_type, norm_name)
+        self._ensure_tx_ent_idx()
+        eids = self._by_name.get((entity_type, norm_name))
+        if not eids:
+            return []
+        return [
+            copy.deepcopy(self.entities[eid])
+            for eid in sorted(eids)
+            if eid in self.entities and self.entities[eid].entity_status != "MERGED"
+        ]
 
     async def find_policy_entities_by_doc_id(self, doc_id: str) -> list[EntityRecord]:
         if not doc_id:
@@ -265,7 +430,11 @@ class _StandaloneTx:
                     stored.normalized_aliases
                 )
                 entity.normalized_aliases = list(stored.normalized_aliases)
+            prev_ver = getattr(self.entities, "ver", -1)
             self.entities[entity.entity_id] = stored
+            if self._ent_idx_ver == prev_ver and prev_ver != -1:
+                self._index_entity_row(stored)
+                self._ent_idx_ver = getattr(self.entities, "ver", -1)
 
     async def upsert_entity(self, entity: EntityRecord) -> None:
         self.tx_ops_log.append(f"UPSERT_ENTITY:{entity.entity_id}")
@@ -283,7 +452,13 @@ class _StandaloneTx:
                 stored.cert_no_cipher = existing.cert_no_cipher
             if stored.cert_no_masked is None:
                 stored.cert_no_masked = existing.cert_no_masked
+        prev_ver = getattr(self.entities, "ver", -1)
         self.entities[entity.entity_id] = stored
+        if self._ent_idx_ver == prev_ver and prev_ver != -1:
+            if existing is not None:
+                self._unindex_entity_row(existing)
+            self._index_entity_row(stored)
+            self._ent_idx_ver = getattr(self.entities, "ver", -1)
 
     async def get_fact(self, fact_id: str) -> FactRecord | None:
         f = self.facts.get(fact_id)
@@ -301,17 +476,22 @@ class _StandaloneTx:
     ) -> FactRecord | None:
         if fact_id in self.facts and not self.facts[fact_id].is_masked:
             return copy.deepcopy(self.facts[fact_id])
-        for f in self.facts.values():
-            if (
-                not f.is_masked
-                and f.subj_entity_id == subj_id
-                and f.obj_entity_id == obj_id
-                and f.rel_type == rel_type
-                and f.rel_sub_type == rel_sub_type
-                and f.external_biz_key == external_biz_key
-                and f.valid_from == valid_from
-            ):
-                return copy.deepcopy(f)
+        sig = (subj_id, obj_id, rel_type, rel_sub_type, external_biz_key, valid_from)
+        if getattr(self.facts, "ver", -1) == 1:
+            fids = self._store._ensure_fact_idx()["by_non_excl"].get(sig)
+            if fids:
+                for fid in fids:
+                    f = self.facts.get(fid)
+                    if f is not None and not f.is_masked:
+                        return copy.deepcopy(f)
+        else:
+            self._ensure_tx_fact_idx()
+            fids_set = self._fact_by_non_excl.get(sig)
+            if fids_set:
+                for fid in fids_set:
+                    f = self.facts.get(fid)
+                    if f is not None and not f.is_masked:
+                        return copy.deepcopy(f)
         if fact_id in self.facts:
             return copy.deepcopy(self.facts[fact_id])
         return None
@@ -324,26 +504,48 @@ class _StandaloneTx:
         rel_type: str,
         rel_sub_type: str,
     ) -> list[FactRecord]:
+        if getattr(self.facts, "ver", -1) == 1:
+            by_ent = self._store._ensure_fact_idx()["by_ent"]
+            if exclusivity_mode == "TARGET_EXCLUSIVE":
+                cand_ids = set(by_ent.get(obj_id, ()))
+            else:
+                cand_ids = set(by_ent.get(subj_id, ())) | set(by_ent.get(obj_id, ()))
+        else:
+            self._ensure_tx_fact_idx()
+            if exclusivity_mode == "TARGET_EXCLUSIVE":
+                cand_ids = set(self._fact_by_ent.get(obj_id, ()))
+            else:
+                cand_ids = set(self._fact_by_ent.get(subj_id, ())) | set(
+                    self._fact_by_ent.get(obj_id, ())
+                )
         if exclusivity_mode == "TARGET_EXCLUSIVE":
             return [
-                copy.deepcopy(f)
-                for f in self.facts.values()
-                if not f.is_masked and f.obj_entity_id == obj_id and f.rel_type == rel_type
+                copy.deepcopy(self.facts[fid])
+                for fid in cand_ids
+                if fid in self.facts
+                and not self.facts[fid].is_masked
+                and self.facts[fid].obj_entity_id == obj_id
+                and self.facts[fid].rel_type == rel_type
             ]
         return [
-            copy.deepcopy(f)
-            for f in self.facts.values()
-            if not f.is_masked
-            and f.rel_type == rel_type
-            and f.rel_sub_type == rel_sub_type
-            and (f.subj_entity_id in (subj_id, obj_id) or f.obj_entity_id in (subj_id, obj_id))
+            copy.deepcopy(self.facts[fid])
+            for fid in cand_ids
+            if fid in self.facts
+            and not self.facts[fid].is_masked
+            and self.facts[fid].rel_type == rel_type
+            and self.facts[fid].rel_sub_type == rel_sub_type
         ]
 
     async def list_facts_for_entity(self, entity_id: str) -> list[FactRecord]:
+        if getattr(self.facts, "ver", -1) == 1:
+            cand_ids = self._store._ensure_fact_idx()["by_ent"].get(entity_id, ())
+        else:
+            self._ensure_tx_fact_idx()
+            cand_ids = self._fact_by_ent.get(entity_id, ())
         return [
-            copy.deepcopy(f)
-            for f in self.facts.values()
-            if f.subj_entity_id == entity_id or f.obj_entity_id == entity_id
+            copy.deepcopy(self.facts[fid])
+            for fid in cand_ids
+            if fid in self.facts
         ]
 
     async def list_active_facts_referencing_chunks(self, chunk_ids: list[str]) -> list[FactRecord]:
@@ -355,16 +557,33 @@ class _StandaloneTx:
         cset = set(chunk_ids)
         if not cset:
             return []
+        cand_ids: set[str] = set()
+        if getattr(self.facts, "ver", -1) == 1:
+            by_chk = self._store._ensure_fact_idx()["by_chunk"]
+            for cid in cset:
+                cand_ids.update(by_chk.get(cid, ()))
+        else:
+            self._ensure_tx_fact_idx()
+            for cid in cset:
+                cand_ids.update(self._fact_by_chunk.get(cid, ()))
         return [
-            copy.deepcopy(f)
-            for f in self.facts.values()
-            if not f.is_masked
-            and (not active_only or f.valid_to is None)
-            and bool(cset.intersection(f.source_chunk_ids))
+            copy.deepcopy(self.facts[fid])
+            for fid in cand_ids
+            if fid in self.facts
+            and not self.facts[fid].is_masked
+            and (not active_only or self.facts[fid].valid_to is None)
         ]
 
     async def upsert_fact(self, fact: FactRecord) -> None:
-        self.facts[fact.fact_id] = copy.deepcopy(fact)
+        existing = self.facts.get(fact.fact_id)
+        stored = copy.deepcopy(fact)
+        prev_ver = getattr(self.facts, "ver", -1)
+        self.facts[fact.fact_id] = stored
+        if self._fact_idx_ver == prev_ver and prev_ver != -1:
+            if existing is not None:
+                self._unindex_fact_row(existing)
+            self._index_fact_row(stored)
+            self._fact_idx_ver = getattr(self.facts, "ver", -1)
 
     async def insert_merge_lineage(
         self,
@@ -506,7 +725,9 @@ class _StandaloneTx:
 
     async def update_review_status(self, review_id: int, status: str) -> None:
         if review_id in self.reviews:
-            self.reviews[review_id].status = status
+            rec = copy.deepcopy(self.reviews[review_id])
+            rec.status = status
+            self.reviews[review_id] = rec
 
     async def emit_cdc_event(self, envelope: CdcEventEnvelope) -> None:
         self.staged_cdc.append(copy.deepcopy(envelope))
@@ -525,10 +746,11 @@ class _StandaloneTx:
     ) -> None:
         key = (created_date, idempotency_key)
         if key in self.idempotency:
-            rec = self.idempotency[key]
+            rec = copy.deepcopy(self.idempotency[key])
             rec.lock_status = "COMPLETED"
             rec.http_status = http_status
             rec.response_json = copy.deepcopy(response_json)
+            self.idempotency[key] = rec
 
 
 class InMemoryRelationalStore:
@@ -544,22 +766,37 @@ class InMemoryRelationalStore:
         self.ontology_rules: dict[str, OntologySchemaRule] = {
             r.rel_type: copy.deepcopy(r) for r in DEFAULT_ONTOLOGY_RULES
         }
-        self.entities: dict[str, EntityRecord] = {}
-        self.facts: dict[str, FactRecord] = {}
-        self.lineages: dict[int, MergeLineageRecord] = {}
-        self.documents: dict[str, DocumentRecord] = {}
-        self.chunks: dict[str, ChunkRecord] = {}
-        self.chunk_embeddings: dict[str, dict[str, ChunkEmbeddingRecord]] = {active_model_id: {}}
+        self.entities: dict[str, EntityRecord] = _TrackedDict()
+        self.facts: dict[str, FactRecord] = _TrackedDict()
+        self.lineages: dict[int, MergeLineageRecord] = _TrackedDict()
+        self.documents: dict[str, DocumentRecord] = _TrackedDict()
+        self.chunks: dict[str, ChunkRecord] = _TrackedDict()
+        self.chunk_embeddings: dict[str, dict[str, ChunkEmbeddingRecord]] = {
+            active_model_id: _TrackedDict()
+        }
         self.graph_embeddings: dict[str, dict[tuple[str, str], GraphEmbeddingRecord]] = {
-            active_model_id: {}
+            active_model_id: _TrackedDict()
         }
         self.communities: dict[str, CommunityRecord] = {}
-        self.idempotency: dict[tuple[date, str], IdempotencyRecord] = {}
-        self.step_journals: dict[tuple[str, str, str], StepJournalRecord] = {}
-        self.reviews: dict[int, ReviewQueueRecord] = {}
+        self.idempotency: dict[tuple[date, str], IdempotencyRecord] = _TrackedDict()
+        self.step_journals: dict[tuple[str, str, str], StepJournalRecord] = _TrackedDict()
+        self.reviews: dict[int, ReviewQueueRecord] = _TrackedDict()
         self.audit_logs: list[AuditLogRecord] = []
         self.committed_outbox: list[CdcEventEnvelope] = []
         self._outbox_read_cursor: int = 0
+
+        self._ent_idx_stamp: tuple[int, int] = (-1, -1)
+        self._ent_idx_cache: dict[str, Any] = {}
+        self._fact_idx_stamp: tuple[int, int] = (-1, -1)
+        self._fact_idx_cache: dict[str, Any] = {}
+        self._chunk_vec_cache: dict[
+            str, tuple[int, int, list[ChunkEmbeddingRecord], np.ndarray | None]
+        ] = {}
+        self._graph_vec_cache: dict[
+            str, tuple[int, int, dict[str, tuple[list[GraphEmbeddingRecord], np.ndarray | None]]]
+        ] = {}
+        self._chunk_tok_stamp: tuple[int, int] = (-1, -1)
+        self._chunk_tok_sets: dict[str, frozenset[str]] = {}
 
         self._flush_lsn_hex: str = ZERO_LSN_HEX
         self._lsn_history: list[tuple[int, str]] = []
@@ -610,6 +847,102 @@ class InMemoryRelationalStore:
         self._outbox_read_cursor += len(batch)
         return batch
 
+    def _ensure_ent_idx(self) -> dict[str, Any]:
+        ver = getattr(self.entities, "ver", -1)
+        stamp = (ver, len(self.entities))
+        if ver != -1 and self._ent_idx_stamp == stamp and self._ent_idx_cache:
+            return self._ent_idx_cache
+
+        by_cert: dict[tuple[str, str], list[str]] = {}
+        by_name: dict[tuple[str, str], list[str]] = {}
+        by_name_any: dict[str, list[str]] = {}
+        trgm_postings: dict[str, list[str]] = {}
+        trgm_sets: dict[str, set[str]] = {}
+        short_eids: list[str] = []
+        company_terms: list[str] = []
+        company_seen: set[str] = set()
+        company_match_set: set[str] = set()
+
+        for eid, e in self.entities.items():
+            if e.cert_no_hmac:
+                by_cert.setdefault((e.entity_type, e.cert_no_hmac), []).append(eid)
+            if e.entity_status == "MERGED" or has_internal_alias_prefix(e.canonical_name):
+                continue
+            by_name.setdefault((e.entity_type, e.canonical_name), []).append(eid)
+            by_name_any.setdefault(e.canonical_name, []).append(eid)
+            tset = _trigrams(e.canonical_name)
+            trgm_sets[eid] = tset
+            for tg in tset:
+                trgm_postings.setdefault(tg, []).append(eid)
+            if len(e.canonical_name.strip()) < 3:
+                short_eids.append(eid)
+
+            for al in e.normalized_aliases:
+                if not has_internal_alias_prefix(al):
+                    by_name.setdefault((e.entity_type, al), []).append(eid)
+                    by_name_any.setdefault(al, []).append(eid)
+
+            if e.entity_type == "Company":
+                for cand in (e.canonical_name, *e.normalized_aliases):
+                    t = cand.strip()
+                    if len(t) >= 2 and not t.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES):
+                        company_match_set.add(t)
+                        if t not in company_seen:
+                            company_seen.add(t)
+                            company_terms.append(t)
+                        for stem in derive_company_stems(t):
+                            company_match_set.add(stem)
+
+        self._ent_idx_cache = {
+            "by_cert": by_cert,
+            "by_name": by_name,
+            "by_name_any": by_name_any,
+            "trgm_postings": trgm_postings,
+            "trgm_sets": trgm_sets,
+            "short_eids": short_eids,
+            "company_terms": company_terms,
+            "company_match_set": frozenset(company_match_set),
+        }
+        self._ent_idx_stamp = stamp
+        return self._ent_idx_cache
+
+    def get_company_lookup_set(self) -> frozenset[str]:
+        return self._ensure_ent_idx()["company_match_set"]
+
+    def _ensure_fact_idx(self) -> dict[str, Any]:
+        ver = getattr(self.facts, "ver", -1)
+        stamp = (ver, len(self.facts))
+        if ver != -1 and self._fact_idx_stamp == stamp and self._fact_idx_cache:
+            return self._fact_idx_cache
+
+        by_ent: dict[str, list[str]] = {}
+        by_chunk: dict[str, list[str]] = {}
+        by_non_excl: dict[tuple[str, str, str, str, str, date], list[str]] = {}
+        for fid, f in self.facts.items():
+            by_ent.setdefault(f.subj_entity_id, []).append(fid)
+            if f.obj_entity_id != f.subj_entity_id:
+                by_ent.setdefault(f.obj_entity_id, []).append(fid)
+            for cid in f.source_chunk_ids:
+                by_chunk.setdefault(cid, []).append(fid)
+            if not f.is_masked:
+                sig = (
+                    f.subj_entity_id,
+                    f.obj_entity_id,
+                    f.rel_type,
+                    f.rel_sub_type,
+                    f.external_biz_key,
+                    f.valid_from,
+                )
+                by_non_excl.setdefault(sig, []).append(fid)
+
+        self._fact_idx_cache = {
+            "by_ent": by_ent,
+            "by_chunk": by_chunk,
+            "by_non_excl": by_non_excl,
+        }
+        self._fact_idx_stamp = stamp
+        return self._fact_idx_cache
+
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[_StandaloneTx]:
         async with self._lock:
@@ -617,14 +950,22 @@ class InMemoryRelationalStore:
             tx = _StandaloneTx(self, self._lsn_counter)
             yield tx
             tx.validate_physical_constraints()
-            self.entities = tx.entities
-            self.facts = tx.facts
-            self.lineages = tx.lineages
-            self.documents = tx.documents
-            self.chunks = tx.chunks
-            self.reviews = tx.reviews
-            self.idempotency = tx.idempotency
-            self.step_journals = tx.step_journals
+            for attr in (
+                "entities",
+                "facts",
+                "lineages",
+                "documents",
+                "chunks",
+                "reviews",
+                "idempotency",
+                "step_journals",
+            ):
+                tx_tbl = getattr(tx, attr)
+                tx_ver = getattr(tx_tbl, "ver", 2)
+                if tx_ver > 1:
+                    prev_ver = getattr(getattr(self, attr), "ver", 1)
+                    tx_tbl.ver = prev_ver + tx_ver
+                    setattr(self, attr, tx_tbl)
             self.committed_outbox.extend(tx.staged_cdc)
             self.last_tx_ops_log = list(tx.tx_ops_log)
             self._record_flush_lsn(int(time.time() * 1000), tx.commit_lsn_hex)
@@ -721,22 +1062,7 @@ class InMemoryRelationalStore:
         return stuck[:limit]
 
     async def list_company_dictionary_terms(self, limit: int = 5000) -> list[str]:
-        terms: list[str] = []
-        seen: set[str] = set()
-        for e in self.entities.values():
-            if e.entity_type == "Company" and e.entity_status != "MERGED":
-                for cand in (e.canonical_name, *e.normalized_aliases):
-                    t = cand.strip()
-                    if (
-                        len(t) >= 2
-                        and not t.startswith(INTERNAL_ENTITY_ALIAS_PREFIXES)
-                        and t not in seen
-                    ):
-                        seen.add(t)
-                        terms.append(t)
-                        if len(terms) >= limit:
-                            return terms
-        return terms
+        return list(self._ensure_ent_idx()["company_terms"][:limit])
 
     async def list_step_journals(self, doc_id: str, content_sha256: str) -> dict[str, StepJournalRecord]:
         return {
@@ -753,16 +1079,18 @@ class InMemoryRelationalStore:
     async def ensure_embedding_model_partition(
         self, model_id: str, *, build_indexes: bool = True
     ) -> None:
-        self.chunk_embeddings.setdefault(model_id, {})
-        self.graph_embeddings.setdefault(model_id, {})
+        self.chunk_embeddings.setdefault(model_id, _TrackedDict())
+        self.graph_embeddings.setdefault(model_id, _TrackedDict())
 
     async def build_embedding_model_indexes(self, model_id: str) -> None:
-        self.chunk_embeddings.setdefault(model_id, {})
-        self.graph_embeddings.setdefault(model_id, {})
+        self.chunk_embeddings.setdefault(model_id, _TrackedDict())
+        self.graph_embeddings.setdefault(model_id, _TrackedDict())
 
     async def drop_embedding_model_partition(self, model_id: str) -> None:
         self.chunk_embeddings.pop(model_id, None)
         self.graph_embeddings.pop(model_id, None)
+        self._chunk_vec_cache.pop(model_id, None)
+        self._graph_vec_cache.pop(model_id, None)
 
     @staticmethod
     def _lsn_cmp(
@@ -777,7 +1105,7 @@ class InMemoryRelationalStore:
     ) -> int:
         applied = 0
         for rec in records:
-            part = self.chunk_embeddings.setdefault(rec.model_id, {})
+            part = self.chunk_embeddings.setdefault(rec.model_id, _TrackedDict())
             cur = part.get(rec.chunk_id)
             if cur is None or self._lsn_cmp(
                 rec.ver_tli,
@@ -836,7 +1164,7 @@ class InMemoryRelationalStore:
     ) -> int:
         applied = 0
         for rec in records:
-            part = self.graph_embeddings.setdefault(rec.model_id, {})
+            part = self.graph_embeddings.setdefault(rec.model_id, _TrackedDict())
             key = (rec.target_type, rec.target_id)
             cur = part.get(key)
             if cur is None or self._lsn_cmp(
@@ -943,12 +1271,29 @@ class InMemoryRelationalStore:
     async def search_entities_lexical(
         self, mention: str, entity_type: str | None = None, limit: int = 10
     ) -> list[tuple[EntityRecord, float]]:
-        scored: list[tuple[EntityRecord, float]] = []
         norm_m = mention.strip()
         if not norm_m or has_internal_alias_prefix(norm_m):
             return []
-        for e in self.entities.values():
-            if e.entity_status == "MERGED" or has_internal_alias_prefix(e.canonical_name):
+
+        idx = self._ensure_ent_idx()
+        trgm_sets: dict[str, set[str]] = idx["trgm_sets"]
+        m_trgms = _trigrams(norm_m)
+
+        if len(norm_m) >= 3:
+            cand_eids: set[str] = set(idx["short_eids"])
+            cand_eids.update(idx["by_name_any"].get(norm_m, ()))
+            postings: dict[str, list[str]] = idx["trgm_postings"]
+            for tg in m_trgms:
+                if tg in postings:
+                    cand_eids.update(postings[tg])
+            iter_eids = list(cand_eids)
+        else:
+            iter_eids = list(trgm_sets.keys())
+
+        scored: list[tuple[EntityRecord, float]] = []
+        for eid in iter_eids:
+            e = self.entities.get(eid)
+            if e is None or e.entity_status == "MERGED" or has_internal_alias_prefix(e.canonical_name):
                 continue
             if entity_type and e.entity_type != entity_type:
                 continue
@@ -959,48 +1304,53 @@ class InMemoryRelationalStore:
             ]
             alias_exact = 1.0 if norm_m in public_aliases else 0.0
             name_exact = 1.0 if norm_m == e.canonical_name else 0.0
-            sim = _trgm_similarity(e.canonical_name, norm_m)
-            # Substring boost for Chinese abbreviated company names (e.g. 华东装备集团 vs 华东装备制造集团有限公司)
-            if norm_m in e.canonical_name or e.canonical_name in norm_m:
-                sim = max(sim, 0.72)
+            if name_exact == 1.0:
+                sim = 1.0
+            else:
+                e_trgms = trgm_sets.get(eid) or _trigrams(e.canonical_name)
+                inter = len(e_trgms & m_trgms)
+                union = len(e_trgms) + len(m_trgms) - inter
+                sim = inter / union if union else 0.0
+                # Substring boost for Chinese abbreviated company names (e.g. 华东装备集团 vs 华东装备制造集团有限公司)
+                if norm_m in e.canonical_name or e.canonical_name in norm_m:
+                    sim = max(sim, 0.72)
             lex = max(sim, alias_exact, name_exact)
             if lex >= 0.30:
-                scored.append((copy.deepcopy(e), lex))
-        scored.sort(key=lambda x: x[1], reverse=True)
-        return scored[:limit]
+                scored.append((e, lex))
+        if len(scored) > limit:
+            top_scored = heapq.nlargest(limit, scored, key=lambda x: x[1])
+        else:
+            scored.sort(key=lambda x: x[1], reverse=True)
+            top_scored = scored
+        return [(copy.deepcopy(ent_ref), sc) for ent_ref, sc in top_scored]
 
     async def find_entity_by_cert_hmac_ro(
         self, entity_type: str, cert_no_hmac: str, *, use_primary: bool = False
     ) -> EntityRecord | None:
-        matches = [
-            copy.deepcopy(e)
-            for e in self.entities.values()
-            if e.entity_type == entity_type and e.cert_no_hmac == cert_no_hmac
-        ]
+        _ = use_primary
+        eids = self._ensure_ent_idx()["by_cert"].get((entity_type, cert_no_hmac))
+        if not eids:
+            return None
+        matches = [self.entities[eid] for eid in eids if eid in self.entities]
         if not matches:
             return None
         matches.sort(key=lambda e: e.entity_status != "MERGED", reverse=True)
-        return matches[0]
+        return copy.deepcopy(matches[0])
 
     async def find_entities_by_name_or_alias_ro(
         self, entity_type: str, norm_name: str, *, use_primary: bool = False
     ) -> list[EntityRecord]:
+        _ = use_primary
         if not norm_name or has_internal_alias_prefix(norm_name):
             return []
-        out: list[EntityRecord] = []
-        for e in self.entities.values():
-            if (
-                e.entity_type != entity_type
-                or e.entity_status == "MERGED"
-                or has_internal_alias_prefix(e.canonical_name)
-            ):
-                continue
-            public_aliases = [
-                al for al in e.normalized_aliases if not has_internal_alias_prefix(al)
-            ]
-            if e.canonical_name == norm_name or norm_name in public_aliases:
-                out.append(copy.deepcopy(e))
-        return out
+        eids = self._ensure_ent_idx()["by_name"].get((entity_type, norm_name))
+        if not eids:
+            return []
+        return [
+            copy.deepcopy(self.entities[eid])
+            for eid in eids
+            if eid in self.entities and self.entities[eid].entity_status != "MERGED"
+        ]
 
     async def find_policy_entities_by_doc_id_ro(
         self, doc_id: str, *, use_primary: bool = False
@@ -1086,27 +1436,31 @@ class InMemoryRelationalStore:
     async def list_facts_for_entities_ro(
         self, entity_ids: list[str], *, use_primary: bool = False
     ) -> list[FactRecord]:
-        eset = set(entity_ids)
-        if not eset:
+        _ = use_primary
+        if not entity_ids:
             return []
-        return [
-            copy.deepcopy(f)
-            for f in self.facts.values()
-            if f.subj_entity_id in eset or f.obj_entity_id in eset
-        ]
+        by_ent = self._ensure_fact_idx()["by_ent"]
+        fids: set[str] = set()
+        for eid in entity_ids:
+            fids.update(by_ent.get(eid, ()))
+        return [copy.deepcopy(self.facts[fid]) for fid in fids if fid in self.facts]
 
     async def list_active_facts_referencing_chunks_ro(
         self, chunk_ids: list[str], *, use_primary: bool = False
     ) -> list[FactRecord]:
-        cset = set(chunk_ids)
-        if not cset:
+        _ = use_primary
+        if not chunk_ids:
             return []
+        by_chk = self._ensure_fact_idx()["by_chunk"]
+        fids: set[str] = set()
+        for cid in chunk_ids:
+            fids.update(by_chk.get(cid, ()))
         return [
-            copy.deepcopy(f)
-            for f in self.facts.values()
-            if f.valid_to is None
-            and not f.is_masked
-            and bool(cset.intersection(f.source_chunk_ids))
+            copy.deepcopy(self.facts[fid])
+            for fid in fids
+            if fid in self.facts
+            and self.facts[fid].valid_to is None
+            and not self.facts[fid].is_masked
         ]
 
     async def find_active_1_to_2_hop_org_matches(
@@ -1146,10 +1500,9 @@ class InMemoryRelationalStore:
     async def has_visible_fact_for_entity(
         self, entity_id: str, predicate: SecurityFilterPredicate
     ) -> bool:
-        for f in self.facts.values():
-            if f.is_masked:
-                continue
-            if f.subj_entity_id != entity_id and f.obj_entity_id != entity_id:
+        for fid in self._ensure_fact_idx()["by_ent"].get(entity_id, ()):
+            f = self.facts.get(fid)
+            if f is None or f.is_masked:
                 continue
             if predicate.allow_graph_or_fact(
                 f.effective_visibility_tier, f.owner_org_codes, f.effective_acl_roles
@@ -1172,12 +1525,15 @@ class InMemoryRelationalStore:
         rel_types: list[str] | None,
         predicate: SecurityFilterPredicate,
     ) -> list[tuple[FactRecord, bool]]:
-        sset = set(seed_entity_ids)
-        cset = set(candidate_fact_ids)
+        by_ent = self._ensure_fact_idx()["by_ent"]
+        cand_fids: set[str] = set(candidate_fact_ids)
+        for sid in seed_entity_ids:
+            cand_fids.update(by_ent.get(sid, ()))
         rset = set(rel_types) if rel_types else None
         results: list[tuple[FactRecord, bool]] = []
-        for f in self.facts.values():
-            if f.fact_id not in cset and f.subj_entity_id not in sset and f.obj_entity_id not in sset:
+        for fid in cand_fids:
+            f = self.facts.get(fid)
+            if f is None:
                 continue
             if rset is not None and f.rel_type not in rset:
                 continue
@@ -1210,20 +1566,34 @@ class InMemoryRelationalStore:
     async def query_reference_facts_for_entities(
         self, clause_or_doc_entity_ids: list[str], predicate: SecurityFilterPredicate
     ) -> list[FactRecord]:
-        eset = set(clause_or_doc_entity_ids)
-        if not eset:
+        if not clause_or_doc_entity_ids:
             return []
+        by_ent = self._ensure_fact_idx()["by_ent"]
+        fids: set[str] = set()
+        for eid in clause_or_doc_entity_ids:
+            fids.update(by_ent.get(eid, ()))
         return [
-            copy.deepcopy(f)
-            for f in self.facts.values()
-            if f.valid_to is None
-            and not f.is_masked
-            and f.rel_type in ("SUPPLEMENTS", "REFERS_TO")
-            and (f.subj_entity_id in eset or f.obj_entity_id in eset)
+            copy.deepcopy(self.facts[fid])
+            for fid in fids
+            if fid in self.facts
+            and self.facts[fid].valid_to is None
+            and not self.facts[fid].is_masked
+            and self.facts[fid].rel_type in ("SUPPLEMENTS", "REFERS_TO")
             and predicate.auth_fact_full_detail(
-                f.effective_visibility_tier, f.owner_org_codes, f.effective_acl_roles
+                self.facts[fid].effective_visibility_tier,
+                self.facts[fid].owner_org_codes,
+                self.facts[fid].effective_acl_roles,
             )
         ]
+
+    def _ensure_chunk_tok_sets(self) -> dict[str, frozenset[str]]:
+        ver = getattr(self.chunks, "ver", -1)
+        stamp = (ver, len(self.chunks))
+        if ver != -1 and self._chunk_tok_stamp == stamp:
+            return self._chunk_tok_sets
+        self._chunk_tok_sets = {cid: frozenset(c.tsv_tokens) for cid, c in self.chunks.items()}
+        self._chunk_tok_stamp = stamp
+        return self._chunk_tok_sets
 
     async def search_chunks_lexical(
         self,
@@ -1239,8 +1609,13 @@ class InMemoryRelationalStore:
         terms = [t.strip() for t in query_terms if t.strip()]
         if not terms:
             return []
+        tok_sets = self._ensure_chunk_tok_sets()
+        cat_set = set(doc_categories) if doc_categories else None
+        did_set = set(doc_ids) if doc_ids else None
+        org_set = set(filter_org_codes) if filter_org_codes else None
+        acl_memo: dict[tuple[str, str, tuple[str, ...]], bool] = {}
         scored: list[tuple[ChunkRecord, float]] = []
-        for c in self.chunks.values():
+        for cid, c in self.chunks.items():
             if as_of_valid_date is None:
                 if not c.is_active:
                     continue
@@ -1249,26 +1624,36 @@ class InMemoryRelationalStore:
                     c.valid_to is not None and c.valid_to <= as_of_valid_date
                 ):
                     continue
-            if doc_categories and c.doc_category not in doc_categories:
+            if cat_set is not None and c.doc_category not in cat_set:
                 continue
-            if doc_ids and c.doc_id not in doc_ids:
+            if did_set is not None and c.doc_id not in did_set:
                 continue
-            if filter_org_codes and c.org_code not in filter_org_codes:
+            if org_set is not None and c.org_code not in org_set:
                 continue
-            if not predicate.allow_chunk(c.visibility_tier, c.org_code, c.acl_roles):
+            akey = (c.visibility_tier, c.org_code, tuple(c.acl_roles))
+            allowed = acl_memo.get(akey)
+            if allowed is None:
+                allowed = predicate.allow_chunk(c.visibility_tier, c.org_code, c.acl_roles)
+                acl_memo[akey] = allowed
+            if not allowed:
                 continue
-            tok_set = set(c.tsv_tokens)
+            tok_set = tok_sets.get(cid) or frozenset(c.tsv_tokens)
             score = 0.0
+            ctx_txt = c.contextualized_text
             for t in terms:
                 if t in tok_set:
                     score += 1.5
-                elif t in c.contextualized_text:
+                elif t in ctx_txt:
                     score += 1.0
             if score > 0.0:
-                norm_score = score / (1.0 + 0.001 * len(c.contextualized_text))
-                scored.append((copy.deepcopy(c), norm_score))
-        scored.sort(key=lambda x: x[1], reverse=True)
-        return scored[:limit]
+                norm_score = score / (1.0 + 0.001 * len(ctx_txt))
+                scored.append((c, norm_score))
+        if len(scored) > limit:
+            top_scored = heapq.nlargest(limit, scored, key=lambda x: x[1])
+        else:
+            scored.sort(key=lambda x: x[1], reverse=True)
+            top_scored = scored
+        return [(copy.deepcopy(chk_ref), sc) for chk_ref, sc in top_scored]
 
     async def estimate_chunk_vector_candidates(
         self,
@@ -1295,6 +1680,51 @@ class InMemoryRelationalStore:
                 break
         return cnt
 
+    def _get_chunk_vec_matrix(
+        self, model_id: str, part: dict[str, ChunkEmbeddingRecord]
+    ) -> tuple[list[ChunkEmbeddingRecord], np.ndarray | None]:
+        ver = getattr(part, "ver", -1)
+        cached = self._chunk_vec_cache.get(model_id)
+        if ver != -1 and cached is not None and cached[0] == ver and cached[1] == len(part):
+            return cached[2], cached[3]
+        recs = list(part.values())
+        mat: np.ndarray | None = None
+        if recs:
+            try:
+                arr = np.asarray([r.embedding for r in recs], dtype=np.float32)
+                if arr.ndim == 2:
+                    mat = np.ascontiguousarray(arr)
+            except (ValueError, TypeError):
+                mat = None
+        if ver != -1:
+            self._chunk_vec_cache[model_id] = (ver, len(part), recs, mat)
+        return recs, mat
+
+    def _get_graph_vec_matrix(
+        self, model_id: str, target_type: str, part: dict[tuple[str, str], GraphEmbeddingRecord]
+    ) -> tuple[list[GraphEmbeddingRecord], np.ndarray | None]:
+        ver = getattr(part, "ver", -1)
+        cached = self._graph_vec_cache.get(model_id)
+        if ver != -1 and cached is not None and cached[0] == ver and cached[1] == len(part):
+            return cached[2].get(target_type, ([], None))
+        by_tt: dict[str, list[GraphEmbeddingRecord]] = {"ENTITY": [], "FACT": []}
+        for (tt, _), rec in part.items():
+            by_tt.setdefault(tt, []).append(rec)
+        built: dict[str, tuple[list[GraphEmbeddingRecord], np.ndarray | None]] = {}
+        for tt, rlist in by_tt.items():
+            mat: np.ndarray | None = None
+            if rlist:
+                try:
+                    arr = np.asarray([r.embedding for r in rlist], dtype=np.float32)
+                    if arr.ndim == 2:
+                        mat = np.ascontiguousarray(arr)
+                except (ValueError, TypeError):
+                    mat = None
+            built[tt] = (rlist, mat)
+        if ver != -1:
+            self._graph_vec_cache[model_id] = (ver, len(part), built)
+        return built.get(target_type, ([], None))
+
     async def search_chunk_embeddings(
         self,
         model_id: str,
@@ -1306,24 +1736,51 @@ class InMemoryRelationalStore:
         filter_org_codes: list[str] | None = None,
         limit: int = 40,
     ) -> list[tuple[str, float]]:
+        _ = exact_scan
         part = self.chunk_embeddings.get(model_id, {})
         if not part:
             return []
         q = np.asarray(query_vec, dtype=np.float32)
-        scored: list[tuple[str, float]] = []
-        for rec in part.values():
-            if not rec.is_active:
-                continue
-            if doc_categories and rec.doc_category not in doc_categories:
-                continue
-            if filter_org_codes and rec.org_code not in filter_org_codes:
-                continue
-            if not predicate.allow_chunk(rec.visibility_tier, rec.org_code, rec.acl_roles):
-                continue
-            sim = float(np.dot(np.asarray(rec.embedding, dtype=np.float32), q))
-            scored.append((rec.chunk_id, sim))
-        scored.sort(key=lambda x: x[1], reverse=True)
-        return scored[:limit]
+        recs, mat = self._get_chunk_vec_matrix(model_id, part)
+        cat_set = set(doc_categories) if doc_categories else None
+        org_set = set(filter_org_codes) if filter_org_codes else None
+        acl_memo: dict[tuple[str, str, tuple[str, ...]], bool] = {}
+
+        if mat is not None and mat.shape[1] == q.shape[0]:
+            sims = (mat @ q).tolist()
+            scored: list[tuple[str, float]] = []
+            for rec, sim in zip(recs, sims):
+                if not rec.is_active:
+                    continue
+                if cat_set is not None and rec.doc_category not in cat_set:
+                    continue
+                if org_set is not None and rec.org_code not in org_set:
+                    continue
+                akey = (rec.visibility_tier, rec.org_code, tuple(rec.acl_roles))
+                allowed = acl_memo.get(akey)
+                if allowed is None:
+                    allowed = predicate.allow_chunk(rec.visibility_tier, rec.org_code, rec.acl_roles)
+                    acl_memo[akey] = allowed
+                if allowed:
+                    scored.append((rec.chunk_id, float(sim)))
+        else:
+            scored = []
+            for rec in recs:
+                if not rec.is_active:
+                    continue
+                if cat_set is not None and rec.doc_category not in cat_set:
+                    continue
+                if org_set is not None and rec.org_code not in org_set:
+                    continue
+                if not predicate.allow_chunk(rec.visibility_tier, rec.org_code, rec.acl_roles):
+                    continue
+                sim = float(np.dot(np.asarray(rec.embedding, dtype=np.float32), q))
+                scored.append((rec.chunk_id, sim))
+
+        if len(scored) <= limit:
+            scored.sort(key=lambda x: x[1], reverse=True)
+            return scored
+        return heapq.nlargest(limit, scored, key=lambda x: x[1])
 
     async def search_graph_embeddings(
         self,
@@ -1339,20 +1796,47 @@ class InMemoryRelationalStore:
         if not part:
             return []
         q = np.asarray(query_vec, dtype=np.float32)
-        scored: list[tuple[str, float]] = []
-        for (tt, tid), rec in part.items():
-            if tt != target_type or not rec.is_active:
-                continue
-            if rel_type_hints and rec.type_filter_code not in rel_type_hints:
-                continue
-            if not predicate.allow_graph_or_fact(
-                rec.visibility_tier, rec.owner_org_codes, rec.acl_roles
-            ):
-                continue
-            sim = float(np.dot(np.asarray(rec.embedding, dtype=np.float32), q))
-            scored.append((tid, sim))
-        scored.sort(key=lambda x: x[1], reverse=True)
-        return scored[:limit]
+        recs, mat = self._get_graph_vec_matrix(model_id, target_type, part)
+        if not recs:
+            return []
+        hint_set = set(rel_type_hints) if rel_type_hints else None
+        acl_memo: dict[tuple[str, tuple[str, ...], tuple[str, ...]], bool] = {}
+
+        if mat is not None and mat.shape[1] == q.shape[0]:
+            sims = (mat @ q).tolist()
+            scored: list[tuple[str, float]] = []
+            for rec, sim in zip(recs, sims):
+                if not rec.is_active:
+                    continue
+                if hint_set is not None and rec.type_filter_code not in hint_set:
+                    continue
+                akey = (rec.visibility_tier, tuple(rec.owner_org_codes), tuple(rec.acl_roles))
+                allowed = acl_memo.get(akey)
+                if allowed is None:
+                    allowed = predicate.allow_graph_or_fact(
+                        rec.visibility_tier, rec.owner_org_codes, rec.acl_roles
+                    )
+                    acl_memo[akey] = allowed
+                if allowed:
+                    scored.append((rec.target_id, float(sim)))
+        else:
+            scored = []
+            for rec in recs:
+                if not rec.is_active:
+                    continue
+                if hint_set is not None and rec.type_filter_code not in hint_set:
+                    continue
+                if not predicate.allow_graph_or_fact(
+                    rec.visibility_tier, rec.owner_org_codes, rec.acl_roles
+                ):
+                    continue
+                sim = float(np.dot(np.asarray(rec.embedding, dtype=np.float32), q))
+                scored.append((rec.target_id, sim))
+
+        if len(scored) <= limit:
+            scored.sort(key=lambda x: x[1], reverse=True)
+            return scored
+        return heapq.nlargest(limit, scored, key=lambda x: x[1])
 
     async def search_communities(
         self,
@@ -1639,8 +2123,38 @@ class InMemoryGraphStore:
     def __init__(self) -> None:
         self.nodes: dict[str, dict[str, Any]] = {}
         self.merged_into: dict[str, str] = {}
-        self.active_edges: dict[str, GraphEdgeView] = {}
-        self.hist_edges: dict[str, GraphEdgeView] = {}
+        self.active_edges: dict[str, GraphEdgeView] = _TrackedDict()
+        self.hist_edges: dict[str, GraphEdgeView] = _TrackedDict()
+        self._active_adj_stamp: tuple[int, int] = (-1, -1)
+        self._out_adj: dict[str, set[str]] = {}
+        self._in_adj: dict[str, set[str]] = {}
+        self._hist_adj_stamp: tuple[int, int] = (-1, -1)
+        self._hist_by_ent: dict[str, set[str]] = {}
+
+    def _ensure_active_adj(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        ver = getattr(self.active_edges, "ver", -1)
+        stamp = (ver, len(self.active_edges))
+        if ver != -1 and self._active_adj_stamp == stamp:
+            return self._out_adj, self._in_adj
+        self._out_adj.clear()
+        self._in_adj.clear()
+        for fid, e in self.active_edges.items():
+            self._out_adj.setdefault(e.subj_entity_id, set()).add(fid)
+            self._in_adj.setdefault(e.obj_entity_id, set()).add(fid)
+        self._active_adj_stamp = stamp
+        return self._out_adj, self._in_adj
+
+    def _ensure_hist_adj(self) -> dict[str, set[str]]:
+        ver = getattr(self.hist_edges, "ver", -1)
+        stamp = (ver, len(self.hist_edges))
+        if ver != -1 and self._hist_adj_stamp == stamp:
+            return self._hist_by_ent
+        self._hist_by_ent.clear()
+        for fid, e in self.hist_edges.items():
+            self._hist_by_ent.setdefault(e.subj_entity_id, set()).add(fid)
+            self._hist_by_ent.setdefault(e.obj_entity_id, set()).add(fid)
+        self._hist_adj_stamp = stamp
+        return self._hist_by_ent
 
     def _max_stored_edge_lsn(self, fact_id: str) -> str:
         a = self.active_edges.get(fact_id)
@@ -1696,9 +2210,19 @@ class InMemoryGraphStore:
                 nid,
                 {"entity_id": nid, "lsn_hex": ZERO_LSN_HEX, "entity_status": "PROVISIONAL"},
             )
-        self.hist_edges.pop(fid, None)
+        prev_hist_stamp = (getattr(self.hist_edges, "ver", -1), len(self.hist_edges))
+        old_hist = self.hist_edges.pop(fid, None)
+        if old_hist is not None and self._hist_adj_stamp == prev_hist_stamp and prev_hist_stamp[0] != -1:
+            for heid in (old_hist.subj_entity_id, old_hist.obj_entity_id):
+                hs = self._hist_by_ent.get(heid)
+                if hs:
+                    hs.discard(fid)
+            self._hist_adj_stamp = (getattr(self.hist_edges, "ver", -1), len(self.hist_edges))
+
+        prev_act_stamp = (getattr(self.active_edges, "ver", -1), len(self.active_edges))
+        old_act = self.active_edges.get(fid)
         vf = payload["valid_from"]
-        self.active_edges[fid] = GraphEdgeView(
+        new_edge = GraphEdgeView(
             fact_id=fid,
             subj_entity_id=payload["subj_entity_id"],
             obj_entity_id=payload["obj_entity_id"],
@@ -1718,6 +2242,18 @@ class InMemoryGraphStore:
             bucket_id=int(payload.get("bucket_id", compute_bucket_id(fid))),
             is_historical=False,
         )
+        self.active_edges[fid] = new_edge
+        if self._active_adj_stamp == prev_act_stamp and prev_act_stamp[0] != -1:
+            if old_act is not None:
+                so = self._out_adj.get(old_act.subj_entity_id)
+                if so:
+                    so.discard(fid)
+                si = self._in_adj.get(old_act.obj_entity_id)
+                if si:
+                    si.discard(fid)
+            self._out_adj.setdefault(new_edge.subj_entity_id, set()).add(fid)
+            self._in_adj.setdefault(new_edge.obj_entity_id, set()).add(fid)
+            self._active_adj_stamp = (getattr(self.active_edges, "ver", -1), len(self.active_edges))
         return True
 
     async def apply_fact_archive(
@@ -1727,8 +2263,17 @@ class InMemoryGraphStore:
         max_lsn = self._max_stored_edge_lsn(fid)
         if not (lsn_hex > max_lsn or (force_overwrite and lsn_hex == max_lsn)):
             return False
+        prev_act_stamp = (getattr(self.active_edges, "ver", -1), len(self.active_edges))
         if payload.get("rel_type") == "*" or "subj_entity_id" not in payload:
             removed = self.active_edges.pop(fid, None)
+            if removed is not None and self._active_adj_stamp == prev_act_stamp and prev_act_stamp[0] != -1:
+                so = self._out_adj.get(removed.subj_entity_id)
+                if so:
+                    so.discard(fid)
+                si = self._in_adj.get(removed.obj_entity_id)
+                if si:
+                    si.discard(fid)
+                self._active_adj_stamp = (getattr(self.active_edges, "ver", -1), len(self.active_edges))
             if fid in self.hist_edges:
                 self.hist_edges[fid].is_masked = True
                 self.hist_edges[fid].lsn_hex = lsn_hex
@@ -1739,10 +2284,21 @@ class InMemoryGraphStore:
                 nid,
                 {"entity_id": nid, "lsn_hex": ZERO_LSN_HEX, "entity_status": "PROVISIONAL"},
             )
-        self.active_edges.pop(fid, None)
+        removed = self.active_edges.pop(fid, None)
+        if removed is not None and self._active_adj_stamp == prev_act_stamp and prev_act_stamp[0] != -1:
+            so = self._out_adj.get(removed.subj_entity_id)
+            if so:
+                so.discard(fid)
+            si = self._in_adj.get(removed.obj_entity_id)
+            if si:
+                si.discard(fid)
+            self._active_adj_stamp = (getattr(self.active_edges, "ver", -1), len(self.active_edges))
+
+        prev_hist_stamp = (getattr(self.hist_edges, "ver", -1), len(self.hist_edges))
+        old_hist = self.hist_edges.get(fid)
         vf = payload["valid_from"]
         vt = payload.get("valid_to")
-        self.hist_edges[fid] = GraphEdgeView(
+        new_hist = GraphEdgeView(
             fact_id=fid,
             subj_entity_id=payload["subj_entity_id"],
             obj_entity_id=payload["obj_entity_id"],
@@ -1762,17 +2318,33 @@ class InMemoryGraphStore:
             bucket_id=int(payload.get("bucket_id", compute_bucket_id(fid))),
             is_historical=True,
         )
+        self.hist_edges[fid] = new_hist
+        if self._hist_adj_stamp == prev_hist_stamp and prev_hist_stamp[0] != -1:
+            if old_hist is not None:
+                for heid in (old_hist.subj_entity_id, old_hist.obj_entity_id):
+                    hs = self._hist_by_ent.get(heid)
+                    if hs:
+                        hs.discard(fid)
+            self._hist_by_ent.setdefault(new_hist.subj_entity_id, set()).add(fid)
+            self._hist_by_ent.setdefault(new_hist.obj_entity_id, set()).add(fid)
+            self._hist_adj_stamp = (getattr(self.hist_edges, "ver", -1), len(self.hist_edges))
         return True
 
     async def get_active_degrees(self, entity_ids: list[str]) -> dict[str, int]:
         # Counts ONLY the 8 active native relation groups, never :HIST_REL
-        counts = {eid: 0 for eid in entity_ids}
-        target_set = set(entity_ids)
-        for e in self.active_edges.values():
-            if e.subj_entity_id in target_set:
-                counts[e.subj_entity_id] += 1
-            if e.obj_entity_id in target_set and e.obj_entity_id != e.subj_entity_id:
-                counts[e.obj_entity_id] += 1
+        out_adj, in_adj = self._ensure_active_adj()
+        counts: dict[str, int] = {}
+        for eid in entity_ids:
+            o_set = out_adj.get(eid)
+            i_set = in_adj.get(eid)
+            if not o_set and not i_set:
+                counts[eid] = 0
+            elif not i_set:
+                counts[eid] = len(o_set)  # type: ignore[arg-type]
+            elif not o_set:
+                counts[eid] = len(i_set)
+            else:
+                counts[eid] = len(o_set | i_set)
         return counts
 
     async def traverse_active_subgraph(
@@ -1791,6 +2363,7 @@ class InMemoryGraphStore:
             allowed_rels: set[str] | None = set(rel_types)
         else:
             allowed_rels = None
+        out_adj, in_adj = self._ensure_active_adj()
         frontier = set(start_entity_ids)
         visited = set(start_entity_ids)
         collected: dict[str, GraphEdgeView] = {}
@@ -1810,25 +2383,41 @@ class InMemoryGraphStore:
                 break
 
             next_frontier: set[str] = set()
-            for edge in self.active_edges.values():
-                if allowed_rels is not None and edge.rel_type not in allowed_rels:
-                    continue
-                if not predicate.allow_graph_or_fact(
-                    edge.effective_visibility_tier,
-                    edge.owner_org_codes,
-                    edge.effective_acl_roles,
-                ):
-                    continue
-                neighbor: str | None = None
-                if direction in ("OUTBOUND", "BOTH") and edge.subj_entity_id in normal_frontier:
-                    neighbor = edge.obj_entity_id
-                elif direction in ("INBOUND", "BOTH") and edge.obj_entity_id in normal_frontier:
-                    neighbor = edge.subj_entity_id
-                if neighbor is not None:
-                    collected.setdefault(edge.fact_id, copy.deepcopy(edge))
-                    if neighbor not in visited:
-                        visited.add(neighbor)
-                        next_frontier.add(neighbor)
+            for nid in normal_frontier:
+                if direction in ("OUTBOUND", "BOTH"):
+                    for fid in out_adj.get(nid, ()):
+                        edge = self.active_edges.get(fid)
+                        if edge is None:
+                            continue
+                        if allowed_rels is not None and edge.rel_type not in allowed_rels:
+                            continue
+                        if not predicate.allow_graph_or_fact(
+                            edge.effective_visibility_tier,
+                            edge.owner_org_codes,
+                            edge.effective_acl_roles,
+                        ):
+                            continue
+                        collected.setdefault(fid, copy.deepcopy(edge))
+                        if edge.obj_entity_id not in visited:
+                            visited.add(edge.obj_entity_id)
+                            next_frontier.add(edge.obj_entity_id)
+                if direction in ("INBOUND", "BOTH"):
+                    for fid in in_adj.get(nid, ()):
+                        edge = self.active_edges.get(fid)
+                        if edge is None:
+                            continue
+                        if allowed_rels is not None and edge.rel_type not in allowed_rels:
+                            continue
+                        if not predicate.allow_graph_or_fact(
+                            edge.effective_visibility_tier,
+                            edge.owner_org_codes,
+                            edge.effective_acl_roles,
+                        ):
+                            continue
+                        collected.setdefault(fid, copy.deepcopy(edge))
+                        if edge.subj_entity_id not in visited:
+                            visited.add(edge.subj_entity_id)
+                            next_frontier.add(edge.subj_entity_id)
 
             if next_frontier and (_hop + 1 < max_hops):
                 ndegs = await self.get_active_degrees(list(next_frontier))
@@ -1867,30 +2456,35 @@ class InMemoryGraphStore:
             allowed_rels = None
         peers = set(peer_entity_ids[:50])
         hubs = set(hub_entity_ids)
+        out_adj, in_adj = self._ensure_active_adj()
 
-        visible_edges = [
-            e
-            for e in self.active_edges.values()
-            if (allowed_rels is None or e.rel_type in allowed_rels)
-            and predicate.allow_graph_or_fact(
-                e.effective_visibility_tier, e.owner_org_codes, e.effective_acl_roles
-            )
-        ]
+        def _incident_visible(nid: str) -> list[tuple[str, GraphEdgeView]]:
+            fids = (out_adj.get(nid) or set()) | (in_adj.get(nid) or set())
+            res: list[tuple[str, GraphEdgeView]] = []
+            for fid in fids:
+                e = self.active_edges.get(fid)
+                if e is None:
+                    continue
+                if allowed_rels is not None and e.rel_type not in allowed_rels:
+                    continue
+                if not predicate.allow_graph_or_fact(
+                    e.effective_visibility_tier, e.owner_org_codes, e.effective_acl_roles
+                ):
+                    continue
+                nbr = e.obj_entity_id if e.subj_entity_id == nid else e.subj_entity_id
+                res.append((nbr, e))
+            return res
 
-        # Build undirected adjacency for visible edges
-        inc: dict[str, list[tuple[str, GraphEdgeView]]] = {}
-        for e in visible_edges:
-            inc.setdefault(e.subj_entity_id, []).append((e.obj_entity_id, e))
-            if e.obj_entity_id != e.subj_entity_id:
-                inc.setdefault(e.obj_entity_id, []).append((e.subj_entity_id, e))
-
+        peer_inc: dict[str, list[tuple[str, GraphEdgeView]]] = {
+            p: _incident_visible(p) for p in peers
+        }
         hit_edges: dict[str, GraphEdgeView] = {}
         bridge_fids: set[str] = set()
 
         # 1-hop direct peer <-> hub (limit 100)
         one_hop_cnt = 0
         for p in peers:
-            for nbr, edge in inc.get(p, []):
+            for nbr, edge in peer_inc[p]:
                 if nbr in hubs:
                     hit_edges[edge.fact_id] = copy.deepcopy(edge)
                     one_hop_cnt += 1
@@ -1906,18 +2500,23 @@ class InMemoryGraphStore:
         cand_mids = {
             nbr
             for p in peers
-            for nbr, _ in inc.get(p, [])
+            for nbr, _ in peer_inc[p]
             if nbr not in peers and nbr not in hubs
         }
         mid_degs = await self.get_active_degrees(list(cand_mids))
+        mid_inc_cache: dict[str, list[tuple[str, GraphEdgeView]]] = {}
         two_hop_cnt = 0
         for p in peers:
-            for mid, ra in inc.get(p, []):
+            for mid, ra in peer_inc[p]:
                 if mid in peers or mid in hubs:
                     continue
                 if mid_degs.get(mid, 0) >= supernode_degree_threshold:
                     continue
-                for nbr2, rb in inc.get(mid, []):
+                m_edges = mid_inc_cache.get(mid)
+                if m_edges is None:
+                    m_edges = _incident_visible(mid)
+                    mid_inc_cache[mid] = m_edges
+                for nbr2, rb in m_edges:
                     if nbr2 in hubs:
                         hit_edges[ra.fact_id] = copy.deepcopy(ra)
                         hit_edges[rb.fact_id] = copy.deepcopy(rb)
@@ -1946,13 +2545,17 @@ class InMemoryGraphStore:
             allowed_rels: set[str] | None = set(rel_types)
         else:
             allowed_rels = None
+        out_adj, in_adj = self._ensure_active_adj()
+        fids = (out_adj.get(hub_entity_id) or set()) | (in_adj.get(hub_entity_id) or set())
         cands = [
-            copy.deepcopy(e)
-            for e in self.active_edges.values()
-            if (e.subj_entity_id == hub_entity_id or e.obj_entity_id == hub_entity_id)
-            and (allowed_rels is None or e.rel_type in allowed_rels)
+            copy.deepcopy(self.active_edges[fid])
+            for fid in fids
+            if fid in self.active_edges
+            and (allowed_rels is None or self.active_edges[fid].rel_type in allowed_rels)
             and predicate.allow_graph_or_fact(
-                e.effective_visibility_tier, e.owner_org_codes, e.effective_acl_roles
+                self.active_edges[fid].effective_visibility_tier,
+                self.active_edges[fid].owner_org_codes,
+                self.active_edges[fid].effective_acl_roles,
             )
         ]
         cands.sort(key=lambda e: (e.authority_rank, e.confidence), reverse=True)
@@ -1965,16 +2568,24 @@ class InMemoryGraphStore:
         rel_types: list[str] | None,
         predicate: SecurityFilterPredicate,
     ) -> list[str]:
-        sset = set(seed_entity_ids)
         if rel_types:
             if any(not is_safe_rel_type(r) for r in rel_types):
                 raise ValueError(f"Disallowed relation type in {rel_types!r}")
             allowed_rels: set[str] | None = set(rel_types)
         else:
             allowed_rels = None
+        out_adj, in_adj = self._ensure_active_adj()
+        hist_adj = self._ensure_hist_adj()
+        act_fids: set[str] = set()
+        hist_fids: set[str] = set()
+        for sid in seed_entity_ids:
+            act_fids.update(out_adj.get(sid, ()))
+            act_fids.update(in_adj.get(sid, ()))
+            hist_fids.update(hist_adj.get(sid, ()))
         fids: set[str] = set()
-        for edge in (*self.active_edges.values(), *self.hist_edges.values()):
-            if edge.subj_entity_id not in sset and edge.obj_entity_id not in sset:
+        for fid in act_fids:
+            edge = self.active_edges.get(fid)
+            if edge is None:
                 continue
             if allowed_rels is not None and edge.rel_type not in allowed_rels:
                 continue
@@ -1984,7 +2595,20 @@ class InMemoryGraphStore:
                 edge.effective_visibility_tier, edge.owner_org_codes, edge.effective_acl_roles
             ):
                 continue
-            fids.add(edge.fact_id)
+            fids.add(fid)
+        for fid in hist_fids:
+            edge = self.hist_edges.get(fid)
+            if edge is None:
+                continue
+            if allowed_rels is not None and edge.rel_type not in allowed_rels:
+                continue
+            if edge.valid_from > as_of_valid_date:
+                continue
+            if not predicate.allow_graph_or_fact(
+                edge.effective_visibility_tier, edge.owner_org_codes, edge.effective_acl_roles
+            ):
+                continue
+            fids.add(fid)
         return list(fids)
 
     async def scan_active_edge_bucket_fingerprints(

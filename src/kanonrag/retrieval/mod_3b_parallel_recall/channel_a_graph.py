@@ -118,6 +118,7 @@ class ChannelAGraphRecall:
             hits = await self._relational.search_entities_lexical(
                 m_name, entity_type=m_type, limit=10
             )
+            mention_cands: list[tuple[EntityRecord, str, float]] = []
             for ent, lscore in hits:
                 if not await self.is_entity_visible(ent, plan.security_predicate):
                     continue
@@ -147,10 +148,17 @@ class ChannelAGraphRecall:
                     m_name in public_safe_aliases
                 )
                 src = "EXACT" if is_exact else "TRGM"
+                mention_cands.append((safe_ent, src, 1.0 if is_exact else lscore))
+
+            # When a mention hits visible EXACT entities, do not pollute seeds with fuzzy TRGM siblings
+            if any(src == "EXACT" for _, src, _ in mention_cands):
+                mention_cands = [mc for mc in mention_cands if mc[1] == "EXACT"]
+
+            for safe_ent, src, eff_score in mention_cands:
                 prev = bundle.seed_candidates.get(safe_ent.entity_id)
-                if prev is None or (src == "EXACT" and prev.source != "EXACT") or lscore > prev.score:
+                if prev is None or (src == "EXACT" and prev.source != "EXACT") or eff_score > prev.score:
                     bundle.seed_candidates[safe_ent.entity_id] = CandidateEntitySeed(
-                        entity=safe_ent, source=src, score=1.0 if is_exact else lscore
+                        entity=safe_ent, source=src, score=eff_score
                     )
                 bundle.entities[safe_ent.entity_id] = safe_ent
 

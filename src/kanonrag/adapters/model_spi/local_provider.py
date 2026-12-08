@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -41,26 +42,32 @@ def _extract_ngrams(text: str) -> list[str]:
     return feats
 
 
+@lru_cache(maxsize=65536)
+def _hash_ngram_slot(feat: str, salt64: bytes, dimensions: int) -> tuple[int, float]:
+    digest = hashlib.blake2b(feat.encode("utf-8"), key=salt64, digest_size=8).digest()
+    h = int.from_bytes(digest, "little")
+    idx = h % dimensions
+    sign = 1.0 if ((h >> 32) & 1) == 0 else -1.0
+    return idx, sign
+
+
 class LocalModelSPIProvider:
     """Deterministic local implementation of the 4 `/spi/v1/*` model interfaces."""
 
     def embed(self, texts: list[str], model_id: str, dimensions: int = 1024) -> list[list[float]]:
         out: list[list[float]] = []
-        salt = model_id.encode("utf-8")
+        salt64 = model_id.encode("utf-8")[:64]
         for text in texts:
             vec = np.zeros(dimensions, dtype=np.float64)
             for feat in _extract_ngrams(text):
-                digest = hashlib.blake2b(feat.encode("utf-8"), key=salt[:64], digest_size=8).digest()
-                h = int.from_bytes(digest, "little")
-                idx = h % dimensions
-                sign = 1.0 if ((h >> 32) & 1) == 0 else -1.0
+                idx, sign = _hash_ngram_slot(feat, salt64, dimensions)
                 vec[idx] += sign
             norm = float(np.linalg.norm(vec))
             if norm < 1e-12:
                 vec[0] = 1.0
                 norm = 1.0
             vec /= norm
-            out.append([round(float(x), 7) for x in vec])
+            out.append(np.round(vec, 7).tolist())
         return out
 
     def rerank(
