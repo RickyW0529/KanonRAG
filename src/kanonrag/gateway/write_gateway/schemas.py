@@ -155,6 +155,14 @@ class BatchEntityInput(BaseModel):
     risk_status: str = Field(default="正常", max_length=32)
     entity_status: Literal["VERIFIED", "PROVISIONAL"] | None = None
 
+    @field_validator("entity_id")
+    @classmethod
+    def _normalize_optional_entity_id(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        stripped = v.strip()
+        return stripped or None
+
     @field_validator("canonical_name")
     @classmethod
     def _forbid_internal_canonical_name(cls, v: str) -> str:
@@ -220,9 +228,7 @@ class BatchEntityInput(BaseModel):
             if not (self.entity_id and self.entity_id.strip()):
                 raise ValueError(f"entity_id is required when entity_type is {self.entity_type!r}")
         if self.entity_type in ("Company", "Person"):
-            is_uncertified_new = self.cert_no is None and not (
-                self.entity_id and self.entity_id.strip()
-            )
+            is_uncertified_new = self.cert_no is None and not self.entity_id
             if is_uncertified_new:
                 if self.entity_status == "VERIFIED":
                     raise ValueError(
@@ -260,6 +266,14 @@ class BatchFactInput(BaseModel):
     effective_visibility_tier: str = "PUBLIC_FULL"
     owner_org_codes: list[str] = Field(default_factory=list)
     effective_acl_roles: list[str] = Field(default_factory=list)
+
+    @field_validator("subj_entity_id", "obj_entity_id")
+    @classmethod
+    def _normalize_optional_endpoint_id(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        stripped = v.strip()
+        return stripped or None
 
     @field_validator("subj_cert_no", "obj_cert_no")
     @classmethod

@@ -2282,7 +2282,9 @@ async def execute_entity_merge_or_split_in_tx(
             s_sp_dids: list[str] = []
             s_sp_dmap: dict[str, DocumentRecord] = {}
             if s_ent.entity_type in ("PolicyDoc", "Clause"):
-                await resolve_policy_backing_doc_in_tx(tx, s_probe_sp)
+                await resolve_policy_backing_doc_in_tx(
+                    tx, s_probe_sp, related_facts=src_mig_facts
+                )
                 s_sp_dids = extract_policy_doc_ids(s_probe_sp.normalized_aliases)
                 s_sp_dmap = {
                     did: d
@@ -2431,9 +2433,9 @@ async def execute_entity_merge_or_split_in_tx(
                     )
                     if stub_owners:
                         s_prov_owned = set(stub_owners) == {caller_org}
-                    elif src_mig_facts:
+                    elif eval_src_mig_facts:
                         if not src_has_unm_pub:
-                            chk_pool = src_unm if src_unm else src_mig_facts
+                            chk_pool = src_unm if src_unm else eval_src_mig_facts
                             s_prov_owned = any(
                                 [
                                     await does_org_own_fact_in_tx(tx, sf, caller_org)
@@ -2444,7 +2446,7 @@ async def execute_entity_merge_or_split_in_tx(
                             s_prov_owned = all(
                                 [
                                     await does_org_own_fact_in_tx(tx, sf, caller_org)
-                                    for sf in src_mig_facts
+                                    for sf in eval_src_mig_facts
                                 ]
                             )
                     else:
@@ -3454,16 +3456,25 @@ async def _prepare_review_endpoint_in_tx(
                     message="Cross-org non-public PROVISIONAL entity reference forbidden in review",
                 )
             return res_found_id, None
-        in_pending_cert = next(
+        in_pending_pe = next(
             (
-                pe.entity_id
+                pe
                 for pe in pending_map.values()
                 if pe.entity_type == etype and pe.cert_no_hmac == hmac_hex
             ),
             None,
         )
-        if in_pending_cert is not None:
-            return in_pending_cert, None
+        if in_pending_pe is not None:
+            if (
+                norm_name
+                and norm_name != in_pending_pe.canonical_name
+                and not has_internal_alias_prefix(norm_name)
+                and norm_name not in in_pending_pe.normalized_aliases
+            ):
+                in_pending_pe.normalized_aliases = sorted(
+                    {*in_pending_pe.normalized_aliases, norm_name}
+                )
+            return in_pending_pe.entity_id, None
         while eid in pending_map or await tx.get_entity(eid) is not None:
             eid = f"ent_{uuid7_hex()}"
         ent = EntityRecord(

@@ -81,7 +81,10 @@ from kanonrag.ingestion.mod_1a_tx_writer.governance import (
 from kanonrag.ingestion.mod_1a_tx_writer.governance import (
     extract_sensitive_stems as _extract_sensitive_stems,
 )
-from kanonrag.ingestion.mod_1a_tx_writer.idempotency import IdempotencyGuard
+from kanonrag.ingestion.mod_1a_tx_writer.idempotency import (
+    IdempotencyGuard,
+    is_retryable_active_cert_conflict,
+)
 from kanonrag.storage.ports.interfaces import (
     EventBusPort,
     ObjectStorePort,
@@ -1645,7 +1648,12 @@ class Mod1ATransactionService:
                     cert_hmac: str | None = None
                     cert_cipher: bytes | None = None
                     cert_masked: str | None = None
-                    raw_eid = e_in.get("entity_id")
+                    raw_eid_val = e_in.get("entity_id")
+                    raw_eid = (
+                        raw_eid_val.strip() or None
+                        if isinstance(raw_eid_val, str)
+                        else None
+                    )
                     eid = raw_eid
 
                     try:
@@ -2195,7 +2203,12 @@ class Mod1ATransactionService:
                 # 2. Resolve fact endpoints (including inline cert_no references to batch or DB entities)
                 cand_facts: list[CandidateFactInput] = []
                 for f_in in raw_facts:
-                    s_id = f_in.get("subj_entity_id")
+                    raw_s_id = f_in.get("subj_entity_id")
+                    s_id = (
+                        raw_s_id.strip() or None
+                        if isinstance(raw_s_id, str)
+                        else None
+                    )
                     s_cert = f_in.get("subj_cert_no")
                     s_type = f_in.get("subj_entity_type")
                     if not s_id:
@@ -2270,7 +2283,12 @@ class Mod1ATransactionService:
                                 trace_id=ctx.trace_id,
                             )
 
-                    o_id = f_in.get("obj_entity_id")
+                    raw_o_id = f_in.get("obj_entity_id")
+                    o_id = (
+                        raw_o_id.strip() or None
+                        if isinstance(raw_o_id, str)
+                        else None
+                    )
                     o_cert = f_in.get("obj_cert_no")
                     o_type = f_in.get("obj_entity_type")
                     if not o_id:
@@ -2744,6 +2762,28 @@ class Mod1ATransactionService:
         self, batch: InternalIngestionCommitBatch
     ) -> str:
         """Internal callback from MOD-1B saving chunks, deactivating stale chunks, and writing disambiguated facts."""
+        max_attempts = 3
+        for attempt in range(max_attempts):
+            work_batch = copy.deepcopy(batch)
+            try:
+                commit_lsn = await self._commit_internal_ingestion_batch_once(work_batch)
+                if (
+                    batch.completed_step_journal is not None
+                    and work_batch.completed_step_journal is not None
+                ):
+                    batch.completed_step_journal.artifact_payload = (
+                        work_batch.completed_step_journal.artifact_payload
+                    )
+                return commit_lsn
+            except Exception as exc:
+                if attempt + 1 < max_attempts and is_retryable_active_cert_conflict(exc):
+                    continue
+                raise
+        raise RuntimeError("Unreachable internal batch retry exit")
+
+    async def _commit_internal_ingestion_batch_once(
+        self, batch: InternalIngestionCommitBatch
+    ) -> str:
         ontology_rules = await self._relational.list_active_ontology_rules()
         tx_now = datetime.now(UTC)
         op_counter = TxOpCounter()
@@ -2852,6 +2892,31 @@ class Mod1ATransactionService:
                         ent.normalized_aliases
                     )
                 if ent.entity_type in ("Company", "Person") and ent.cert_no_hmac is not None:
+                    in_batch_cert_eid = batch_cert_hmac_to_eid.get(
+                        (ent.entity_type, ent.cert_no_hmac)
+                    )
+                    if in_batch_cert_eid is not None:
+                        if ent.entity_id != in_batch_cert_eid:
+                            batch_entity_remap[ent.entity_id] = in_batch_cert_eid
+                        if in_batch_cert_eid in batch_ents_by_id:
+                            cur_b_ent = batch_ents_by_id[in_batch_cert_eid]
+                            extra_b_al = [
+                                a
+                                for a in ent.normalized_aliases
+                                if not has_internal_alias_prefix(a)
+                            ]
+                            if (
+                                ent.canonical_name
+                                and ent.canonical_name != cur_b_ent.canonical_name
+                                and not has_internal_alias_prefix(ent.canonical_name)
+                            ):
+                                extra_b_al.append(ent.canonical_name)
+                            cur_b_ent.normalized_aliases = sorted(
+                                {*cur_b_ent.normalized_aliases, *extra_b_al}
+                            )
+                        involved_eids.add(in_batch_cert_eid)
+                        continue
+
                     found_cert = await tx.find_entity_by_cert_hmac(
                         ent.entity_type, ent.cert_no_hmac
                     )
@@ -2904,7 +2969,8 @@ class Mod1ATransactionService:
                         batch_cert_hmac_to_eid[(ent.entity_type, ent.cert_no_hmac)] = real_eid
                         if ent.entity_id != real_eid:
                             batch_entity_remap[ent.entity_id] = real_eid
-                        if real_ent is not None and real_eid != ent.entity_id:
+                        base_real = batch_ents_by_id.get(real_eid) or real_ent
+                        if base_real is not None:
                             extra_pub_al = [
                                 a
                                 for a in ent.normalized_aliases
@@ -2912,7 +2978,7 @@ class Mod1ATransactionService:
                             ]
                             if (
                                 ent.canonical_name
-                                and ent.canonical_name != real_ent.canonical_name
+                                and ent.canonical_name != base_real.canonical_name
                                 and not has_internal_alias_prefix(ent.canonical_name)
                             ):
                                 extra_pub_al.append(ent.canonical_name)
@@ -2920,13 +2986,13 @@ class Mod1ATransactionService:
                                 {
                                     *(
                                         a
-                                        for a in real_ent.normalized_aliases
+                                        for a in base_real.normalized_aliases
                                         if not has_internal_alias_prefix(a)
                                     ),
                                     *extra_pub_al,
                                 }
                             )
-                            remapped_real = copy.deepcopy(real_ent)
+                            remapped_real = copy.deepcopy(base_real)
                             remapped_real.normalized_aliases = merged_ver_al
                             batch_ents_by_id[real_eid] = remapped_real
                         else:
@@ -2935,36 +3001,12 @@ class Mod1ATransactionService:
                         effective_batch_ent_ids.append(real_eid)
                         continue
 
-                    in_batch_cert_eid = batch_cert_hmac_to_eid.get(
-                        (ent.entity_type, ent.cert_no_hmac)
-                    )
-                    if in_batch_cert_eid is not None:
-                        if ent.entity_id != in_batch_cert_eid:
-                            batch_entity_remap[ent.entity_id] = in_batch_cert_eid
-                        if in_batch_cert_eid in batch_ents_by_id:
-                            cur_b_ent = batch_ents_by_id[in_batch_cert_eid]
-                            extra_b_al = [
-                                a
-                                for a in ent.normalized_aliases
-                                if not has_internal_alias_prefix(a)
-                            ]
-                            if (
-                                ent.canonical_name
-                                and ent.canonical_name != cur_b_ent.canonical_name
-                                and not has_internal_alias_prefix(ent.canonical_name)
-                            ):
-                                extra_b_al.append(ent.canonical_name)
-                            cur_b_ent.normalized_aliases = sorted(
-                                {*cur_b_ent.normalized_aliases, *extra_b_al}
-                            )
-                        involved_eids.add(in_batch_cert_eid)
-                        continue
-
                     existing_cert_slot = await tx.get_entity(ent.entity_id)
                     target_ver_eid = ent.entity_id
                     if (
                         existing_cert_slot is not None
                         or target_ver_eid in pending_new_batch_ents
+                        or target_ver_eid.startswith("ent_prov_")
                     ):
                         target_ver_eid = f"ent_{uuid7_hex()}"
                         while (
@@ -3262,6 +3304,11 @@ class Mod1ATransactionService:
                             else EntityType.COMPANY.value
                         )
                         iso_p_eid = make_entity_id(iso_p_type)
+                        while (
+                            iso_p_eid in pending_new_batch_ents
+                            or await tx.get_entity(iso_p_eid) is not None
+                        ):
+                            iso_p_eid = make_entity_id(iso_p_type)
                         iso_p_ent = EntityRecord(
                             entity_id=iso_p_eid,
                             entity_type=iso_p_type,
@@ -3298,6 +3345,7 @@ class Mod1ATransactionService:
                 effective_batch_ent_ids.append(ent.entity_id)
 
             filtered_batch_facts: list[CandidateFactInput] = []
+            fact_policy_mismatch_remap: dict[tuple[str, str], str] = {}
             for cf in batch.facts:
                 if not cf.submitter_org_code:
                     cf.submitter_org_code = doc.org_code
@@ -3350,23 +3398,28 @@ class Mod1ATransactionService:
                             )
                         )
                         if (orig_disallowed or res_disallowed) and ep_ent is not None:
-                            if orig_ep in batch_entity_remap:
-                                resolved_ep = batch_entity_remap[orig_ep]
-                            else:
-                                iso_etype = (
-                                    EntityType.CLAUSE.value
-                                    if (
-                                        ep_ent.entity_type == EntityType.CLAUSE.value
-                                        or (
-                                            policy_type_mismatch
-                                            and (
-                                                allowed_ep_types == [EntityType.CLAUSE.value]
-                                                or orig_ep.startswith("ent_cls_")
-                                            )
+                            iso_etype = (
+                                EntityType.CLAUSE.value
+                                if (
+                                    ep_ent.entity_type == EntityType.CLAUSE.value
+                                    or (
+                                        policy_type_mismatch
+                                        and (
+                                            allowed_ep_types == [EntityType.CLAUSE.value]
+                                            or orig_ep.startswith("ent_cls_")
                                         )
                                     )
-                                    else EntityType.POLICY_DOC.value
                                 )
+                                else EntityType.POLICY_DOC.value
+                            )
+                            if not policy_type_mismatch and orig_ep in batch_entity_remap:
+                                resolved_ep = batch_entity_remap[orig_ep]
+                            elif (
+                                policy_type_mismatch
+                                and (orig_ep, iso_etype) in fact_policy_mismatch_remap
+                            ):
+                                resolved_ep = fact_policy_mismatch_remap[(orig_ep, iso_etype)]
+                            else:
                                 safe_iso_name = (
                                     raw_orig_ent.canonical_name
                                     if (
@@ -3424,8 +3477,11 @@ class Mod1ATransactionService:
                                     created_at=tx_now,
                                     updated_at=tx_now,
                                 )
-                                batch_entity_remap[orig_ep] = iso_eid
-                                batch_entity_remap[raw_cf_ep] = iso_eid
+                                if policy_type_mismatch:
+                                    fact_policy_mismatch_remap[(orig_ep, iso_etype)] = iso_eid
+                                else:
+                                    batch_entity_remap[orig_ep] = iso_eid
+                                    batch_entity_remap[raw_cf_ep] = iso_eid
                                 pending_new_batch_ents[iso_eid] = iso_ent
                                 batch_ents_by_id[iso_eid] = iso_ent
                                 effective_batch_ent_ids.append(iso_eid)
@@ -3462,6 +3518,11 @@ class Mod1ATransactionService:
                                     )
                                 )
                                 iso_p_eid = make_entity_id(iso_p_type)
+                                while (
+                                    iso_p_eid in pending_new_batch_ents
+                                    or await tx.get_entity(iso_p_eid) is not None
+                                ):
+                                    iso_p_eid = make_entity_id(iso_p_type)
                                 iso_p_ent = EntityRecord(
                                     entity_id=iso_p_eid,
                                     entity_type=iso_p_type,
@@ -3482,6 +3543,7 @@ class Mod1ATransactionService:
                                     updated_at=tx_now,
                                 )
                                 batch_entity_remap[orig_ep] = iso_p_eid
+                                batch_entity_remap[raw_cf_ep] = iso_p_eid
                                 pending_new_batch_ents[iso_p_eid] = iso_p_ent
                                 batch_ents_by_id[iso_p_eid] = iso_p_ent
                                 effective_batch_ent_ids.append(iso_p_eid)

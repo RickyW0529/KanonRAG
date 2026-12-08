@@ -22703,3 +22703,498 @@ def test_r9_p2_1_extract_ext_or_prov_doc_owner_org_single_and_multi_token_orgs_w
     assert extract_ext_or_prov_doc_owner_org("prov_HQ_GDPR_1a2b3c4d") == "HQ"
     assert extract_ext_or_prov_doc_owner_org("prov_ORG_A_GDPR_1a2b3c4d") == "ORG_A"
     assert extract_ext_or_prov_doc_owner_org("prov_ORG_HQ_0001_1a2b3c4d") == "ORG_HQ_0001"
+
+
+@pytest.mark.asyncio
+async def test_r9_adversarial_whitespace_id_crosstype_isolation_alias_preservation_and_cert_race_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 9 adversarial hardening regressions:
+    1. Whitespace-padded `"  ent_prov_...  "` uncertified `VERIFIED` submission rejects `400` (never inserts padded PK),
+       and whitespace-only `"   "` `entity_id` normalizes to `None` (evading occupied `det_cert` to `ent_<32hex>`).
+    2. `commit_internal_ingestion_batch` preserves DB `canonical_name` when `real_eid == ent.entity_id`, accumulates aliases
+       across multiple `batch.entities` entries sharing the same `cert_no_hmac`, and evades `"ent_prov_..."` PKs on brand-new certified entities.
+    3. `commit_internal_ingestion_batch` cross-type `policy_type_mismatch` isolation (`Clause -[REFERS_TO]-> Company`) deduplicates
+       isolated policy endpoints without polluting `batch_entity_remap[orig_ep]` for `Company -[GUARANTEES]-> Company` facts in the same batch.
+    4. `reviews:decide` preserves distinct `obj_name` as an alias when `subj_cert_no == obj_cert_no`, and keeps `Clause` vs `PolicyDoc`
+       endpoints distinct when sharing the exact same `norm_name`.
+    5. Concurrent `uq_kb_entities_cert_active` (`sqlstate='23505'`) race retries cleanly on an unmutated batch copy and remaps to the winner's `eid`.
+    """
+    import re
+
+    from kanonrag.core.codecs.crypto import compute_cert_no_hmac, encrypt_cert_no, mask_cert_no
+    from kanonrag.core.domain.models import DocumentRecord, EntityRecord, StepJournalRecord
+    from kanonrag.ingestion.mod_1a_tx_writer.bitemporal import CandidateFactInput
+    from kanonrag.ingestion.mod_1a_tx_writer.service import InternalIngestionCommitBatch
+
+    ent_pk_re = re.compile(r"^ent_[0-9a-f]{32}$")
+    rt = KanonRuntime(settings=KanonSettings(runtime_mode="standalone"))
+    app = create_app(runtime=rt)
+    w_roles = "ROLE_INGEST_WRITER,ROLE_KG_GOVERNOR,ROLE_ANALYST"
+    now_dt = datetime.now(UTC)
+
+    c_peer = "91310000999999990X"
+    c_sq = "91310000999999991X"
+    c_prov_pk = "91310000999999992X"
+    c_rev = "91310000999999993X"
+    c_custom = "91310000999999994X"
+    c_race = "91310000999999995X"
+    det_sq = make_entity_id(
+        "Company", cert_no_hmac=compute_cert_no_hmac(c_sq, rt.settings.cert_hmac_key)
+    )
+    det_rev = make_entity_id(
+        "Company", cert_no_hmac=compute_cert_no_hmac(c_rev, rt.settings.cert_hmac_key)
+    )
+    det_race = make_entity_id(
+        "Company", cert_no_hmac=compute_cert_no_hmac(c_race, rt.settings.cert_hmac_key)
+    )
+    peer_eid = make_entity_id(
+        "Company", cert_no_hmac=compute_cert_no_hmac(c_peer, rt.settings.cert_hmac_key)
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        r_seed = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", roles=w_roles, idem="r9adv-seed"),
+            json={
+                "batch_source": "R9_ADV",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [
+                    {
+                        "entity_type": "Company",
+                        "canonical_name": "甲正式全称集团股份有限公司",
+                        "cert_no": c_peer,
+                    },
+                    {
+                        "entity_id": "ent_custom_b3_adv",
+                        "entity_type": "Company",
+                        "canonical_name": "甲自定义三号正式名",
+                        "cert_no": c_custom,
+                    },
+                    {
+                        "entity_id": det_sq,
+                        "entity_type": "Company",
+                        "canonical_name": "抢注槽位一",
+                    },
+                    {
+                        "entity_id": det_rev,
+                        "entity_type": "Company",
+                        "canonical_name": "抢注复核槽位",
+                    },
+                    {
+                        "entity_id": det_race,
+                        "entity_type": "Company",
+                        "canonical_name": "抢注并发槽位",
+                    },
+                    {
+                        "entity_id": "ent_prov_uncert_adv",
+                        "entity_type": "Company",
+                        "canonical_name": "未认证临时企业",
+                    },
+                    {
+                        "entity_id": "ent_pub_co_squat_adv",
+                        "entity_type": "Company",
+                        "canonical_name": "公开跨类型抢注企业",
+                    },
+                ],
+                "facts": [
+                    {
+                        "subj_entity_id": "ent_pub_co_squat_adv",
+                        "obj_cert_no": c_peer,
+                        "obj_entity_type": "Company",
+                        "rel_type": "GUARANTEES",
+                        "external_biz_key": "G-R9ADV-0",
+                        "valid_from": "2026-01-01",
+                    }
+                ],
+            },
+        )
+        assert r_seed.status_code == 200
+
+        # 1a. Padded `"  ent_prov_uncert_adv  "` with `entity_status='VERIFIED'` & `cert_no=None` -> 400
+        r_pad_bad = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", roles=w_roles, idem="r9adv-pad-bad"),
+            json={
+                "batch_source": "R9_ADV",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 90,
+                "entities": [
+                    {
+                        "entity_id": "  ent_prov_uncert_adv  ",
+                        "entity_type": "Company",
+                        "canonical_name": "企图空格绕过认证校验",
+                        "entity_status": "VERIFIED",
+                    }
+                ],
+                "facts": [
+                    {
+                        "subj_entity_id": "  ent_prov_uncert_adv  ",
+                        "obj_entity_id": peer_eid,
+                        "rel_type": "GUARANTEES",
+                        "external_biz_key": "G-R9ADV-PAD",
+                        "valid_from": "2026-01-02",
+                    }
+                ],
+            },
+        )
+        assert r_pad_bad.status_code == 400
+        assert "  ent_prov_uncert_adv  " not in rt.storage.relational.entities  # type: ignore[attr-defined]
+
+        # 1b. Whitespace-only `entity_id="   "` with `cert_no=c_sq` normalizes to `None` and evades `det_sq` to `ent_<32hex>`
+        r_ws_ok = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_A", roles=w_roles, idem="r9adv-ws-ok"),
+            json={
+                "batch_source": "R9_ADV",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 90,
+                "entities": [
+                    {
+                        "entity_id": "   ",
+                        "entity_type": "Company",
+                        "canonical_name": "空白主键持证新设集团",
+                        "cert_no": c_sq,
+                    }
+                ],
+                "facts": [
+                    {
+                        "subj_cert_no": c_sq,
+                        "subj_entity_type": "Company",
+                        "obj_entity_id": peer_eid,
+                        "rel_type": "GUARANTEES",
+                        "external_biz_key": "G-R9ADV-WS",
+                        "valid_from": "2026-01-03",
+                    }
+                ],
+            },
+        )
+        assert r_ws_ok.status_code == 200
+        assert "   " not in rt.storage.relational.entities  # type: ignore[attr-defined]
+        ws_ent = next(
+            e
+            for e in rt.storage.relational.entities.values()  # type: ignore[attr-defined]
+            if e.canonical_name == "空白主键持证新设集团"
+        )
+        assert ent_pk_re.fullmatch(ws_ent.entity_id)
+        assert ws_ent.entity_id != det_sq
+
+        # 2 & 3. `commit_internal_ingestion_batch`:
+        async with rt.storage.relational.transaction() as tx:
+            await tx.upsert_document(
+                DocumentRecord(
+                    doc_id="doc_r9_adv",
+                    doc_title="乙内控测试制度",
+                    masked_doc_title="测试制度",
+                    doc_no=None,
+                    doc_category="POLICY",
+                    provenance_type="POLICY_ORIGINAL",
+                    visibility_tier="PUBLIC_FULL",
+                    org_code="ORG_B",
+                    acl_roles=["ROLE_ANALYST"],
+                    ocr_confidence=1.0,
+                    ingest_status="PROCESSING",
+                    publish_date=date(2026, 2, 1),
+                    valid_from=date(2026, 2, 1),
+                    valid_to=None,
+                    content_uri="s3://kb-raw-docs/raw/r9_adv.md",
+                    content_sha256="d" * 64,
+                    ingested_at=now_dt,
+                    invalidated_at=None,
+                )
+            )
+
+        def _mk_ver_co(eid: str, cname: str, cert_plain: str) -> EntityRecord:
+            return EntityRecord(
+                entity_id=eid,
+                entity_type="Company",
+                canonical_name=cname,
+                normalized_aliases=[],
+                cert_no_hmac=compute_cert_no_hmac(cert_plain, rt.settings.cert_hmac_key),
+                cert_no_cipher=encrypt_cert_no(
+                    cert_plain, rt.settings.cert_aes_key, rt.settings.kms_cert_key_version
+                ),
+                cert_no_masked=mask_cert_no(cert_plain),
+                risk_status="正常",
+                entity_status="VERIFIED",
+                merged_into_id=None,
+                ver_tli=1,
+                ver_lsn="0/1",
+                ver_seq=1,
+                created_at=now_dt,
+                updated_at=now_dt,
+            )
+
+        cls1_adv = make_entity_id("Clause", doc_id="doc_r9_adv", section_path="第一条")
+        cls2_adv = make_entity_id("Clause", doc_id="doc_r9_adv", section_path="第二条")
+        prov_bad_pk = "ent_prov_0123456789abcdef0123456789abcdef"
+        await rt.mod_1a.commit_internal_ingestion_batch(
+            InternalIngestionCommitBatch(
+                doc_id="doc_r9_adv",
+                entities=[
+                    _mk_ver_co(peer_eid, "乙抽取对标简称", c_peer),
+                    _mk_ver_co("ent_tmp_adv_1", "自定义三号异名一", c_custom),
+                    _mk_ver_co("ent_tmp_adv_2", "自定义三号异名二", c_custom),
+                    _mk_ver_co(prov_bad_pk, "旧prov主键持证企业", c_prov_pk),
+                    EntityRecord(
+                        entity_id=cls1_adv,
+                        entity_type="Clause",
+                        canonical_name="乙内控测试制度 第一条",
+                        normalized_aliases=["DOC_ID:doc_r9_adv", "CLAUSE:doc_r9_adv:第一条"],
+                        cert_no_hmac=None,
+                        cert_no_cipher=None,
+                        cert_no_masked=None,
+                        risk_status="正常",
+                        entity_status="VERIFIED",
+                        merged_into_id=None,
+                        ver_tli=1,
+                        ver_lsn="0/1",
+                        ver_seq=1,
+                        created_at=now_dt,
+                        updated_at=now_dt,
+                    ),
+                    EntityRecord(
+                        entity_id=cls2_adv,
+                        entity_type="Clause",
+                        canonical_name="乙内控测试制度 第二条",
+                        normalized_aliases=["DOC_ID:doc_r9_adv", "CLAUSE:doc_r9_adv:第二条"],
+                        cert_no_hmac=None,
+                        cert_no_cipher=None,
+                        cert_no_masked=None,
+                        risk_status="正常",
+                        entity_status="VERIFIED",
+                        merged_into_id=None,
+                        ver_tli=1,
+                        ver_lsn="0/1",
+                        ver_seq=1,
+                        created_at=now_dt,
+                        updated_at=now_dt,
+                    ),
+                ],
+                facts=[
+                    CandidateFactInput(
+                        subj_entity_id=cls1_adv,
+                        obj_entity_id="ent_pub_co_squat_adv",
+                        rel_type="REFERS_TO",
+                        source_channel="DOC_EXTRACT",
+                        authority_rank=80,
+                        valid_from=date(2026, 2, 1),
+                        base_visibility_tier="PUBLIC_FULL",
+                        source_doc_id="doc_r9_adv",
+                        submitter_org_code="ORG_B",
+                    ),
+                    CandidateFactInput(
+                        subj_entity_id=cls2_adv,
+                        obj_entity_id="ent_pub_co_squat_adv",
+                        rel_type="REFERS_TO",
+                        source_channel="DOC_EXTRACT",
+                        authority_rank=80,
+                        valid_from=date(2026, 2, 1),
+                        base_visibility_tier="PUBLIC_FULL",
+                        source_doc_id="doc_r9_adv",
+                        submitter_org_code="ORG_B",
+                    ),
+                    CandidateFactInput(
+                        subj_entity_id="ent_pub_co_squat_adv",
+                        obj_entity_id=prov_bad_pk,
+                        rel_type="GUARANTEES",
+                        external_biz_key="G-R9ADV-CT",
+                        source_channel="DOC_EXTRACT",
+                        authority_rank=50,
+                        valid_from=date(2026, 2, 1),
+                        base_visibility_tier="PUBLIC_FULL",
+                        source_doc_id="doc_r9_adv",
+                        submitter_org_code="ORG_B",
+                    ),
+                ],
+            )
+        )
+        assert (
+            rt.storage.relational.entities[peer_eid].canonical_name  # type: ignore[attr-defined]
+            == "甲正式全称集团股份有限公司"
+        )
+        assert (
+            "乙抽取对标简称"
+            in rt.storage.relational.entities[peer_eid].normalized_aliases  # type: ignore[attr-defined]
+        )
+        assert {"自定义三号异名一", "自定义三号异名二"} <= set(
+            rt.storage.relational.entities["ent_custom_b3_adv"].normalized_aliases  # type: ignore[attr-defined]
+        )
+        assert prov_bad_pk not in rt.storage.relational.entities  # type: ignore[attr-defined]
+        f_ct = next(
+            f
+            for f in rt.storage.relational.facts.values()  # type: ignore[attr-defined]
+            if f.external_biz_key == "G-R9ADV-CT"
+        )
+        assert f_ct.subj_entity_id == "ent_pub_co_squat_adv"
+        assert ent_pk_re.fullmatch(f_ct.obj_entity_id)
+        mismatch_refs = {
+            f.obj_entity_id
+            for f in rt.storage.relational.facts.values()  # type: ignore[attr-defined]
+            if f.subj_entity_id in {cls1_adv, cls2_adv} and f.rel_type == "REFERS_TO"
+        }
+        assert len(mismatch_refs) == 1
+        assert "ent_pub_co_squat_adv" not in mismatch_refs
+
+        # 4. `reviews:decide`: same-cert distinct names preserve alias; Clause vs PolicyDoc same `norm_name` stay distinct
+        async with rt.storage.relational.transaction() as tx:
+            rv_alias = await tx.enqueue_review(
+                doc_id=None,
+                chunk_id=None,
+                candidate_json={
+                    "subj_name": "上海甲实业集团有限公司",
+                    "subj_type": "Company",
+                    "subj_cert_no": c_rev,
+                    "obj_name": "上海甲实业简称",
+                    "obj_type": "Company",
+                    "obj_cert_no": c_rev,
+                    "rel_type": "GUARANTEES",
+                    "external_biz_key": "G-R9ADV-REV-AL",
+                    "authority_rank": 90,
+                    "valid_from": "2026-02-05",
+                },
+                nli_score=0.95,
+                trigger_reason="MANUAL_ESCALATION",
+            )
+            rv_cls_doc = await tx.enqueue_review(
+                doc_id=None,
+                chunk_id=None,
+                candidate_json={
+                    "subj_name": "BASEL3",
+                    "subj_type": "Clause",
+                    "obj_name": "BASEL3",
+                    "obj_type": "PolicyDoc",
+                    "rel_type": "REFERS_TO",
+                    "external_biz_key": "R-R9ADV-CLS-DOC",
+                    "authority_rank": 90,
+                    "valid_from": "2026-02-05",
+                    "effective_visibility_tier": "STRICT_ISOLATED",
+                    "owner_org_codes": ["ORG_A"],
+                    "effective_acl_roles": ["ROLE_ANALYST"],
+                },
+                nli_score=0.95,
+                trigger_reason="MANUAL_ESCALATION",
+            )
+        assert (
+            await client.post(
+                "/v1/governance/reviews:decide",
+                headers=_headers("ORG_A", roles=w_roles, idem="r9adv-rev-al"),
+                json={
+                    "review_id": rv_alias.review_id,
+                    "approve": True,
+                    "operator_id": "gov_a",
+                    "reason": "preserve_same_cert_obj_alias",
+                },
+            )
+        ).status_code == 200
+        f_rev_al = next(
+            f
+            for f in rt.storage.relational.facts.values()  # type: ignore[attr-defined]
+            if f.external_biz_key == "G-R9ADV-REV-AL"
+        )
+        assert f_rev_al.subj_entity_id == f_rev_al.obj_entity_id
+        rev_al_ent = rt.storage.relational.entities[f_rev_al.subj_entity_id]  # type: ignore[attr-defined]
+        assert rev_al_ent.canonical_name == "上海甲实业集团有限公司"
+        assert "上海甲实业简称" in rev_al_ent.normalized_aliases
+
+        assert (
+            await client.post(
+                "/v1/governance/reviews:decide",
+                headers=_headers("ORG_A", roles=w_roles, idem="r9adv-rev-clsdoc"),
+                json={
+                    "review_id": rv_cls_doc.review_id,
+                    "approve": True,
+                    "operator_id": "gov_a",
+                    "reason": "distinct_clause_vs_policydoc_same_name",
+                },
+            )
+        ).status_code == 200
+        f_cls_doc = next(
+            f
+            for f in rt.storage.relational.facts.values()  # type: ignore[attr-defined]
+            if f.external_biz_key == "R-R9ADV-CLS-DOC"
+        )
+        assert f_cls_doc.subj_entity_id != f_cls_doc.obj_entity_id
+        assert (
+            rt.storage.relational.entities[f_cls_doc.subj_entity_id].entity_type  # type: ignore[attr-defined]
+            == "Clause"
+        )
+        assert (
+            rt.storage.relational.entities[f_cls_doc.obj_entity_id].entity_type  # type: ignore[attr-defined]
+            == "PolicyDoc"
+        )
+
+        # 5. Concurrent `uq_kb_entities_cert_active` (`sqlstate='23505'`) race retry on unmutated batch copy:
+        winner_eid = "ent_01950000000070008000000000009999"
+        orig_once = rt.mod_1a._commit_internal_ingestion_batch_once
+        race_fired = False
+
+        class _FakePgCertUniqueViolation(Exception):
+            sqlstate = "23505"
+            constraint_name = "uq_kb_entities_cert_active"
+
+        async def _flaky_once(b: InternalIngestionCommitBatch) -> str:
+            nonlocal race_fired
+            if not race_fired:
+                race_fired = True
+                # Simulate mutate-before-fail + peer Worker 1 committing `winner_eid` concurrently
+                b.facts.clear()
+                async with rt.storage.relational.transaction() as tx_w1:
+                    await tx_w1.upsert_entity(
+                        _mk_ver_co(winner_eid, "并发胜出正式持证主体", c_race)
+                    )
+                raise _FakePgCertUniqueViolation(
+                    "duplicate key value violates unique constraint uq_kb_entities_cert_active"
+                )
+            return await orig_once(b)
+
+        monkeypatch.setattr(rt.mod_1a, "_commit_internal_ingestion_batch_once", _flaky_once)
+        s5_j = StepJournalRecord(
+            doc_id="doc_r9_adv",
+            step_name="ENTITY_DISAMBIG",
+            content_sha256="d" * 64,
+            step_status="SUCCEEDED",
+            artifact_payload={"entity_count": 1, "fact_count": 1},
+            updated_at=now_dt,
+        )
+        await rt.mod_1a.commit_internal_ingestion_batch(
+            InternalIngestionCommitBatch(
+                doc_id="doc_r9_adv",
+                entities=[_mk_ver_co(det_race, "并发重试异名", c_race)],
+                facts=[
+                    CandidateFactInput(
+                        subj_entity_id=det_race,
+                        obj_entity_id=peer_eid,
+                        rel_type="GUARANTEES",
+                        external_biz_key="G-R9ADV-RACE",
+                        source_channel="DOC_EXTRACT",
+                        authority_rank=50,
+                        valid_from=date(2026, 2, 2),
+                        base_visibility_tier="PUBLIC_FULL",
+                        source_doc_id="doc_r9_adv",
+                        submitter_org_code="ORG_B",
+                    )
+                ],
+                mark_doc_indexed=True,
+                completed_step_journal=s5_j,
+            )
+        )
+        assert race_fired is True
+        f_race = next(
+            f
+            for f in rt.storage.relational.facts.values()  # type: ignore[attr-defined]
+            if f.external_biz_key == "G-R9ADV-RACE"
+        )
+        assert f_race.subj_entity_id == winner_eid
+        assert (
+            rt.storage.relational.entities[winner_eid].canonical_name  # type: ignore[attr-defined]
+            == "并发胜出正式持证主体"
+        )
+        assert (
+            "并发重试异名"
+            in rt.storage.relational.entities[winner_eid].normalized_aliases  # type: ignore[attr-defined]
+        )
+        assert isinstance(s5_j.artifact_payload, dict) and "commit_lsn" in s5_j.artifact_payload

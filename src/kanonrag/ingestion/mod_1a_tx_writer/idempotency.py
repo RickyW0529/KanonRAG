@@ -10,6 +10,22 @@ from kanonrag.core.domain.models import WriteRequestContext
 from kanonrag.storage.ports.interfaces import RelationalStorePort
 
 
+def is_retryable_active_cert_conflict(exc: BaseException) -> bool:
+    """Return True if `exc` is a transient `uq_kb_entities_cert_active` race across concurrent writers."""
+    sqlstate = getattr(exc, "sqlstate", None)
+    constraint = getattr(exc, "constraint_name", None)
+    msg = f"{exc} {getattr(exc, 'message', '')}"
+    if sqlstate == "23505" and (
+        constraint == "uq_kb_entities_cert_active"
+        or "uq_kb_entities_cert_active" in msg
+    ):
+        return True
+    return (
+        "uq_kb_entities_cert_active" in msg
+        or "Duplicate active cert_no_hmac" in msg
+    )
+
+
 class IdempotencyGuard:
     """Acquires 60s IN_PROGRESS lease before TX-MAIN and cleans up on rollback."""
 
@@ -31,7 +47,15 @@ class IdempotencyGuard:
             return int(idem_rec.http_status or 200), idem_rec.response_json
 
         try:
-            return await tx_runner(idem_rec.created_date)
+            max_attempts = 3
+            for attempt in range(max_attempts):
+                try:
+                    return await tx_runner(idem_rec.created_date)
+                except Exception as exc:
+                    if attempt + 1 < max_attempts and is_retryable_active_cert_conflict(exc):
+                        continue
+                    raise
+            raise RuntimeError("Unreachable idempotency retry exit")
         except Exception:
             await self._relational.release_idempotency_lease(
                 created_date=idem_rec.created_date,
