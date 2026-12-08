@@ -243,7 +243,10 @@ class _StandaloneTx:
             for e in self.entities.values()
             if e.entity_type in ("PolicyDoc", "Clause")
             and e.entity_status != "MERGED"
-            and (e.entity_id == pol_eid or doc_id in extract_policy_doc_ids(e.normalized_aliases))
+            and (
+                (e.entity_type == "PolicyDoc" and e.entity_id == pol_eid)
+                or doc_id in extract_policy_doc_ids(e.normalized_aliases)
+            )
         ]
 
     async def find_downstream_merged_entities(self, target_entity_id: str) -> list[EntityRecord]:
@@ -296,7 +299,7 @@ class _StandaloneTx:
         external_biz_key: str,
         valid_from: date,
     ) -> FactRecord | None:
-        if fact_id in self.facts:
+        if fact_id in self.facts and not self.facts[fact_id].is_masked:
             return copy.deepcopy(self.facts[fact_id])
         for f in self.facts.values():
             if (
@@ -309,6 +312,8 @@ class _StandaloneTx:
                 and f.valid_from == valid_from
             ):
                 return copy.deepcopy(f)
+        if fact_id in self.facts:
+            return copy.deepcopy(self.facts[fact_id])
         return None
 
     async def list_exclusive_scope_facts(
@@ -1009,7 +1014,10 @@ class InMemoryRelationalStore:
             for e in self.entities.values()
             if e.entity_type in ("PolicyDoc", "Clause")
             and e.entity_status != "MERGED"
-            and (e.entity_id == pol_eid or doc_id in extract_policy_doc_ids(e.normalized_aliases))
+            and (
+                (e.entity_type == "PolicyDoc" and e.entity_id == pol_eid)
+                or doc_id in extract_policy_doc_ids(e.normalized_aliases)
+            )
         ]
 
     async def list_chunks_by_doc_ro(

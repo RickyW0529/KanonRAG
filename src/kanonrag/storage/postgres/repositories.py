@@ -336,7 +336,8 @@ class PostgresTxSession:
         for r in (*rows_gin, *rows_cls):
             e = _row_to_entity(r)
             if e.entity_id not in seen and (
-                e.entity_id == pol_eid or doc_id in extract_policy_doc_ids(e.normalized_aliases)
+                (e.entity_type == "PolicyDoc" and e.entity_id == pol_eid)
+                or doc_id in extract_policy_doc_ids(e.normalized_aliases)
             ):
                 seen.add(e.entity_id)
                 out.append(e)
@@ -450,7 +451,7 @@ class PostgresTxSession:
                OR (subj_entity_id = $2 AND obj_entity_id = $3 AND rel_type = $4
                    AND rel_sub_type = $5 AND external_biz_key = $6
                    AND valid_from = $7 AND is_masked = FALSE)
-            ORDER BY (fact_id = $1) DESC
+            ORDER BY (NOT is_masked) DESC, (fact_id = $1) DESC
             LIMIT 1
             FOR UPDATE
             """,
@@ -1942,7 +1943,8 @@ class PostgresRelationalStore:
         for r in (*rows_gin, *rows_cls):
             e = _row_to_entity(r)
             if e.entity_id not in seen and (
-                e.entity_id == pol_eid or doc_id in extract_policy_doc_ids(e.normalized_aliases)
+                (e.entity_type == "PolicyDoc" and e.entity_id == pol_eid)
+                or doc_id in extract_policy_doc_ids(e.normalized_aliases)
             ):
                 seen.add(e.entity_id)
                 out.append(e)

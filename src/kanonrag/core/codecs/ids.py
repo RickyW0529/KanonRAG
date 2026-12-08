@@ -24,6 +24,7 @@ INTERNAL_ENTITY_ALIAS_PREFIXES: tuple[str, ...] = (
 _SAFE_S3_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
 _PURE_DIGITS_RE = re.compile(r"^[0-9]+$")
 _UPPER_ALNUM_RE = re.compile(r"^[A-Z][A-Z0-9]*$")
+_LOWER_HEX8_RE = re.compile(r"^[0-9a-f]{8}$")
 
 
 def has_internal_alias_prefix(
@@ -65,6 +66,14 @@ def extract_ext_or_prov_doc_owner_org(doc_id: str) -> str | None:
             parts = body.split("_")
             if len(parts) < 2 or not _UPPER_ALNUM_RE.fullmatch(parts[0]):
                 return None
+            probe_doc_id = doc_id
+            if (
+                len(parts) >= 3
+                and _LOWER_HEX8_RE.fullmatch(parts[-1])
+                and any(ch in "abcdef" for ch in parts[-1])
+                and (len(parts) >= 4 or any(ch.isdigit() for ch in parts[-2]))
+            ):
+                probe_doc_id = f"{pfx}{'_'.join(parts[:-1])}_00000000"
             for k in range(1, len(parts)):
                 seg = parts[k - 1]
                 if k > 1 and not (
@@ -72,7 +81,7 @@ def extract_ext_or_prov_doc_owner_org(doc_id: str) -> str | None:
                 ):
                     break
                 cand_org = "_".join(parts[:k])
-                if is_own_ext_or_prov_doc_id(doc_id, cand_org):
+                if is_own_ext_or_prov_doc_id(probe_doc_id, cand_org):
                     return cand_org
             return None
     return None

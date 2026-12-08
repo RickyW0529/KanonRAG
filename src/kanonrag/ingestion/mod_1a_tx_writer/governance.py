@@ -1252,8 +1252,23 @@ async def _inspect_policy_merge_ownership_in_tx(
     )
 
     all_efacts = await extend_entity_facts_with_marker_fids_in_tx(tx, ent_probe, efacts)
-    primary_owners_insp, _ = resolve_primary_owner_orgs_for_entity(
+    primary_owners_insp, has_explicit_primary_tier = resolve_primary_owner_orgs_for_entity(
         ent_probe, dmap, all_efacts
+    )
+    claimed_insp = set(extract_marker_fact_ids(ent_probe.normalized_aliases))
+    eval_efacts_own = (
+        filter_facts_for_entity_owners(
+            efacts, primary_owners_insp, claimed_marker_fids=claimed_insp
+        )
+        if has_explicit_primary_tier
+        else efacts
+    )
+    eval_all_efacts_own = (
+        filter_facts_for_entity_owners(
+            all_efacts, primary_owners_insp, claimed_marker_fids=claimed_insp
+        )
+        if has_explicit_primary_tier
+        else all_efacts
     )
     marker_specs = parse_unindexed_policy_marker_specs(ent_probe.normalized_aliases)
     eff_specs = (
@@ -1331,7 +1346,7 @@ async def _inspect_policy_merge_ownership_in_tx(
 
     unmasked_pub_fact_count = sum(
         1
-        for f in efacts
+        for f in eval_efacts_own
         if not f.is_masked
         and f.effective_visibility_tier == VisibilityTier.PUBLIC_FULL.value
     )
@@ -1339,7 +1354,7 @@ async def _inspect_policy_merge_ownership_in_tx(
         f.effective_visibility_tier != VisibilityTier.PUBLIC_FULL.value
         or (f.base_visibility_tier not in (None, VisibilityTier.PUBLIC_FULL.value))
         or (f.is_masked and bool((f.chunk_evidence_map or {}).get("__gov_masked__")))
-        for f in all_efacts
+        for f in eval_all_efacts_own
     )
     has_foreign_fact = False
     has_own_fact = False
@@ -1951,6 +1966,7 @@ async def execute_entity_merge_or_split_in_tx(
                     "table_cell_ref": copy.deepcopy(f.table_cell_ref),
                     "acl_keys": [k for k in ev_snap if k.startswith("__acl__:")],
                     "submitter_orgs": sub_orgs_snap,
+                    "was_masked": bool(f.is_masked),
                 }
             f.chunk_evidence_map = ev_snap
             if f.subj_entity_id == src.entity_id:
@@ -2723,6 +2739,75 @@ async def execute_entity_merge_or_split_in_tx(
                         retained_tgt_f.invalidated_at = tx_now
                 await tx.upsert_fact(retained_tgt_f)
                 retained_tgt_post_items.append(retained_tgt_f)
+            elif (
+                isinstance(pre_snap, dict)
+                and f.is_masked
+                and not bool(pre_snap.get("was_masked"))
+                and not bool(ev_cur.get("__gov_masked__"))
+                and isinstance((ae_snap := ev_cur.get("__archived_evicted__")), dict)
+                and isinstance((sup_fid_snap := ae_snap.get("superseded_by")), str)
+                and bool(sup_fid_snap)
+            ):
+                sup_f_snap = await tx.get_fact(sup_fid_snap)
+                sup_gov_masked = sup_f_snap is not None and bool(
+                    (sup_f_snap.chunk_evidence_map or {}).get("__gov_masked__")
+                )
+                if not sup_gov_masked:
+                    can_restore_unm = True
+                    if f.exclusivity_mode in (
+                        ExclusivityMode.TARGET_EXCLUSIVE.value,
+                        ExclusivityMode.SYMMETRIC_EXCLUSIVE.value,
+                    ):
+                        peers_r = await tx.list_exclusive_scope_facts(
+                            f.exclusivity_mode,
+                            f.subj_entity_id,
+                            f.obj_entity_id,
+                            f.rel_type,
+                            f.rel_sub_type,
+                        )
+                        if any(
+                            p.fact_id != f.fact_id
+                            and intervals_overlap(
+                                f.valid_from, f.valid_to, p.valid_from, p.valid_to
+                            )
+                            for p in peers_r
+                        ):
+                            can_restore_unm = False
+                    if can_restore_unm:
+                        pre_cids_r = set(pre_snap.get("source_chunk_ids") or [])
+                        pre_acl_keys_r = set(pre_snap.get("acl_keys") or [])
+                        pre_sub_orgs_r = set(pre_snap.get("submitter_orgs") or [])
+                        restored_ev_r: dict[str, dict[str, Any]] = {}
+                        for cid in pre_cids_r:
+                            if cid in ev_cur:
+                                restored_ev_r[cid] = copy.deepcopy(ev_cur[cid])
+                        for ak in pre_acl_keys_r:
+                            if ak in ev_cur:
+                                restored_ev_r[ak] = copy.deepcopy(ev_cur[ak])
+                        if pre_sub_orgs_r:
+                            restored_ev_r["__submitter_orgs__"] = {
+                                "orgs": sorted(pre_sub_orgs_r)
+                            }
+                        f.source_chunk_ids = list(pre_snap.get("source_chunk_ids") or [])
+                        f.has_structured_support = bool(
+                            pre_snap.get("has_structured_support")
+                        )
+                        f.source_channel = str(
+                            pre_snap.get("source_channel") or f.source_channel
+                        )
+                        f.base_visibility_tier = pre_snap.get("base_visibility_tier")
+                        f.base_owner_org_codes = list(
+                            pre_snap.get("base_owner_org_codes") or []
+                        )
+                        f.base_acl_roles = list(pre_snap.get("base_acl_roles") or [])
+                        f.authority_rank = int(
+                            pre_snap.get("authority_rank", f.authority_rank)
+                        )
+                        f.verbatim_quote = pre_snap.get("verbatim_quote")
+                        f.table_cell_ref = copy.deepcopy(pre_snap.get("table_cell_ref"))
+                        f.chunk_evidence_map = restored_ev_r
+                        f.is_masked = False
+                        f.invalidated_at = None if f.valid_to is None else tx_now
 
             await tx.upsert_fact(f)
             reverted_ep_items.append((f, old_ep))
@@ -3342,6 +3427,8 @@ async def _prepare_review_endpoint_in_tx(
                     message="Cross-org non-public PROVISIONAL entity reference forbidden in review",
                 )
             return res_found_id, None
+        while await tx.get_entity(eid) is not None:
+            eid = make_entity_id(etype)
         ent = EntityRecord(
             entity_id=eid,
             entity_type=etype,

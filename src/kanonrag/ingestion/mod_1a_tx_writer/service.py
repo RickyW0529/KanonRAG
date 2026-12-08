@@ -1803,13 +1803,44 @@ class Mod1ATransactionService:
                             eid = await resolve_tx_merge_chain(tx, eid)
                         else:
                             eid = make_entity_id(etype, cert_no_hmac=cert_hmac)
+                            occ_det = prepared_by_id.get(eid) or await tx.get_entity(eid)
+                            if occ_det is not None:
+                                occ_owners = extract_entity_owner_orgs(
+                                    occ_det.normalized_aliases
+                                )
+                                occ_bad = (
+                                    occ_det.entity_type != etype
+                                    or occ_det.entity_status == EntityStatus.MERGED.value
+                                    or (
+                                        occ_det.cert_no_hmac is not None
+                                        and occ_det.cert_no_hmac != cert_hmac
+                                    )
+                                    or bool(set(occ_owners) - {ctx.org_code})
+                                    or not await is_provisional_entity_allowed_for_org_in_tx(
+                                        tx, occ_det, ctx.org_code
+                                    )
+                                )
+                                if not occ_bad and not occ_owners:
+                                    for occ_f in await tx.list_facts_for_entity(eid):
+                                        if await collect_fact_owner_orgs_in_tx(
+                                            tx, occ_f
+                                        ) != {ctx.org_code}:
+                                            occ_bad = True
+                                            break
+                                if occ_bad:
+                                    while (
+                                        eid in prepared_by_id
+                                        or await tx.get_entity(eid) is not None
+                                    ):
+                                        eid = make_entity_id(etype)
                     else:
                         if eid:
                             eid = await resolve_tx_merge_chain(tx, eid)
                         else:
                             eid = make_entity_id(etype)
 
-                    existing_ent = prepared_by_id.get(eid) or await tx.get_entity(eid)
+                    db_existing_ent = await tx.get_entity(eid)
+                    existing_ent = prepared_by_id.get(eid) or db_existing_ent
                     if existing_ent is not None:
                         if existing_ent.entity_type != etype:
                             raise KanonError(
@@ -1883,8 +1914,15 @@ class Mod1ATransactionService:
                                 if not has_internal_alias_prefix(al)
                             ]
                         merged_aliases = sorted(set(raw_merged_aliases))
-                        if sorted(existing_ent.normalized_aliases) == merged_aliases:
+                        if (
+                            db_existing_ent is not None
+                            and db_existing_ent.canonical_name == eff_cname
+                            and db_existing_ent.risk_status == new_risk
+                            and sorted(db_existing_ent.normalized_aliases) == merged_aliases
+                        ):
                             scalar_only_ent_ids.add(eid)
+                        else:
+                            scalar_only_ent_ids.discard(eid)
                     else:
                         eff_cert_hmac = cert_hmac or (
                             existing_ent.cert_no_hmac if existing_ent else None
@@ -1951,13 +1989,21 @@ class Mod1ATransactionService:
                         merged_aliases = sorted(set(raw_merged_aliases))
                         new_risk = e_in.get("risk_status", "正常")
                         if existing_ent is not None:
-                            if existing_ent.canonical_name != eff_cname:
+                            if (
+                                db_existing_ent is not None
+                                and db_existing_ent.canonical_name != eff_cname
+                            ) or existing_ent.canonical_name != eff_cname:
                                 renamed_eids.add(eid)
+                                scalar_only_ent_ids.discard(eid)
                             elif (
-                                sorted(existing_ent.normalized_aliases) == merged_aliases
-                                and existing_ent.risk_status == new_risk
+                                db_existing_ent is not None
+                                and db_existing_ent.canonical_name == eff_cname
+                                and sorted(db_existing_ent.normalized_aliases) == merged_aliases
+                                and db_existing_ent.risk_status == new_risk
                             ):
                                 scalar_only_ent_ids.add(eid)
+                            else:
+                                scalar_only_ent_ids.discard(eid)
 
                     ent_rec = EntityRecord(
                         entity_id=eid,

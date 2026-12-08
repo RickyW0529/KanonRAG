@@ -656,7 +656,7 @@ def derive_strictest_policy_fact_visibility(
     else:
         unmasked = [f for f in own_facts if not f.is_masked]
         pool = [f for f in unmasked if f.valid_to is None] or unmasked
-        if not pool and (own_facts or (related_facts and owner_orgs)):
+        if not pool and (own_facts or owner_orgs):
             fb_orgs = sorted(
                 {o for f in own_facts for o in _extract_fact_fallback_orgs(f)}
             ) or sorted({o for o in (owner_orgs or ()) if o})
@@ -2116,9 +2116,9 @@ async def apply_bitemporal_facts_in_tx(
                 and bool((existing.chunk_evidence_map or {}).get("__archived_evicted__"))
             ):
                 existing = None
-            if existing is None:
+            if existing is None or existing.is_masked:
                 all_subj_facts = await tx.list_facts_for_entity(subj_id)
-                existing = next(
+                unmasked_match = next(
                     (
                         ef
                         for ef in all_subj_facts
@@ -2132,7 +2132,9 @@ async def apply_bitemporal_facts_in_tx(
                     ),
                     None,
                 )
-                if existing is None:
+                if unmasked_match is not None:
+                    existing = unmasked_match
+                elif existing is None:
                     existing = next(
                         (
                             ef
@@ -2907,7 +2909,12 @@ async def apply_bitemporal_facts_in_tx(
             if need_split_ex:
                 if existing_ex.fact_id != canonical_n_fid:
                     await _close_noncanonical_fact_in_tx(
-                        tx, op_counter, copy.deepcopy(existing_ex), locked_entities, tx_now
+                        tx,
+                        op_counter,
+                        copy.deepcopy(existing_ex),
+                        locked_entities,
+                        tx_now,
+                        superseded_by_fact_id=canonical_n_fid,
                     )
                     if pk_same is not None and pk_same.is_masked:
                         await _archive_evicted_fact_in_tx(

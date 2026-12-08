@@ -19459,6 +19459,130 @@ async def test_r8_p0_1_crosstype_presquat_all_four_doc_sites_and_collision_isola
         assert len(bq_pols) == 1
         assert bq_pols[0].entity_id != sq_bq
 
+        # Cross-policy-subtype pre-squat: foreign/own `Clause` (without DOC_ID:) squatted at deterministic `PolicyDoc` ID
+        # never triggers 403 DoS on `submit_document` and never gets `DOC_ID:` injected on `AI_DERIVED_SUMMARY`!
+        sq_cls_pol = make_entity_id("PolicyDoc", doc_id="doc_a_cls_squat")
+        sq_own_cls_ai = make_entity_id("PolicyDoc", doc_id="doc_a_ai_cls_squat")
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_B", roles=w_roles, idem="r8p01-b-squat-cls-at-pol"),
+                json={
+                    "batch_source": "R8_P01_B",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": sq_cls_pol,
+                            "entity_type": "Clause",
+                            "canonical_name": "乙条款抢注制度确定性主键",
+                        },
+                        {
+                            "entity_id": "ent_b_cls_sq_anc",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "乙条款抢注锚点",
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": sq_cls_pol,
+                            "obj_entity_id": "ent_b_cls_sq_anc",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_B"],
+                            "effective_acl_roles": ["ROLE_ANALYST"],
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r8p01-a-own-cls-at-pol"),
+                json={
+                    "batch_source": "R8_P01_A",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": sq_own_cls_ai,
+                            "entity_type": "Clause",
+                            "canonical_name": "甲无关条款撞摘要确定性主键",
+                        },
+                        {
+                            "entity_id": "ent_a_cls_sq_anc",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "甲条款锚点",
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": sq_own_cls_ai,
+                            "obj_entity_id": "ent_a_cls_sq_anc",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_A"],
+                            "effective_acl_roles": ["ROLE_ANALYST"],
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        r_cls_sq_up = await client.post(
+            "/v1/ingestion/documents",
+            headers=_headers("ORG_A", roles=w_roles, idem="r8p01-a-upload-over-cls-sq"),
+            json={
+                "doc_id": "doc_a_cls_squat",
+                "doc_title": "甲防跨子类型抢注公开制度",
+                "masked_doc_title": "公开制度",
+                "doc_category": "POLICY",
+                "provenance_type": "POLICY_ORIGINAL",
+                "visibility_tier": "PUBLIC_FULL",
+                "org_code": "ORG_A",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-02-18",
+                "valid_from": "2026-02-18",
+                "content_uri": a1_uri,
+                "content_sha256": a1_sha,
+            },
+        )
+        assert r_cls_sq_up.status_code in (200, 202)
+        await rt.sync_once()
+        assert (
+            rt.storage.relational.documents["doc_a_cls_squat"].ingest_status  # type: ignore[attr-defined]
+            == "INDEXED"
+        )
+        assert (
+            "DOC_ID:doc_a_cls_squat"
+            not in rt.storage.relational.entities[sq_cls_pol].normalized_aliases  # type: ignore[attr-defined]
+        )
+        r_cls_ai = await client.post(
+            "/v1/ingestion/documents",
+            headers=_headers("ORG_A", roles=w_roles, idem="r8p01-a-ai-over-own-cls"),
+            json={
+                "doc_id": "doc_a_ai_cls_squat",
+                "doc_title": "甲防错型注入AI摘要",
+                "masked_doc_title": "摘要草稿",
+                "doc_category": "POLICY",
+                "provenance_type": "AI_DERIVED_SUMMARY",
+                "visibility_tier": "STRICT_ISOLATED",
+                "org_code": "ORG_A",
+                "acl_roles": ["ROLE_ANALYST"],
+                "publish_date": "2026-02-18",
+                "valid_from": "2026-02-18",
+                "content_uri": ai_uri,
+                "content_sha256": hashlib.sha256(ai_md).hexdigest(),
+            },
+        )
+        assert r_cls_ai.status_code in (200, 202)
+        assert (
+            "DOC_ID:doc_a_ai_cls_squat"
+            not in rt.storage.relational.entities[sq_own_cls_ai].normalized_aliases  # type: ignore[attr-defined]
+        )
+
     # Verify PostgresRelationalStore.find_policy_entities_by_doc_id_ro SQL filtering
     now_pg = datetime.now(UTC)
 
@@ -19466,6 +19590,23 @@ async def test_r8_p0_1_crosstype_presquat_all_four_doc_sites_and_collision_isola
         async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
             if "entity_type IN ('PolicyDoc', 'Clause')" in sql:
                 return [
+                    {
+                        "entity_id": sq_b1,
+                        "entity_type": "Clause",
+                        "canonical_name": "错型条款抢注制度主键",
+                        "normalized_aliases": ["OWNER_ORG:ORG_B"],
+                        "cert_no_hmac": None,
+                        "cert_no_cipher": None,
+                        "cert_no_masked": None,
+                        "risk_status": "正常",
+                        "entity_status": "VERIFIED",
+                        "merged_into_id": None,
+                        "ver_tli": 1,
+                        "ver_lsn": "0/1",
+                        "ver_seq": 1,
+                        "created_at": now_pg,
+                        "updated_at": now_pg,
+                    },
                     {
                         "entity_id": iso_b1.entity_id,
                         "entity_type": "PolicyDoc",
@@ -19482,7 +19623,7 @@ async def test_r8_p0_1_crosstype_presquat_all_four_doc_sites_and_collision_isola
                         "ver_seq": 1,
                         "created_at": now_pg,
                         "updated_at": now_pg,
-                    }
+                    },
                 ]
             return []
 
@@ -19920,6 +20061,112 @@ async def test_r8_p0_2_s4_s5_gov_masked_right_clone_guard_fca_hist_rel_cdc_and_p
         assert live_guar.is_masked is False
         assert live_guar.subj_entity_id == p1
         assert live_guar.effective_visibility_tier == "PUBLIC_FULL"
+        prov_guar_fid = make_fact_id(
+            "ent_prov_p1", "GUARANTEES", "", c3, "G1", "2026-01-01", "NONE"
+        )
+        restored_prov_guar = rt.storage.relational.facts[prov_guar_fid]  # type: ignore[attr-defined]
+        assert restored_prov_guar.is_masked is False
+        assert restored_prov_guar.subj_entity_id == "ent_prov_p1"
+        assert restored_prov_guar.effective_visibility_tier == "STRICT_ISOLATED"
+        assert restored_prov_guar.owner_org_codes == ["ORG_A"]
+
+        # Pre-masked canonical `NONE` fact + MERGE of unmasked `fid_prov` + repush closes `fid_prov` (zero duplicate unmasked facts!)
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r8p02-2c-dupguard-seed"),
+                json={
+                    "batch_source": "R8_P02_A",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 60,
+                    "entities": [
+                        {
+                            "entity_id": "ent_prov_dup_2c",
+                            "entity_type": "Person",
+                            "canonical_name": "郑重复防护临时主体",
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": p1,
+                            "obj_entity_id": c3,
+                            "rel_type": "GUARANTEES",
+                            "external_biz_key": "G-DUP-2C",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_A"],
+                            "effective_acl_roles": ["ROLE_ANALYST"],
+                        },
+                        {
+                            "subj_entity_id": "ent_prov_dup_2c",
+                            "obj_entity_id": c3,
+                            "rel_type": "GUARANTEES",
+                            "external_biz_key": "G-DUP-2C",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_A"],
+                            "effective_acl_roles": ["ROLE_ANALYST"],
+                        },
+                    ],
+                },
+            )
+        ).status_code == 200
+        canon_dup_fid = make_fact_id(
+            p1, "GUARANTEES", "", c3, "G-DUP-2C", "2026-01-01", "NONE"
+        )
+        assert (
+            await client.post(
+                "/v1/governance/edges:mask",
+                headers=_headers("ORG_A", roles=w_roles, idem="r8p02-2c-dupguard-mask"),
+                json={
+                    "fact_ids": [canon_dup_fid],
+                    "is_masked": True,
+                    "operator_id": "gov_a",
+                    "reason": "mask_canon_before_merge",
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_A", roles=w_roles, idem="r8p02-2c-dupguard-mrg"),
+                json={
+                    "action_type": "MERGE",
+                    "source_entity_id": "ent_prov_dup_2c",
+                    "target_entity_id": p1,
+                    "operator_id": "gov_a",
+                    "reason": "merge_dup_prov",
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r8p02-2c-dupguard-repush"),
+                json={
+                    "batch_source": "R8_P02_A",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 95,
+                    "entities": [],
+                    "facts": [
+                        {
+                            "subj_entity_id": p1,
+                            "obj_entity_id": c3,
+                            "rel_type": "GUARANTEES",
+                            "external_biz_key": "G-DUP-2C",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        unm_dup = [
+            f.fact_id
+            for f in rt.storage.relational.facts.values()  # type: ignore[attr-defined]
+            if f.external_biz_key == "G-DUP-2C" and not f.is_masked
+        ]
+        assert unm_dup == [canon_dup_fid]
 
         # 2c-sym: SYMMETRIC_EXCLUSIVE (`KINSHIP_WITH` / `配偶`) post-merge cross-org PUBLIC_FULL write also has 0 retro-leak & survives SPLIT!
         assert (
@@ -20153,6 +20400,38 @@ async def test_r8_p0_3_foreign_citation_isolation_owner_zero_fact_doc_id_and_col
         )
         assert r_3a.status_code == 200
         assert "DOC_ID:pol_b_u" in rt.storage.relational.entities[pb].normalized_aliases  # type: ignore[attr-defined]
+        # Before ORG_B adds any facts onto 0-fact mixed `pb`, primary owner ORG_B retains Table 8 & MOD-3D access!
+        await rt.sync_once()
+        pb_zero_emb = rt.storage.relational.graph_embeddings[mid][("ENTITY", pb)]  # type: ignore[attr-defined]
+        assert pb_zero_emb.owner_org_codes == ["ORG_B"]
+        from kanonrag.core.domain.models import SecurityFilterPredicate
+        from kanonrag.retrieval.mod_3d_rerank_guard.masking import (
+            sanitize_policy_entity_for_caller,
+        )
+
+        pb_zero_dmap = {"doc_b_3a": rt.storage.relational.documents["doc_b_3a"]}  # type: ignore[attr-defined]
+        assert (
+            sanitize_policy_entity_for_caller(
+                rt.storage.relational.entities[pb],  # type: ignore[attr-defined]
+                pb_zero_dmap,
+                SecurityFilterPredicate(
+                    caller_org="ORG_B", caller_roles=frozenset({"ROLE_ANALYST"})
+                ),
+                related_facts=[],
+            )
+            is not None
+        )
+        assert (
+            sanitize_policy_entity_for_caller(
+                rt.storage.relational.entities[pb],  # type: ignore[attr-defined]
+                pb_zero_dmap,
+                SecurityFilterPredicate(
+                    caller_org="ORG_D", caller_roles=frozenset({"ROLE_ANALYST"})
+                ),
+                related_facts=[],
+            )
+            is None
+        )
 
         # 3b: ORG_B adds an active PUBLIC_FULL fact on mixed `pb`, then ORG_C cites `pb` with STRICT_ISOLATED ['ORG_C']
         assert (
@@ -20737,6 +21016,148 @@ async def test_r8_p0_3_foreign_citation_isolation_owner_zero_fact_doc_id_and_col
             )
         ).status_code == 200
 
+        # `extract_ext_or_prov_doc_owner_org` handles uppercase regulation codes + 8-hex collision suffixes,
+        # foreign STRICT_ISOLATED citations never block cross-org PUBLIC_FULL stub MERGE, and PolicyDoc SPLIT restores PUBLIC_FULL!
+        from kanonrag.core.codecs.ids import extract_ext_or_prov_doc_owner_org
+
+        assert extract_ext_or_prov_doc_owner_org("ext_ORG_A_IFRS9_1a2b3c4d") == "ORG_A"
+        assert (
+            extract_ext_or_prov_doc_owner_org("ext_ORG_A_SUB_IFRS9_1a2b3c4d")
+            == "ORG_A_SUB"
+        )
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_B", roles=w_roles, idem="r8p03-pubstub-b-seed"),
+                json={
+                    "batch_source": "R8_P03_B",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_b_pub_stub_3b",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "乙公开待跨机构合并存根",
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_b_pub_stub_3b",
+                            "obj_entity_id": "ent_b_anc_3b",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_C", roles=w_roles, idem="r8p03-pubstub-c-cite"),
+                json={
+                    "batch_source": "R8_P03_C",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_c_sec_3b",
+                            "obj_entity_id": "ent_b_pub_stub_3b",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-02",
+                            "effective_visibility_tier": "STRICT_ISOLATED",
+                            "owner_org_codes": ["ORG_C"],
+                            "effective_acl_roles": ["ROLE_ANALYST"],
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r8p03-pubstub-a-tgt"),
+                json={
+                    "batch_source": "R8_P03_A",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": "ent_a_pub_host_3b",
+                            "entity_type": "PolicyDoc",
+                            "canonical_name": "甲公开合并宿主制度",
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_a_pub_host_3b",
+                            "obj_entity_id": "ent_b_anc_3b",
+                            "rel_type": "SUPPLEMENTS",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        rm_pubstub = await client.post(
+            "/v1/governance/entities:merge",
+            headers=_headers("ORG_B", roles=w_roles, idem="r8p03-pubstub-b-mrg"),
+            json={
+                "action_type": "MERGE",
+                "source_entity_id": "ent_b_pub_stub_3b",
+                "target_entity_id": "ent_a_pub_host_3b",
+                "operator_id": "gov_b",
+                "reason": "merge_pub_stub_despite_foreign_c_cite",
+            },
+        )
+        assert rm_pubstub.status_code == 200
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_D", roles=w_roles, idem="r8p03-pubstub-d-repush"),
+                json={
+                    "batch_source": "R8_P03_D",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 95,
+                    "entities": [],
+                    "facts": [
+                        {
+                            "subj_entity_id": "ent_a_pub_host_3b",
+                            "obj_entity_id": "ent_b_anc_3b",
+                            "rel_type": "REFERS_TO",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_B", roles=w_roles, idem="r8p03-pubstub-b-split"),
+                json={
+                    "action_type": "SPLIT",
+                    "source_entity_id": "ent_b_pub_stub_3b",
+                    "parent_merge_id": rm_pubstub.json()["lineage_id"],
+                    "operator_id": "gov_b",
+                    "reason": "split_pub_stub_restores_pub_vis",
+                },
+            )
+        ).status_code == 200
+        await rt.sync_once()
+        assert (
+            rt.storage.relational.graph_embeddings[mid][("ENTITY", "ent_b_pub_stub_3b")].visibility_tier  # type: ignore[attr-defined]
+            == "PUBLIC_FULL"
+        )
+        assert (
+            rt.storage.relational.graph_embeddings[mid][("ENTITY", "ent_a_pub_host_3b")].visibility_tier  # type: ignore[attr-defined]
+            == "PUBLIC_FULL"
+        )
+
 
 @pytest.mark.asyncio
 async def test_r8_p1_1_facts_batch_merged_cert_no_redirect_and_conflicting_eid_cert_rejection() -> None:
@@ -21148,3 +21569,80 @@ async def test_r8_p1_1_facts_batch_merged_cert_no_redirect_and_conflicting_eid_c
             if f.external_biz_key == "G-R8-44-2HOP"
         )
         assert g44_2hop.subj_entity_id == eid3
+
+        # Brand-new `cert_no` (`raw_eid=None`) whose deterministic `make_entity_id(etype, cert_no_hmac=...)` slot was
+        # previously pre-squatted by a PROVISIONAL entity & MERGED mints a clean non-colliding ID (`200 OK`, never `422`)!
+        c5_fresh = "91310000747474747X"
+        det_c5 = make_entity_id(
+            "Company", cert_no_hmac=compute_cert_no_hmac(c5_fresh, rt.settings.cert_hmac_key)
+        )
+        assert (
+            await client.post(
+                "/v1/ingestion/facts:batch",
+                headers=_headers("ORG_A", roles=w_roles, idem="r8p11-squat-det-c5"),
+                json={
+                    "batch_source": "R8_P11_A",
+                    "source_channel": "STRUCTURED_SYNC",
+                    "default_authority_rank": 90,
+                    "entities": [
+                        {
+                            "entity_id": det_c5,
+                            "entity_type": "Company",
+                            "canonical_name": "甲抢注证号确定性槽位临时主体",
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "subj_entity_id": det_c5,
+                            "obj_entity_id": eid4,
+                            "rel_type": "GUARANTEES",
+                            "external_biz_key": "G-R8P11-DET-SQUAT",
+                            "valid_from": "2026-01-01",
+                            "effective_visibility_tier": "PUBLIC_FULL",
+                        }
+                    ],
+                },
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                "/v1/governance/entities:merge",
+                headers=_headers("ORG_A", roles=w_roles, idem="r8p11-merge-det-c5"),
+                json={
+                    "action_type": "MERGE",
+                    "source_entity_id": det_c5,
+                    "target_entity_id": eid4,
+                    "operator_id": "gov_a",
+                    "reason": "merge_squatted_det_c5",
+                },
+            )
+        ).status_code == 200
+        r_c5_real = await client.post(
+            "/v1/ingestion/facts:batch",
+            headers=_headers("ORG_B", roles=w_roles, idem="r8p11-submit-real-c5"),
+            json={
+                "batch_source": "R8_P11_B",
+                "source_channel": "STRUCTURED_SYNC",
+                "default_authority_rank": 100,
+                "entities": [
+                    {
+                        "entity_type": "Company",
+                        "canonical_name": "乙真实新持证企业五",
+                        "cert_no": c5_fresh,
+                    }
+                ],
+                "facts": [
+                    {
+                        "subj_cert_no": c5_fresh,
+                        "subj_entity_type": "Company",
+                        "obj_entity_id": eid4,
+                        "rel_type": "GUARANTEES",
+                        "external_biz_key": "G-R8P11-REAL-C5",
+                        "valid_from": "2026-02-10",
+                        "effective_visibility_tier": "PUBLIC_FULL",
+                    }
+                ],
+            },
+        )
+        assert r_c5_real.status_code == 200
+        assert rt.storage.relational.entities[det_c5].entity_status == "MERGED"  # type: ignore[attr-defined]

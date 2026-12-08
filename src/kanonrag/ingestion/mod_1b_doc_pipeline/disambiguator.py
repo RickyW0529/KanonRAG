@@ -639,27 +639,40 @@ async def disambiguate_document_candidates(
                         doc_known_orgs.add(canon_id)
                 return canon_id
 
+            in_batch_cert_eid = next(
+                (
+                    eb.entity_id
+                    for eb in entities_by_id.values()
+                    if eb.entity_type == m_type and eb.cert_no_hmac == hmac_hex
+                ),
+                None,
+            )
+            if in_batch_cert_eid is not None:
+                return in_batch_cert_eid
             eid = make_entity_id(m_type, cert_no_hmac=hmac_hex)
-            if eid not in entities_by_id:
-                entities_by_id[eid] = EntityRecord(
-                    entity_id=eid,
-                    entity_type=m_type,
-                    canonical_name=norm_name,
-                    normalized_aliases=[],
-                    cert_no_hmac=hmac_hex,
-                    cert_no_cipher=encrypt_cert_no(
-                        m_cert, settings.cert_aes_key, settings.kms_cert_key_version
-                    ),
-                    cert_no_masked=mask_cert_no(m_cert),
-                    risk_status="正常",
-                    entity_status=EntityStatus.VERIFIED.value,
-                    merged_into_id=None,
-                    ver_tli=1,
-                    ver_lsn="0/1",
-                    ver_seq=1,
-                    created_at=now,
-                    updated_at=now,
-                )
+            while eid in entities_by_id or await relational.get_entities_by_ids(
+                [eid], use_primary=True
+            ):
+                eid = make_entity_id(m_type)
+            entities_by_id[eid] = EntityRecord(
+                entity_id=eid,
+                entity_type=m_type,
+                canonical_name=norm_name,
+                normalized_aliases=[],
+                cert_no_hmac=hmac_hex,
+                cert_no_cipher=encrypt_cert_no(
+                    m_cert, settings.cert_aes_key, settings.kms_cert_key_version
+                ),
+                cert_no_masked=mask_cert_no(m_cert),
+                risk_status="正常",
+                entity_status=EntityStatus.VERIFIED.value,
+                merged_into_id=None,
+                ver_tli=1,
+                ver_lsn="0/1",
+                ver_seq=1,
+                created_at=now,
+                updated_at=now,
+            )
             return eid
 
         if m_type == EntityType.COMPANY.value:

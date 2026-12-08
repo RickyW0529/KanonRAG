@@ -217,7 +217,7 @@ def sanitize_policy_entity_for_caller(
             return None
         unmasked_facts = [f for f in own_related_facts if not f.is_masked]
         if not unmasked_facts:
-            if not docs or (not own_related_facts and not (related_facts and primary_owners)):
+            if not docs or (not own_related_facts and not primary_owners):
                 return None
             doc_fb_roles = [r for d in docs for r in d.acl_roles if r]
             fb_tier, fb_orgs, fb_roles = derive_strictest_policy_fact_visibility(
