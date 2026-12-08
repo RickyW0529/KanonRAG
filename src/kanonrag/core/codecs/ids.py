@@ -68,10 +68,9 @@ def extract_ext_or_prov_doc_owner_org(doc_id: str) -> str | None:
                 return None
             probe_doc_id = doc_id
             if (
-                len(parts) >= 3
-                and _LOWER_HEX8_RE.fullmatch(parts[-1])
+                _LOWER_HEX8_RE.fullmatch(parts[-1])
                 and any(ch in "abcdef" for ch in parts[-1])
-                and (len(parts) >= 4 or any(ch.isdigit() for ch in parts[-2]))
+                and (len(parts) >= 4 if parts[0] == "ORG" else len(parts) >= 3)
             ):
                 probe_doc_id = f"{pfx}{'_'.join(parts[:-1])}_00000000"
             for k in range(1, len(parts)):

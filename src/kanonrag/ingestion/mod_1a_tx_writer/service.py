@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -1803,36 +1804,11 @@ class Mod1ATransactionService:
                             eid = await resolve_tx_merge_chain(tx, eid)
                         else:
                             eid = make_entity_id(etype, cert_no_hmac=cert_hmac)
-                            occ_det = prepared_by_id.get(eid) or await tx.get_entity(eid)
-                            if occ_det is not None:
-                                occ_owners = extract_entity_owner_orgs(
-                                    occ_det.normalized_aliases
-                                )
-                                occ_bad = (
-                                    occ_det.entity_type != etype
-                                    or occ_det.entity_status == EntityStatus.MERGED.value
-                                    or (
-                                        occ_det.cert_no_hmac is not None
-                                        and occ_det.cert_no_hmac != cert_hmac
-                                    )
-                                    or bool(set(occ_owners) - {ctx.org_code})
-                                    or not await is_provisional_entity_allowed_for_org_in_tx(
-                                        tx, occ_det, ctx.org_code
-                                    )
-                                )
-                                if not occ_bad and not occ_owners:
-                                    for occ_f in await tx.list_facts_for_entity(eid):
-                                        if await collect_fact_owner_orgs_in_tx(
-                                            tx, occ_f
-                                        ) != {ctx.org_code}:
-                                            occ_bad = True
-                                            break
-                                if occ_bad:
-                                    while (
-                                        eid in prepared_by_id
-                                        or await tx.get_entity(eid) is not None
-                                    ):
-                                        eid = make_entity_id(etype)
+                            while (
+                                eid in prepared_by_id
+                                or await tx.get_entity(eid) is not None
+                            ):
+                                eid = f"ent_{uuid7_hex()}"
                     else:
                         if eid:
                             eid = await resolve_tx_merge_chain(tx, eid)
@@ -1935,6 +1911,23 @@ class Mod1ATransactionService:
                         )
                         eff_cname = e_in["canonical_name"]
                         if etype in (EntityType.COMPANY.value, EntityType.PERSON.value):
+                            if (
+                                not eff_cert_hmac
+                                and e_in.get("entity_status") == EntityStatus.VERIFIED.value
+                                and (
+                                    not raw_eid
+                                    or str(raw_eid).startswith("ent_prov_")
+                                    or eid.startswith("ent_prov_")
+                                )
+                            ):
+                                raise KanonError(
+                                    code=ErrorCode.INVALID_ARGUMENT,
+                                    message=(
+                                        "Uncertified entity without canonical entity_id must have "
+                                        "entity_status='PROVISIONAL'"
+                                    ),
+                                    trace_id=ctx.trace_id,
+                                )
                             resolved_status = (
                                 EntityStatus.VERIFIED.value
                                 if bool(eff_cert_hmac)
@@ -2851,13 +2844,169 @@ class Mod1ATransactionService:
             pending_new_batch_ents: dict[str, EntityRecord] = {}
             batch_ents_by_id: dict[str, EntityRecord] = {}
             batch_entity_remap: dict[str, str] = {}
+            batch_cert_hmac_to_eid: dict[tuple[str, str], str] = {}
             effective_batch_ent_ids: list[str] = []
             for ent in batch.entities:
                 if ent.entity_type in ("PolicyDoc", "Clause"):
                     ent.normalized_aliases = normalize_policy_doc_id_aliases(
                         ent.normalized_aliases
                     )
-                existing_e = await tx.get_entity(ent.entity_id)
+                if ent.entity_type in ("Company", "Person") and ent.cert_no_hmac is not None:
+                    found_cert = await tx.find_entity_by_cert_hmac(
+                        ent.entity_type, ent.cert_no_hmac
+                    )
+                    if found_cert is not None:
+                        real_eid = await resolve_tx_merge_chain(tx, found_cert.entity_id)
+                        real_ent = (
+                            found_cert
+                            if real_eid == found_cert.entity_id
+                            else await tx.get_entity(real_eid)
+                        )
+                        if real_ent is not None and not await is_provisional_entity_allowed_for_org_in_tx(
+                            tx, real_ent, doc.org_code
+                        ):
+                            iso_c_eid = make_entity_id(ent.entity_type)
+                            while (
+                                iso_c_eid in pending_new_batch_ents
+                                or await tx.get_entity(iso_c_eid) is not None
+                            ):
+                                iso_c_eid = make_entity_id(ent.entity_type)
+                            iso_c_ent = EntityRecord(
+                                entity_id=iso_c_eid,
+                                entity_type=ent.entity_type,
+                                canonical_name=ent.canonical_name,
+                                normalized_aliases=[
+                                    *[
+                                        a
+                                        for a in ent.normalized_aliases
+                                        if not has_internal_alias_prefix(a)
+                                    ],
+                                    make_entity_owner_org_marker(doc.org_code),
+                                ],
+                                cert_no_hmac=None,
+                                cert_no_cipher=None,
+                                cert_no_masked=None,
+                                risk_status="正常",
+                                entity_status=EntityStatus.PROVISIONAL.value,
+                                merged_into_id=None,
+                                ver_tli=1,
+                                ver_lsn="0/1",
+                                ver_seq=1,
+                                created_at=tx_now,
+                                updated_at=tx_now,
+                            )
+                            batch_entity_remap[ent.entity_id] = iso_c_eid
+                            pending_new_batch_ents[iso_c_eid] = iso_c_ent
+                            batch_ents_by_id[iso_c_eid] = iso_c_ent
+                            involved_eids.add(iso_c_eid)
+                            effective_batch_ent_ids.append(iso_c_eid)
+                            continue
+                        batch_cert_hmac_to_eid[(ent.entity_type, ent.cert_no_hmac)] = real_eid
+                        if ent.entity_id != real_eid:
+                            batch_entity_remap[ent.entity_id] = real_eid
+                        if real_ent is not None and real_eid != ent.entity_id:
+                            extra_pub_al = [
+                                a
+                                for a in ent.normalized_aliases
+                                if not has_internal_alias_prefix(a)
+                            ]
+                            if (
+                                ent.canonical_name
+                                and ent.canonical_name != real_ent.canonical_name
+                                and not has_internal_alias_prefix(ent.canonical_name)
+                            ):
+                                extra_pub_al.append(ent.canonical_name)
+                            merged_ver_al = sorted(
+                                {
+                                    *(
+                                        a
+                                        for a in real_ent.normalized_aliases
+                                        if not has_internal_alias_prefix(a)
+                                    ),
+                                    *extra_pub_al,
+                                }
+                            )
+                            remapped_real = copy.deepcopy(real_ent)
+                            remapped_real.normalized_aliases = merged_ver_al
+                            batch_ents_by_id[real_eid] = remapped_real
+                        else:
+                            batch_ents_by_id[real_eid] = ent
+                        involved_eids.add(real_eid)
+                        effective_batch_ent_ids.append(real_eid)
+                        continue
+
+                    in_batch_cert_eid = batch_cert_hmac_to_eid.get(
+                        (ent.entity_type, ent.cert_no_hmac)
+                    )
+                    if in_batch_cert_eid is not None:
+                        if ent.entity_id != in_batch_cert_eid:
+                            batch_entity_remap[ent.entity_id] = in_batch_cert_eid
+                        if in_batch_cert_eid in batch_ents_by_id:
+                            cur_b_ent = batch_ents_by_id[in_batch_cert_eid]
+                            extra_b_al = [
+                                a
+                                for a in ent.normalized_aliases
+                                if not has_internal_alias_prefix(a)
+                            ]
+                            if (
+                                ent.canonical_name
+                                and ent.canonical_name != cur_b_ent.canonical_name
+                                and not has_internal_alias_prefix(ent.canonical_name)
+                            ):
+                                extra_b_al.append(ent.canonical_name)
+                            cur_b_ent.normalized_aliases = sorted(
+                                {*cur_b_ent.normalized_aliases, *extra_b_al}
+                            )
+                        involved_eids.add(in_batch_cert_eid)
+                        continue
+
+                    existing_cert_slot = await tx.get_entity(ent.entity_id)
+                    target_ver_eid = ent.entity_id
+                    if (
+                        existing_cert_slot is not None
+                        or target_ver_eid in pending_new_batch_ents
+                    ):
+                        target_ver_eid = f"ent_{uuid7_hex()}"
+                        while (
+                            target_ver_eid in pending_new_batch_ents
+                            or await tx.get_entity(target_ver_eid) is not None
+                        ):
+                            target_ver_eid = f"ent_{uuid7_hex()}"
+                        batch_entity_remap[ent.entity_id] = target_ver_eid
+                    clean_ver_aliases = [
+                        al
+                        for al in ent.normalized_aliases
+                        if not has_internal_alias_prefix(al)
+                    ]
+                    ver_ent = EntityRecord(
+                        entity_id=target_ver_eid,
+                        entity_type=ent.entity_type,
+                        canonical_name=ent.canonical_name,
+                        normalized_aliases=clean_ver_aliases,
+                        cert_no_hmac=ent.cert_no_hmac,
+                        cert_no_cipher=ent.cert_no_cipher,
+                        cert_no_masked=ent.cert_no_masked,
+                        risk_status=ent.risk_status or "正常",
+                        entity_status=EntityStatus.VERIFIED.value,
+                        merged_into_id=None,
+                        ver_tli=1,
+                        ver_lsn="0/1",
+                        ver_seq=1,
+                        created_at=ent.created_at or tx_now,
+                        updated_at=tx_now,
+                    )
+                    batch_cert_hmac_to_eid[
+                        (ent.entity_type, ent.cert_no_hmac)
+                    ] = target_ver_eid
+                    pending_new_batch_ents[target_ver_eid] = ver_ent
+                    batch_ents_by_id[target_ver_eid] = ver_ent
+                    involved_eids.add(target_ver_eid)
+                    effective_batch_ent_ids.append(target_ver_eid)
+                    continue
+
+                existing_e = pending_new_batch_ents.get(
+                    ent.entity_id
+                ) or await tx.get_entity(ent.entity_id)
                 if existing_e is None:
                     pending_new_batch_ents[ent.entity_id] = ent
                     batch_ents_by_id[ent.entity_id] = ent
@@ -2941,7 +3090,7 @@ class Mod1ATransactionService:
                             or safe_b_name
                         )
                         while True:
-                            iso_b_key = f"ext_{doc.org_code}_{batch.doc_id}_{uuid7_hex()[:8]}"
+                            iso_b_key = f"ext_{doc.org_code}_{batch.doc_id}_{secrets.token_hex(4)}"
                             if iso_etype_b == EntityType.CLAUSE.value:
                                 iso_b_eid = make_entity_id(
                                     EntityType.CLAUSE.value,
@@ -3153,7 +3302,8 @@ class Mod1ATransactionService:
                 if not cf.submitter_org_code:
                     cf.submitter_org_code = doc.org_code
                 for attr in ("subj_entity_id", "obj_entity_id"):
-                    orig_ep = batch_entity_remap.get(getattr(cf, attr), getattr(cf, attr))
+                    raw_cf_ep = getattr(cf, attr)
+                    orig_ep = batch_entity_remap.get(raw_cf_ep, raw_cf_ep)
                     raw_orig_ent = (
                         await tx.get_entity(orig_ep)
                         if orig_ep not in pending_new_batch_ents
@@ -3200,75 +3350,86 @@ class Mod1ATransactionService:
                             )
                         )
                         if (orig_disallowed or res_disallowed) and ep_ent is not None:
-                            iso_etype = (
-                                EntityType.CLAUSE.value
-                                if (
-                                    ep_ent.entity_type == EntityType.CLAUSE.value
-                                    or (
-                                        policy_type_mismatch
-                                        and (
-                                            allowed_ep_types == [EntityType.CLAUSE.value]
-                                            or orig_ep.startswith("ent_cls_")
+                            if orig_ep in batch_entity_remap:
+                                resolved_ep = batch_entity_remap[orig_ep]
+                            else:
+                                iso_etype = (
+                                    EntityType.CLAUSE.value
+                                    if (
+                                        ep_ent.entity_type == EntityType.CLAUSE.value
+                                        or (
+                                            policy_type_mismatch
+                                            and (
+                                                allowed_ep_types == [EntityType.CLAUSE.value]
+                                                or orig_ep.startswith("ent_cls_")
+                                            )
                                         )
                                     )
+                                    else EntityType.POLICY_DOC.value
                                 )
-                                else EntityType.POLICY_DOC.value
-                            )
-                            safe_iso_name = (
-                                raw_orig_ent.canonical_name
-                                if (
-                                    raw_orig_ent is not None
-                                    and not orig_disallowed
-                                    and not policy_type_mismatch
-                                    and raw_orig_ent.entity_type == iso_etype
+                                safe_iso_name = (
+                                    raw_orig_ent.canonical_name
+                                    if (
+                                        raw_orig_ent is not None
+                                        and not orig_disallowed
+                                        and not policy_type_mismatch
+                                        and raw_orig_ent.entity_type == iso_etype
+                                    )
+                                    else (
+                                        "内部条款"
+                                        if iso_etype == EntityType.CLAUSE.value
+                                        else "内部制度"
+                                    )
                                 )
-                                else (
-                                    "内部条款"
-                                    if iso_etype == EntityType.CLAUSE.value
-                                    else "内部制度"
+                                while True:
+                                    iso_key = f"ext_{doc.org_code}_{safe_iso_name}_{secrets.token_hex(4)}"
+                                    if iso_etype == EntityType.CLAUSE.value:
+                                        iso_eid = make_entity_id(
+                                            EntityType.CLAUSE.value,
+                                            doc_id=iso_key,
+                                            section_path=safe_iso_name,
+                                        )
+                                        iso_aliases = [
+                                            f"DOC_ID:{iso_key}",
+                                            f"CLAUSE:{iso_key}:{safe_iso_name}",
+                                            make_entity_owner_org_marker(doc.org_code),
+                                        ]
+                                    else:
+                                        iso_eid = make_entity_id(
+                                            EntityType.POLICY_DOC.value, doc_id=iso_key
+                                        )
+                                        iso_aliases = [
+                                            f"DOC_ID:{iso_key}",
+                                            make_entity_owner_org_marker(doc.org_code),
+                                        ]
+                                    if (
+                                        iso_eid not in pending_new_batch_ents
+                                        and (await tx.get_entity(iso_eid)) is None
+                                    ):
+                                        break
+                                iso_ent = EntityRecord(
+                                    entity_id=iso_eid,
+                                    entity_type=iso_etype,
+                                    canonical_name=safe_iso_name,
+                                    normalized_aliases=iso_aliases,
+                                    cert_no_hmac=None,
+                                    cert_no_cipher=None,
+                                    cert_no_masked=None,
+                                    risk_status="正常",
+                                    entity_status=EntityStatus.PROVISIONAL.value,
+                                    merged_into_id=None,
+                                    ver_tli=1,
+                                    ver_lsn="0/1",
+                                    ver_seq=1,
+                                    created_at=tx_now,
+                                    updated_at=tx_now,
                                 )
-                            )
-                            iso_key = f"ext_{doc.org_code}_{safe_iso_name}_{uuid7_hex()[:8]}"
-                            if iso_etype == EntityType.CLAUSE.value:
-                                iso_eid = make_entity_id(
-                                    EntityType.CLAUSE.value,
-                                    doc_id=iso_key,
-                                    section_path=safe_iso_name,
-                                )
-                                iso_aliases = [
-                                    f"DOC_ID:{iso_key}",
-                                    f"CLAUSE:{iso_key}:{safe_iso_name}",
-                                    make_entity_owner_org_marker(doc.org_code),
-                                ]
-                            else:
-                                iso_eid = make_entity_id(
-                                    EntityType.POLICY_DOC.value, doc_id=iso_key
-                                )
-                                iso_aliases = [
-                                    f"DOC_ID:{iso_key}",
-                                    make_entity_owner_org_marker(doc.org_code),
-                                ]
-                            iso_ent = EntityRecord(
-                                entity_id=iso_eid,
-                                entity_type=iso_etype,
-                                canonical_name=safe_iso_name,
-                                normalized_aliases=iso_aliases,
-                                cert_no_hmac=None,
-                                cert_no_cipher=None,
-                                cert_no_masked=None,
-                                risk_status="正常",
-                                entity_status=EntityStatus.PROVISIONAL.value,
-                                merged_into_id=None,
-                                ver_tli=1,
-                                ver_lsn="0/1",
-                                ver_seq=1,
-                                created_at=tx_now,
-                                updated_at=tx_now,
-                            )
-                            pending_new_batch_ents[iso_eid] = iso_ent
-                            batch_ents_by_id[iso_eid] = iso_ent
-                            effective_batch_ent_ids.append(iso_eid)
-                            resolved_ep = iso_eid
+                                batch_entity_remap[orig_ep] = iso_eid
+                                batch_entity_remap[raw_cf_ep] = iso_eid
+                                pending_new_batch_ents[iso_eid] = iso_ent
+                                batch_ents_by_id[iso_eid] = iso_ent
+                                effective_batch_ent_ids.append(iso_eid)
+                                resolved_ep = iso_eid
                         else:
                             orig_prov_disallowed = (
                                 raw_orig_ent is not None

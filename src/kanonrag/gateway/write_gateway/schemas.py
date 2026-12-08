@@ -220,10 +220,10 @@ class BatchEntityInput(BaseModel):
             if not (self.entity_id and self.entity_id.strip()):
                 raise ValueError(f"entity_id is required when entity_type is {self.entity_type!r}")
         if self.entity_type in ("Company", "Person"):
-            is_uncertified_new_or_prov = self.cert_no is None and (
-                not self.entity_id or self.entity_id.startswith("ent_prov_")
+            is_uncertified_new = self.cert_no is None and not (
+                self.entity_id and self.entity_id.strip()
             )
-            if is_uncertified_new_or_prov:
+            if is_uncertified_new:
                 if self.entity_status == "VERIFIED":
                     raise ValueError(
                         "Uncertified entity without canonical entity_id must have entity_status='PROVISIONAL'"

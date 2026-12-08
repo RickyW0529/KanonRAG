@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import unicodedata
 from datetime import UTC, datetime
 from typing import Any
@@ -519,7 +520,7 @@ async def disambiguate_document_candidates(
                         )
                     else:
                         while True:
-                            iso_key = f"ext_{doc.org_code}_{doc.doc_id}_{uuid7_hex()[:8]}"
+                            iso_key = f"ext_{doc.org_code}_{doc.doc_id}_{secrets.token_hex(4)}"
                             if de.entity_type == EntityType.CLAUSE.value:
                                 iso_eid = make_entity_id(
                                     EntityType.CLAUSE.value,
@@ -653,7 +654,7 @@ async def disambiguate_document_candidates(
             while eid in entities_by_id or await relational.get_entities_by_ids(
                 [eid], use_primary=True
             ):
-                eid = make_entity_id(m_type)
+                eid = f"ent_{uuid7_hex()}"
             entities_by_id[eid] = EntityRecord(
                 entity_id=eid,
                 entity_type=m_type,
@@ -745,9 +746,10 @@ async def disambiguate_document_candidates(
             raw_ext_map = await relational.get_entities_by_ids([eid], use_primary=True)
             raw_ext = raw_ext_map.get(eid)
             canon_ext, _ = await relational.resolve_entity_chain(eid, use_primary=True)
-            if raw_ext is not None or canon_ext is not None:
+            if eid in entities_by_id or raw_ext is not None or canon_ext is not None:
                 if (
-                    canon_ext is not None
+                    eid not in entities_by_id
+                    and canon_ext is not None
                     and canon_ext.entity_type == ext_etype
                     and (
                         raw_ext is None
@@ -767,7 +769,7 @@ async def disambiguate_document_candidates(
                     return canon_ext.entity_id
                 base_ext_doc_key = ext_doc_key
                 while True:
-                    ext_doc_key = f"{base_ext_doc_key}_{uuid7_hex()[:8]}"
+                    ext_doc_key = f"{base_ext_doc_key}_{secrets.token_hex(4)}"
                     eid = (
                         make_entity_id(
                             EntityType.CLAUSE.value, doc_id=ext_doc_key, section_path=norm_name
@@ -775,7 +777,9 @@ async def disambiguate_document_candidates(
                         if ext_etype == EntityType.CLAUSE.value
                         else make_entity_id(EntityType.POLICY_DOC.value, doc_id=ext_doc_key)
                     )
-                    if not await relational.get_entities_by_ids([eid], use_primary=True):
+                    if eid not in entities_by_id and not await relational.get_entities_by_ids(
+                        [eid], use_primary=True
+                    ):
                         break
             provisional_ext_policy_by_key[(ext_etype, norm_name)] = eid
             entities_by_id.setdefault(
@@ -1099,7 +1103,7 @@ async def disambiguate_document_candidates(
                         else:
                             while True:
                                 iso_t_key = (
-                                    f"ext_{tgt_doc.org_code}_{tgt_doc.doc_id}_{uuid7_hex()[:8]}"
+                                    f"ext_{tgt_doc.org_code}_{tgt_doc.doc_id}_{secrets.token_hex(4)}"
                                 )
                                 iso_t_eid = (
                                     make_entity_id(
@@ -1160,60 +1164,118 @@ async def disambiguate_document_candidates(
                         resolved_backed_ent = canon_te
 
                 if te_disallowed:
-                    while True:
-                        ref_key = f"{doc.org_code}_{ext_doc_no or ext_title}_{uuid7_hex()[:8]}"
-                        prov_doc_token = f"prov_{ref_key}"
+                    base_ref_key = f"{doc.org_code}_{ext_doc_no or ext_title}"
+                    spath_iso = str(clause_tag or ext_title)
+                    dedup_ref_key = (
+                        f"CLAUSE:{base_ref_key}:{spath_iso}"
+                        if tgt_etype == EntityType.CLAUSE.value
+                        else base_ref_key
+                    )
+                    if dedup_ref_key in provisional_ref_policy_by_key:
+                        tgt_eid = provisional_ref_policy_by_key[dedup_ref_key]
+                    else:
+                        prov_doc_token = f"prov_{base_ref_key}"
                         if tgt_etype == EntityType.CLAUSE.value:
-                            spath_iso = str(clause_tag or ext_title)
                             tgt_eid = make_entity_id(
                                 EntityType.CLAUSE.value,
                                 doc_id=prov_doc_token,
                                 section_path=spath_iso,
                             )
-                            aliases = [
-                                f"DOC_ID:{prov_doc_token}",
-                                f"CLAUSE:{prov_doc_token}:{spath_iso}",
-                                make_entity_owner_org_marker(doc.org_code),
-                            ]
-                            iso_cname = f"{ext_title} {spath_iso}".strip()
                         else:
                             tgt_eid = make_entity_id(
                                 EntityType.POLICY_DOC.value, doc_id=prov_doc_token
                             )
-                            aliases = [
-                                f"DOC_ID:{prov_doc_token}",
-                                make_entity_owner_org_marker(doc.org_code),
-                            ]
-                            iso_cname = ext_title
+                        raw_prov_map = await relational.get_entities_by_ids(
+                            [tgt_eid], use_primary=True
+                        )
+                        raw_prov = raw_prov_map.get(tgt_eid)
+                        canon_prov, _ = await relational.resolve_entity_chain(
+                            tgt_eid, use_primary=True
+                        )
                         if (
-                            tgt_eid not in entities_by_id
-                            and not await relational.get_entities_by_ids(
-                                [tgt_eid], use_primary=True
-                            )
+                            tgt_eid in entities_by_id
+                            or raw_prov is not None
+                            or canon_prov is not None
                         ):
-                            break
-                    if ext_doc_no:
-                        aliases.append(ext_doc_no)
-                    entities_by_id.setdefault(
-                        tgt_eid,
-                        EntityRecord(
-                            entity_id=tgt_eid,
-                            entity_type=tgt_etype,
-                            canonical_name=iso_cname,
-                            normalized_aliases=aliases,
-                            cert_no_hmac=None,
-                            cert_no_cipher=None,
-                            cert_no_masked=None,
-                            risk_status="正常",
-                            entity_status=EntityStatus.PROVISIONAL.value,
-                            merged_into_id=None,
-                            ver_tli=1,
-                            ver_lsn="0/1",
-                            ver_seq=1,
-                            created_at=now,
-                            updated_at=now,
-                        ),
-                    )
+                            if (
+                                tgt_eid not in entities_by_id
+                                and canon_prov is not None
+                                and canon_prov.entity_type == tgt_etype
+                                and (
+                                    raw_prov is None
+                                    or (
+                                        raw_prov.entity_type == tgt_etype
+                                        and await _is_policy_entity_allowed(
+                                            relational, raw_prov, doc, for_doc_ownership=True
+                                        )
+                                    )
+                                )
+                                and await _is_policy_entity_allowed(
+                                    relational, canon_prov, doc, for_doc_ownership=True
+                                )
+                            ):
+                                tgt_eid = canon_prov.entity_id
+                                provisional_ref_policy_by_key[dedup_ref_key] = tgt_eid
+                                entities_by_id.setdefault(tgt_eid, canon_prov)
+                            else:
+                                base_prov_token = prov_doc_token
+                                while True:
+                                    prov_doc_token = f"{base_prov_token}_{secrets.token_hex(4)}"
+                                    if tgt_etype == EntityType.CLAUSE.value:
+                                        tgt_eid = make_entity_id(
+                                            EntityType.CLAUSE.value,
+                                            doc_id=prov_doc_token,
+                                            section_path=spath_iso,
+                                        )
+                                    else:
+                                        tgt_eid = make_entity_id(
+                                            EntityType.POLICY_DOC.value, doc_id=prov_doc_token
+                                        )
+                                    if (
+                                        tgt_eid not in entities_by_id
+                                        and not await relational.get_entities_by_ids(
+                                            [tgt_eid], use_primary=True
+                                        )
+                                    ):
+                                        break
+                                canon_prov = None
+                        if canon_prov is None and dedup_ref_key not in provisional_ref_policy_by_key:
+                            if tgt_etype == EntityType.CLAUSE.value:
+                                aliases = [
+                                    f"DOC_ID:{prov_doc_token}",
+                                    f"CLAUSE:{prov_doc_token}:{spath_iso}",
+                                    make_entity_owner_org_marker(doc.org_code),
+                                ]
+                                iso_cname = f"{ext_title} {spath_iso}".strip()
+                            else:
+                                aliases = [
+                                    f"DOC_ID:{prov_doc_token}",
+                                    make_entity_owner_org_marker(doc.org_code),
+                                ]
+                                iso_cname = ext_title
+                            if ext_doc_no:
+                                aliases.append(ext_doc_no)
+                            provisional_ref_policy_by_key[dedup_ref_key] = tgt_eid
+                            entities_by_id.setdefault(
+                                tgt_eid,
+                                EntityRecord(
+                                    entity_id=tgt_eid,
+                                    entity_type=tgt_etype,
+                                    canonical_name=iso_cname,
+                                    normalized_aliases=aliases,
+                                    cert_no_hmac=None,
+                                    cert_no_cipher=None,
+                                    cert_no_masked=None,
+                                    risk_status="正常",
+                                    entity_status=EntityStatus.PROVISIONAL.value,
+                                    merged_into_id=None,
+                                    ver_tli=1,
+                                    ver_lsn="0/1",
+                                    ver_seq=1,
+                                    created_at=now,
+                                    updated_at=now,
+                                ),
+                            )
                     hit_cids = []
                     target_doc_id_val = ""
                     ref_tier = doc.visibility_tier
@@ -1258,9 +1320,10 @@ async def disambiguate_document_candidates(
                     raw_prov_map = await relational.get_entities_by_ids([tgt_eid], use_primary=True)
                     raw_prov = raw_prov_map.get(tgt_eid)
                     canon_prov, _ = await relational.resolve_entity_chain(tgt_eid, use_primary=True)
-                    if raw_prov is not None or canon_prov is not None:
+                    if tgt_eid in entities_by_id or raw_prov is not None or canon_prov is not None:
                         if (
-                            canon_prov is not None
+                            tgt_eid not in entities_by_id
+                            and canon_prov is not None
                             and canon_prov.entity_type == EntityType.POLICY_DOC.value
                             and (
                                 raw_prov is None
@@ -1283,12 +1346,15 @@ async def disambiguate_document_candidates(
                         else:
                             base_prov_token = prov_doc_token
                             while True:
-                                prov_doc_token = f"{base_prov_token}_{uuid7_hex()[:8]}"
+                                prov_doc_token = f"{base_prov_token}_{secrets.token_hex(4)}"
                                 tgt_eid = make_entity_id(
                                     EntityType.POLICY_DOC.value, doc_id=prov_doc_token
                                 )
-                                if not await relational.get_entities_by_ids(
-                                    [tgt_eid], use_primary=True
+                                if (
+                                    tgt_eid not in entities_by_id
+                                    and not await relational.get_entities_by_ids(
+                                        [tgt_eid], use_primary=True
+                                    )
                                 ):
                                     break
                             canon_prov = None
